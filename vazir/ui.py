@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import atexit
+import os
+import re
 import sys
 import time
 from pathlib import Path
-from typing import Any, List, Optional
+from typing import Any, List, Optional, Tuple
 
-from vazir.context.mapper import collect_files, fmt_tokens
+from vazir.context.mapper import collect_files, fmt_size, fmt_tokens
 
 try:
     import readline
@@ -19,6 +21,9 @@ try:
     from prompt_toolkit import PromptSession
     from prompt_toolkit.completion import Completer, Completion
     from prompt_toolkit.history import FileHistory
+    from prompt_toolkit.key_binding import KeyBindings
+    from prompt_toolkit.shortcuts import CompleteStyle
+    from prompt_toolkit.styles import Style
 
     _HAS_PROMPT_TOOLKIT = True
 except ImportError:
@@ -27,7 +32,6 @@ except ImportError:
 try:
     from rich import box
     from rich.console import Console
-    from rich.live import Live
     from rich.markdown import Markdown
     from rich.panel import Panel
     from rich.rule import Rule
@@ -56,12 +60,38 @@ VAZIR_MINI_LOGO = (
 )
 
 
-_REPL_COMMANDS: tuple[str, ...] = (
-    "/help", "/map", "/tree", "/changed", "/read", "/grep", "/notes", "/note",
-    "/lsp", "/undo", "/checkpoints", "/rewind", "/exec", "/models", "/model",
-    "/mode", "/prompt", "/sessions", "/session", "/new", "/load", "/history",
-    "/confirm-edits", "/doctor", "/cost", "/clear", "/config", "/exit", "/quit",
+_REPL_COMMAND_ITEMS: Tuple[Tuple[str, str], ...] = (
+    ("/help", "Список всех доступных команд"),
+    ("/map", "Карта кодовых файлов проекта"),
+    ("/tree", "Дерево всех файлов проекта"),
+    ("/changed", "Список изменённых файлов в git"),
+    ("/read", "Прочитать файл с номерами строк"),
+    ("/grep", "Поиск по коду (regex)"),
+    ("/notes", "Показать заметки .ai/NOTES.md"),
+    ("/note", "Добавить заметку в .ai/NOTES.md"),
+    ("/lsp", "Обнаруженные LSP-серверы"),
+    ("/undo", "Откатить изменения последней задачи агента"),
+    ("/checkpoints", "Список чекпоинтов для /rewind"),
+    ("/rewind", "Откат последнего или указанного чекпоинта"),
+    ("/exec", "Выполнить команду через ExecutionRunner"),
+    ("/models", "Таблица доступных моделей и статус каскада"),
+    ("/model", "Выбрать активную модель или вернуть каскад"),
+    ("/mode", "Режим автовыбора моделей (auto/primary/fast/manual)"),
+    ("/prompt", "Переключить или задать системный промпт"),
+    ("/sessions", "Список сохранённых сессий проекта"),
+    ("/session", "Список или загрузка сессии (алиас /load)"),
+    ("/load", "Загрузить сессию и показать историю"),
+    ("/history", "Показать историю сообщений текущей сессии"),
+    ("/new", "Создать новую сессию"),
+    ("/confirm-edits", "Подтверждение каждой правки перед записью"),
+    ("/doctor", "Диагностика конфигов, ключей, Ollama и LSP"),
+    ("/cost", "Статистика шагов, токенов и стоимости сессии"),
+    ("/clear", "Очистить историю диалога (/undo сохраняются)"),
+    ("/config", "Пути к конфигурационным файлам"),
+    ("/exit", "Выход из vazir"),
+    ("/quit", "Выход из vazir"),
 )
+_REPL_COMMANDS: tuple[str, ...] = tuple(cmd for cmd, _ in _REPL_COMMAND_ITEMS)
 
 
 class VazirUI:
@@ -85,7 +115,7 @@ class VazirUI:
         self._thinking_buf: List[str] = []
         self._status: Optional[Any] = None
         self._pt_session: Optional[Any] = None
-        self._file_cache: List[str] = []
+        self._file_cache: List[Tuple[str, str]] = []
         self._file_cache_ts: float = 0.0
         self._completer_matches: List[str] = []
         self._prompt_ctx: dict[str, Any] = {}
@@ -119,29 +149,41 @@ class VazirUI:
             "session_count": session_count,
         }
 
-    def _project_rel_files(self) -> List[str]:
+    def _project_rel_files(self) -> List[Tuple[str, str]]:
         if self.root is None:
             return []
         now = time.monotonic()
         if not self._file_cache or (now - self._file_cache_ts) > 5.0:
             entries, _ = collect_files(self.root, all_files=True, max_files=500)
-            self._file_cache = [e.rel for e in entries]
+            self._file_cache = [(e.rel, fmt_size(e.size)) for e in entries]
             self._file_cache_ts = now
         return self._file_cache
 
-    def _complete_token(self, text: str) -> List[str]:
+    def _complete_items(self, text: str) -> List[Tuple[str, str, str]]:
+        """Возвращает [(insert_text, display_label, description), ...] для меню дополнения."""
         if text.startswith("/") and " " not in text:
-            return [c for c in _REPL_COMMANDS if c.startswith(text)]
+            return [
+                (cmd, f"{cmd:<18}", desc)
+                for cmd, desc in _REPL_COMMAND_ITEMS
+                if cmd.startswith(text)
+            ]
         if text.startswith("@"):
             prefix = text[1:].lower()
             files = self._project_rel_files()
-            starts = [f"@{f}" for f in files if f.lower().startswith(prefix)]
-            contains = [f"@{f}" for f in files if prefix in f.lower() and not f.lower().startswith(prefix)]
-            return (starts + contains)[:20]
+            starts = [(f"@{rel} ", f"@{rel}", size_s) for rel, size_s in files if rel.lower().startswith(prefix)]
+            contains = [
+                (f"@{rel} ", f"@{rel}", size_s)
+                for rel, size_s in files
+                if prefix in rel.lower() and not rel.lower().startswith(prefix)
+            ]
+            return (starts + contains)[:30]
         return []
 
+    def _complete_token(self, text: str) -> List[str]:
+        return [insert.rstrip() for insert, _, _ in self._complete_items(text)]
+
     def _init_readline(self) -> None:
-        if readline is None or not sys.stdin.isatty():
+        if readline is None or not sys.stdin.isatty() or _HAS_PROMPT_TOOLKIT or os.name == "nt":
             return
         try:
             readline.set_history_length(500)
@@ -162,8 +204,7 @@ class VazirUI:
 
     def _ensure_pt_session(self) -> Optional[Any]:
         if (
-            readline is not None
-            or not _HAS_PROMPT_TOOLKIT
+            not _HAS_PROMPT_TOOLKIT
             or not self._enable_history
             or self.console is None
             or not sys.stdin.isatty()
@@ -172,16 +213,80 @@ class VazirUI:
             return None
         if self._pt_session is None:
             ui_ref = self
+            kb = KeyBindings()
+
+            @kb.add("tab")
+            def _(event) -> None:
+                buf = event.current_buffer
+                st = buf.complete_state
+                if st is not None:
+                    if st.current_completion is not None:
+                        buf.apply_completion(st.current_completion)
+                    elif len(st.completions) == 1:
+                        buf.apply_completion(st.completions[0])
+                    else:
+                        buf.complete_next()
+                else:
+                    buf.start_completion(select_first=True)
+
+            @kb.add("enter")
+            def _(event) -> None:
+                buf = event.current_buffer
+                st = buf.complete_state
+                if st is not None and st.current_completion is not None:
+                    buf.apply_completion(st.current_completion)
+                else:
+                    buf.validate_and_handle()
+
+            @kb.add("escape")
+            def _(event) -> None:
+                buf = event.current_buffer
+                if buf.complete_state is not None:
+                    buf.cancel_completion()
 
             class _ReplCompleter(Completer):
                 def get_completions(self, document, complete_event):
-                    word = document.get_word_before_cursor(WORD=True)
-                    for cand in ui_ref._complete_token(word):
-                        yield Completion(cand, start_position=-len(word))
+                    before = document.text_before_cursor
+                    m_cmd = re.match(r'^(/[^\s]*)$', before)
+                    if m_cmd:
+                        word = m_cmd.group(1)
+                        for insert, label, desc in ui_ref._complete_items(word):
+                            yield Completion(
+                                insert,
+                                start_position=-len(word),
+                                display=label,
+                                display_meta=desc,
+                            )
+                        return
+                    m_file = re.search(r'(?:^|\s)(@([^\s@]*))$', before)
+                    if m_file:
+                        word = m_file.group(1)
+                        for insert, label, desc in ui_ref._complete_items(word):
+                            yield Completion(
+                                insert,
+                                start_position=-len(word),
+                                display=label,
+                                display_meta=desc,
+                            )
+
+            pt_style = Style.from_dict({
+                "completion-menu": "bg:default",
+                "completion-menu.completion": "bg:default #cbd5e1",
+                "completion-menu.completion.current": "bg:#243447 #7dcfff bold",
+                "completion-menu.meta.completion": "bg:default #6b7280",
+                "completion-menu.meta.completion.current": "bg:#243447 #cbd5e1",
+                "scrollbar.background": "bg:default",
+                "scrollbar.button": "bg:#565f89",
+            })
 
             self._pt_session = PromptSession(
                 history=FileHistory(str(self._history_path)),
                 completer=_ReplCompleter(),
+                complete_style=CompleteStyle.COLUMN,
+                complete_while_typing=True,
+                reserve_space_for_menu=9,
+                key_bindings=kb,
+                style=pt_style,
             )
         return self._pt_session
 
@@ -215,9 +320,13 @@ class VazirUI:
             info.append(f"промпт: {p_label} · сессий: {sess_hint}", style="dim")
             if config_path:
                 info.append(f"\nконфиг: {config_path}", style="dim")
-            info.append("\nподсказки: @файл · Tab автодополнение · /help · --tui полный экран", style="dim")
+            if _HAS_PROMPT_TOOLKIT or os.name != "nt":
+                info.append("\nподсказки: @файл · / команды (↑↓, Tab) · /help · --tui полный экран", style="dim")
+            else:
+                info.append("\nподсказки: @файл · /help · pip install prompt_toolkit для меню /команд", style="dim")
 
             grid = Table.grid(padding=(0, 3))
+#
             grid.add_column()
             grid.add_column()
             grid.add_row(Text(VAZIR_MINI_LOGO, style="bold cyan"), info)

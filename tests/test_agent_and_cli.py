@@ -813,10 +813,14 @@ def test_ux_model_selection_thinking_stream_and_ui_completer(tmp_path: Path, mon
     assert _handle_slash_command("/model 1", tmp_path, cfg, router, lsp, loop, state, ui)
     assert router.active_model == "gemini-default"
 
-    # Автодополнение команд и @файлов в VazirUI
+    # Автодополнение команд и @файлов в VazirUI (с описаниями и размерами для COLUMN-меню)
     (tmp_path / "billing.py").write_text("x = 1\n", encoding="utf-8")
     assert "/models" in ui._complete_token("/mod")
     assert "@billing.py" in ui._complete_token("@bil")
+    cmd_items = ui._complete_items("/mod")
+    assert any(ins == "/models" and desc for ins, _, desc in cmd_items)
+    file_items = ui._complete_items("@bil")
+    assert any(ins == "@billing.py " and "B" in desc for ins, _, desc in file_items)
 
     # Стриминг мыслей отдельно от основного ответа (Gemini + OpenAI reasoning_content)
     gem_sse = (
