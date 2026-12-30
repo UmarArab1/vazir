@@ -13,6 +13,7 @@ from vazir.tools.fs import (
     edit_lines,
     grep,
     move_file,
+    preview_patch,
     read_file,
     write_file,
 )
@@ -190,7 +191,7 @@ def test_skeleton_line_numbers_syntax_error_find_files_and_ui_logo(tmp_path: Pat
     ui.show_stats(2, 1500, 200, 0.0123, "gpt-4.1")
     out = capsys.readouterr().out
     assert "██╗   ██╗" in out
-    assert "[2 steps | 1.5k in / 200 out | $0.0123 | gpt-4.1]" in out
+    assert "[gpt-4.1 · шагов 2 · ↑1.5k ↓200 · $0.0123]" in out
 
 
 def test_move_file_and_edit_lines(tmp_path: Path):
@@ -213,6 +214,25 @@ def test_move_file_and_edit_lines(tmp_path: Path):
     assert ok_rb
     assert (tmp_path / "old.py").is_file()
     assert not (tmp_path / "pkg/new.py").exists()
+
+
+def test_preview_patch_and_ui_confirm_edit(tmp_path: Path, monkeypatch, capsys):
+    target = tmp_path / "code.py"
+    target.write_text("a = 1\nb = 2\n", encoding="utf-8")
+
+    ok, diff, err = preview_patch(tmp_path, "code.py", "b = 2", "b = 20")
+    assert ok and not err
+    assert "+b = 20" in diff
+    # Диск не должен меняться при preview_patch
+    assert target.read_text(encoding="utf-8") == "a = 1\nb = 2\n"
+
+    ui = VazirUI(force_plain=True, enable_history=False)
+    answers = iter(["y", "a", "n"])
+    monkeypatch.setattr("builtins.input", lambda _: next(answers))
+    assert ui.confirm_edit("apply_patch: code.py", diff) == "allow"
+    assert ui.confirm_edit("apply_patch: code.py", diff) == "allow_all"
+    assert ui.confirm_edit("apply_patch: code.py", diff) == "skip"
+    capsys.readouterr()
 
 
 def test_runner_confirm_fn_lsp_and_ui(tmp_path: Path, capsys):

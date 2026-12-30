@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import threading
 import time
 from pathlib import Path
@@ -10,9 +11,12 @@ from typing import Any, Callable, Dict, List, Optional
 from vazir import __version__
 from vazir.agent.loop import AgentLoop, AgentState
 from vazir.agent.router import LLMMessage, ModelRouter, RouterError, ToolCall
+from vazir.context.mapper import collect_files
 from vazir.core.config import (
     MODEL_SELECTION_MODES,
     VazirConfig,
+    discover_ollama_models,
+    merge_ollama_models,
     save_models_config,
     save_prompts_config,
 )
@@ -41,11 +45,13 @@ try:
         Label,
         ListItem,
         ListView,
+        OptionList,
         RichLog,
         Select,
         Static,
         TextArea,
     )
+    from textual.widgets.option_list import Option
 
     HAS_TEXTUAL = True
 except ImportError:
@@ -84,7 +90,11 @@ def state_to_session(rec: SessionRecord, state: AgentState, router: ModelRouter,
 
     first_user = next((m.content for m in state.messages if m.role == "user" and m.content.strip()), "")
     if first_user:
-        clean = first_user.splitlines()[-1].strip() or first_user.strip()
+        title_src = first_user.split("\n\n[ATTACHED FILE:", 1)[0]
+        if title_src.startswith("[AUTO CONTEXT MAP") and "\n\n" in title_src:
+            title_src = title_src.split("\n\n", 1)[1]
+        first_line = next((ln.strip() for ln in title_src.splitlines() if ln.strip()), "")
+        clean = first_line or title_src.strip()
         rec.title = (clean[:32] + "...") if len(clean) > 32 else clean
     rec.messages = serialized
     rec.modified_files = list(state.modified_files)
@@ -234,6 +244,88 @@ if HAS_TEXTUAL:
         def on_button_pressed(self, event: Button.Pressed) -> None:
             self.dismiss(event.button.id == "allow")
 
+    class ConfirmEditModal(ModalScreen[str]):
+        """Модальное окно подтверждения правки файла с diff (--confirm-edits)."""
+
+        CSS = """
+        ConfirmEditModal {
+            align: center middle;
+            background: $background 75%;
+        }
+        #edit-box {
+            width: 88;
+            max-width: 95%;
+            height: 28;
+            border: round $accent;
+            background: $surface;
+            padding: 1 2;
+        }
+        #edit-title {
+            text-style: bold;
+            color: $accent;
+        }
+        #edit-diff-wrap {
+            height: 1fr;
+            margin-top: 1;
+            padding: 0 1;
+            background: $background;
+            border: solid $surface-lighten-2;
+        }
+        #edit-btns {
+            margin-top: 1;
+            height: auto;
+            align: right middle;
+        }
+        #edit-hint {
+            width: 1fr;
+            color: $text-muted;
+            padding-top: 1;
+        }
+        #edit-btns Button {
+            margin-left: 1;
+        }
+        """
+        BINDINGS = [
+            Binding("escape", "skip", "Пропустить"),
+            Binding("n", "skip", "Пропустить"),
+            Binding("y", "allow", "Применить"),
+            Binding("a", "allow_all", "Все"),
+        ]
+
+        def __init__(self, summary: str, diff_text: str) -> None:
+            super().__init__()
+            self.summary = summary
+            self.diff_text = diff_text
+
+        def compose(self) -> ComposeResult:
+            with Vertical(id="edit-box"):
+                yield Label(f"✎  Подтверждение правки: {self.summary}", id="edit-title")
+                with VerticalScroll(id="edit-diff-wrap"):
+                    if self.diff_text.strip():
+                        yield Static(Syntax(self.diff_text, "diff", theme="ansi_dark", word_wrap=False, background_color="default"))
+                    else:
+                        yield Static(Text(self.summary))
+                with Horizontal(id="edit-btns"):
+                    yield Label("Y — применить · N/Esc — пропустить · A — все в задаче", id="edit-hint")
+                    yield Button("Пропустить", id="skip")
+                    yield Button("Разрешить все", variant="warning", id="allow_all")
+                    yield Button("Применить", variant="success", id="allow")
+
+        def on_mount(self) -> None:
+            self.query_one("#allow", Button).focus()
+
+        def action_skip(self) -> None:
+            self.dismiss("skip")
+
+        def action_allow(self) -> None:
+            self.dismiss("allow")
+
+        def action_allow_all(self) -> None:
+            self.dismiss("allow_all")
+
+        def on_button_pressed(self, event: Button.Pressed) -> None:
+            self.dismiss(event.button.id or "skip")
+
     class PromptEditorModal(ModalScreen[Optional[str]]):
         """Редактор пользовательского системного промпта (сохраняется в prompts.json)."""
 
@@ -375,13 +467,15 @@ if HAS_TEXTUAL:
             yield Label(title_line)
 
     class HistoryInput(Input):
-        """Поле ввода с историей команд по стрелкам вверх/вниз и сохранением черновика."""
+        """Поле ввода с историей команд (↑/↓) и поддержкой @file-подсказок."""
 
         def __init__(self, *args: Any, **kwargs: Any) -> None:
             super().__init__(*args, **kwargs)
             self._history: List[str] = []
             self._hist_idx: int = -1
             self._draft: str = ""
+            self.mention_active: bool = False
+            self.on_mention_nav: Optional[Callable[[str], bool]] = None
 
         def push_history(self, text: str) -> None:
             if text and (not self._history or self._history[-1] != text):
@@ -390,6 +484,11 @@ if HAS_TEXTUAL:
             self._draft = ""
 
         def on_key(self, event: events.Key) -> None:
+            if self.mention_active and self.on_mention_nav is not None and event.key in ("up", "down", "tab", "escape"):
+                if self.on_mention_nav(event.key):
+                    event.stop()
+                    event.prevent_default()
+                    return
             if event.key == "up" and self._history:
                 if self._hist_idx == -1:
                     self._draft = self.value
@@ -527,35 +626,39 @@ if HAS_TEXTUAL:
             height: auto;
         }
 
-        /* --- Нижний композитор --- */
+        /* --- Нижний композитор (минималистичный Gemini CLI стиль) --- */
         #composer {
             height: auto;
-            margin: 0 2 1 2;
-            padding: 0 1;
-            background: $surface;
-            border: round $surface-lighten-2;
+            margin: 0 2 0 2;
+            padding: 0 0;
+            background: transparent;
+            border-top: heavy $surface-lighten-2;
+            border-bottom: heavy $surface-lighten-2;
         }
         #composer:focus-within {
-            border: round $accent;
+            border-top: heavy $accent;
+            border-bottom: heavy $accent;
         }
         #composer.busy {
-            border: round $warning;
+            border-top: heavy $warning;
+            border-bottom: heavy $warning;
         }
         #prompt-input {
             border: none;
-            background: transparent;
+            background: $surface;
             padding: 0 1;
             height: 1;
-            margin-top: 1;
+            margin: 0;
         }
         #prompt-input:focus {
             border: none;
         }
         #controls-bar {
-            height: 1;
-            margin: 1 0 0 0;
-            padding: 0 1;
-            border-top: solid $surface-lighten-1;
+            height: auto;
+            min-height: 1;
+            margin: 0 2 1 2;
+            padding: 0 0;
+            background: transparent;
         }
         #controls-bar Select {
             height: 1;
@@ -566,19 +669,19 @@ if HAS_TEXTUAL:
         }
         #model-select {
             width: 1fr;
-            max-width: 40;
-            min-width: 18;
+            max-width: 44;
+            min-width: 22;
         }
         #controls-bar SelectCurrent {
             height: 1;
             border: none;
             padding: 0 1;
-            background: transparent;
-            color: $text-muted;
+            background: $panel;
+            color: $text;
         }
         #controls-bar Select:focus > SelectCurrent {
             border: none;
-            background: $primary 25%;
+            background: $primary 30%;
             color: $text;
         }
         #prompt-mode-btn {
@@ -594,9 +697,32 @@ if HAS_TEXTUAL:
             background: $primary 25%;
             color: $text;
         }
+        #stop-btn {
+            width: auto;
+            min-width: 10;
+            height: 1;
+            border: none;
+            background: $error 30%;
+            color: $error;
+            padding: 0 1;
+            margin-left: 1;
+            display: none;
+        }
+        #stop-btn:hover {
+            background: $error 50%;
+        }
+        #mention-list {
+            height: auto;
+            max-height: 8;
+            margin: 0 2 0 2;
+            background: $surface;
+            border: round $accent;
+            display: none;
+        }
         """
 
         BINDINGS = [
+            Binding("escape", "cancel_task", "Стоп"),
             Binding("ctrl+n", "new_session", "Новая"),
             Binding("f8", "delete_session", "Удалить"),
             Binding("ctrl+b", "toggle_sidebar", "Сессии"),
@@ -616,6 +742,7 @@ if HAS_TEXTUAL:
             lsp: LSPManager,
             *,
             auto_confirm: bool = False,
+            confirm_edits: Optional[bool] = None,
             slash_handler: Optional[Callable[..., bool]] = None,
         ) -> None:
             super().__init__()
@@ -631,6 +758,9 @@ if HAS_TEXTUAL:
             self._spinner_idx = 0
             self._busy_timer: Optional[Any] = None
             self._active_activity = ""
+            self._cancel_event = threading.Event()
+            self._project_files: List[str] = []
+            self._mention_span: Optional[tuple[int, int]] = None
             self._stream_chunks: List[str] = []
             self._last_streamed = ""
             self._last_stream_render = 0.0
@@ -646,7 +776,9 @@ if HAS_TEXTUAL:
                 on_event=self._thread_on_event,
                 on_token=self._thread_on_token,
                 confirm_fn=self._thread_confirm,
+                edit_confirm_fn=self._thread_confirm_edit,
                 auto_confirm=self.auto_confirm,
+                confirm_edits=confirm_edits,
             )
             self.state = session_to_state(self.current_session, self.loop._build_system_prompt())
 
@@ -666,9 +798,10 @@ if HAS_TEXTUAL:
                         yield Label("● Ответ модели", id="stream-header")
                         with VerticalScroll(id="stream-scroll"):
                             yield Static("", id="stream-preview")
+                    yield OptionList(id="mention-list")
                     with Vertical(id="composer"):
                         yield HistoryInput(
-                            placeholder="Опишите задачу или введите /help (↑↓ — история)",
+                            placeholder="Опишите задачу, @файл для прикрепления или /help (↑↓ — история)",
                             id="prompt-input",
                         )
                         with Horizontal(id="controls-bar"):
@@ -680,26 +813,57 @@ if HAS_TEXTUAL:
                             )
                             yield Select(
                                 self._model_options(),
-                                value=self.router.active_model or "__auto__",
+                                value=self._current_model_select_value(),
                                 allow_blank=False,
                                 id="model-select",
                             )
                             yield Button("Промпт: CLI", id="prompt-mode-btn")
+                            yield Button("Стоп (Esc)", id="stop-btn")
             yield Footer()
 
         def _model_options(self) -> List[tuple[str, str]]:
-            opts: List[tuple[str, str]] = [("Авто (каскад)", "__auto__")]
+            opts: List[tuple[str, str]] = [("Авто (каскад всех)", "__auto__")]
+            providers = list(dict.fromkeys(m.provider for m in self.cfg.models if m.enabled))
+            for prov in providers:
+                opts.append((f"Провайдер: {prov}", f"provider:{prov}"))
             for m in self.cfg.models:
+                if not m.enabled:
+                    continue
                 ready = m.provider == "ollama" or not m.api_key_env or m.resolve_api_key()
                 suffix = "" if ready else " · нет ключа"
                 opts.append((f"{m.name} · {m.tier}{suffix}", m.name))
             return opts
 
+        def _current_model_select_value(self) -> str:
+            if self.router.active_model:
+                return self.router.active_model
+            if self.router.active_provider:
+                return f"provider:{self.router.active_provider}"
+            return "__auto__"
+
         # --- отрисовка ---
 
         def on_mount(self) -> None:
+            inp = self.query_one("#prompt-input", HistoryInput)
+            inp.on_mention_nav = self._handle_mention_key
             self._reload_view()
-            self.query_one("#prompt-input", HistoryInput).focus()
+            inp.focus()
+            self._discover_ollama_async()
+
+        @work(thread=True)
+        def _discover_ollama_async(self) -> None:
+            ollama_cfg = next((m for m in self.cfg.models if m.provider == "ollama"), None)
+            url = ollama_cfg.base_url if ollama_cfg else None
+            tags = discover_ollama_models(url, timeout=0.8)
+            if tags and merge_ollama_models(self.cfg, tags, base_url=url):
+                self.router.models = list(self.cfg.models)
+                self.call_from_thread(self._refresh_model_select)
+
+        def _refresh_model_select(self) -> None:
+            sel = self.query_one("#model-select", Select)
+            with self.prevent(Select.Changed):
+                sel.set_options(self._model_options())
+                sel.value = self._current_model_select_value()
 
         def _log(self, text: str, style: str = "dim") -> None:
             self.query_one("#chat-log", RichLog).write(Text(text, style=style))
@@ -748,16 +912,23 @@ if HAS_TEXTUAL:
             self._log("Опишите задачу в поле ниже, чтобы начать работу.", "dim")
 
         def _refresh_sessions_list(self) -> None:
+            self.run_worker(self._rebuild_sessions_list(), exclusive=True)
+
+        async def _rebuild_sessions_list(self) -> None:
+            if not self.is_running:
+                return
             lv = self.query_one("#sessions-list", ListView)
-            lv.clear()
+            await lv.clear()
             items = self.sessions.list_sessions()
             selected_idx = 0
+            new_nodes: List[SessionListItem] = []
             for idx, rec in enumerate(items):
                 is_active = rec.id == self.current_session.id
-                lv.append(SessionListItem(rec, is_active=is_active))
+                new_nodes.append(SessionListItem(rec, is_active=is_active))
                 if is_active:
                     selected_idx = idx
-            if items:
+            if new_nodes:
+                await lv.extend(new_nodes)
                 lv.index = selected_idx
 
         def _refresh_status(self) -> None:
@@ -820,7 +991,7 @@ if HAS_TEXTUAL:
             # без prevent программная смена значения снова вызвала бы роутер
             with self.prevent(Select.Changed):
                 self.query_one("#mode-select", Select).value = self.router.selection_mode
-                self.query_one("#model-select", Select).value = self.router.active_model or "__auto__"
+                self.query_one("#model-select", Select).value = self._current_model_select_value()
 
         def _persist_model_choice(self) -> None:
             self.cfg.selection_mode = self.router.selection_mode
@@ -831,12 +1002,14 @@ if HAS_TEXTUAL:
 
         def _start_busy_state(self) -> None:
             self._busy = True
+            self._cancel_event.clear()
             self._busy_started_at = time.monotonic()
             self._spinner_idx = 0
             self._active_activity = "думает…"
             self.query_one("#composer").add_class("busy")
+            self.query_one("#stop-btn").display = True
             self.query_one("#prompt-input", HistoryInput).placeholder = (
-                "Агент выполняет задачу… можно набрать следующий запрос"
+                "Агент выполняет задачу… Esc или «Стоп» для отмены"
             )
             if self._busy_timer is not None:
                 self._busy_timer.stop()
@@ -850,8 +1023,9 @@ if HAS_TEXTUAL:
                 self._busy_timer.stop()
                 self._busy_timer = None
             self.query_one("#composer").remove_class("busy")
+            self.query_one("#stop-btn").display = False
             self.query_one("#prompt-input", HistoryInput).placeholder = (
-                "Опишите задачу или введите /help (↑↓ — история)"
+                "Опишите задачу, @файл для прикрепления или /help (↑↓ — история)"
             )
             self._refresh_status()
 
@@ -904,6 +1078,18 @@ if HAS_TEXTUAL:
                 self.action_new_session()
             elif event.button.id == "prompt-mode-btn":
                 self.action_toggle_prompt_mode()
+            elif event.button.id == "stop-btn":
+                self.action_cancel_task()
+
+        def action_cancel_task(self) -> None:
+            inp = self.query_one("#prompt-input", HistoryInput)
+            if inp.mention_active:
+                self._hide_mentions()
+                return
+            if self._busy:
+                self._cancel_event.set()
+                self._active_activity = "остановка…"
+                self._refresh_status()
 
         def action_new_session(self) -> None:
             if self._busy:
@@ -997,14 +1183,106 @@ if HAS_TEXTUAL:
             if event.select.id == "mode-select":
                 self.router.set_selection_mode(event.value)
             elif event.select.id == "model-select":
-                self.router.select_model("auto" if event.value == "__auto__" else event.value)
+                val = event.value
+                if val == "__auto__":
+                    self.router.select_model("auto")
+                elif val.startswith("provider:"):
+                    self.router.select_model(val.split(":", 1)[1])
+                else:
+                    self.router.select_model(val)
             self._persist_model_choice()
+
+        # --- @file автодополнение ---
+
+        def _ensure_project_files(self) -> List[str]:
+            if not self._project_files:
+                entries, _ = collect_files(
+                    self.root,
+                    all_files=True,
+                    ignore_dirs=self.cfg.project.ignore_dirs,
+                    ignore_files=self.cfg.project.ignore_files,
+                )
+                self._project_files = [e.rel for e in entries]
+            return self._project_files
+
+        def _hide_mentions(self) -> None:
+            ol = self.query_one("#mention-list", OptionList)
+            ol.display = False
+            ol.clear_options()
+            self._mention_span = None
+            self.query_one("#prompt-input", HistoryInput).mention_active = False
+
+        def _apply_mention(self, rel_path: str) -> None:
+            inp = self.query_one("#prompt-input", HistoryInput)
+            span = self._mention_span
+            if span is not None:
+                start, end = span
+                val = inp.value
+                replacement = f"@{rel_path} "
+                inp.value = val[:start] + replacement + val[end:]
+                inp.cursor_position = start + len(replacement)
+            self._hide_mentions()
+            inp.focus()
+
+        def _handle_mention_key(self, key: str) -> bool:
+            ol = self.query_one("#mention-list", OptionList)
+            if not ol.display or ol.option_count == 0:
+                return False
+            if key == "escape":
+                self._hide_mentions()
+                return True
+            if key == "down":
+                cur = 0 if ol.highlighted is None else ol.highlighted
+                ol.highlighted = (cur + 1) % ol.option_count
+                return True
+            if key == "up":
+                cur = 0 if ol.highlighted is None else ol.highlighted
+                ol.highlighted = (cur - 1) % ol.option_count
+                return True
+            if key == "tab":
+                idx = 0 if ol.highlighted is None else ol.highlighted
+                opt = ol.get_option_at_index(idx)
+                self._apply_mention(str(opt.id or opt.prompt))
+                return True
+            return False
+
+        def on_input_changed(self, event: Input.Changed) -> None:
+            if event.input.id != "prompt-input" or self._busy:
+                return
+            inp = self.query_one("#prompt-input", HistoryInput)
+            cur = inp.cursor_position
+            before = event.value[:cur]
+            m = re.search(r'(?:^|\s)(@([^\s@]*))$', before)
+            if not m:
+                self._hide_mentions()
+                return
+            prefix = m.group(2).lower()
+            files = self._ensure_project_files()
+            starts = [f for f in files if f.lower().startswith(prefix)]
+            contains = [f for f in files if prefix in f.lower() and not f.lower().startswith(prefix)]
+            matches = (starts + contains)[:8]
+            if not matches:
+                self._hide_mentions()
+                return
+            self._mention_span = (m.start(1), cur)
+            ol = self.query_one("#mention-list", OptionList)
+            ol.clear_options()
+            for rel in matches:
+                ol.add_option(Option(rel, id=rel))
+            ol.highlighted = 0
+            ol.display = True
+            inp.mention_active = True
+
+        def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+            if event.option_list.id == "mention-list":
+                self._apply_mention(str(event.option.id or event.option.prompt))
 
         # --- ввод и команды ---
 
         def on_input_submitted(self, event: Input.Submitted) -> None:
             if event.input.id != "prompt-input" or self._busy:
                 return
+            self._hide_mentions()
             text = event.value.strip()
             if not text:
                 return
@@ -1091,6 +1369,8 @@ if HAS_TEXTUAL:
         # --- агент (колбэки приходят из рабочего потока) ---
 
         def _thread_on_token(self, chunk: str) -> None:
+            if not self.is_running:
+                return
             self.call_from_thread(self._ui_append_token, chunk)
 
         def _ui_append_token(self, chunk: str) -> None:
@@ -1114,6 +1394,8 @@ if HAS_TEXTUAL:
             self.query_one("#stream-preview", Static).update("")
 
         def _thread_on_event(self, kind: str, message: str) -> None:
+            if not self.is_running:
+                return
             self.call_from_thread(self._ui_on_event, kind, message)
 
         def _ui_on_event(self, kind: str, message: str) -> None:
@@ -1174,10 +1456,24 @@ if HAS_TEXTUAL:
             ev.wait()
             return result["allow"]
 
+        def _thread_confirm_edit(self, summary: str, diff_text: str) -> str:
+            ev = threading.Event()
+            result = {"choice": "skip"}
+
+            def _ask() -> None:
+                def _done(ans: Optional[str]) -> None:
+                    result["choice"] = ans or "skip"
+                    ev.set()
+                self.push_screen(ConfirmEditModal(summary, diff_text), _done)
+
+            self.call_from_thread(_ask)
+            ev.wait()
+            return result["choice"]
+
         @work(thread=True)
         def _run_agent_task(self, task: str) -> None:
             try:
-                answer, st = self.loop.run(task, state=self.state)
+                answer, st = self.loop.run(task, state=self.state, cancel_event=self._cancel_event)
                 self.state = st
                 self.call_from_thread(self._finish_task, answer, None)
             except RouterError as e:
@@ -1186,6 +1482,7 @@ if HAS_TEXTUAL:
                 self.call_from_thread(self._finish_task, "", f"Ошибка: {e}")
 
         def _finish_task(self, answer: str, err: Optional[str]) -> None:
+            self._project_files.clear()
             elapsed = _format_duration(time.monotonic() - self._busy_started_at)
             self._flush_stream()
             # ответ, уже показанный потоком, второй раз не печатаем
@@ -1205,5 +1502,7 @@ if HAS_TEXTUAL:
                 log.write(Rule(title=summary, style="dim", align="right"))
 
             self._stop_busy_state()
-            self._save_current_session()
-            self.query_one("#prompt-input", HistoryInput).focus()
+            state_to_session(self.current_session, self.state, self.router, self.cfg)
+            self.sessions.save(self.current_session)
+            self._refresh_sessions_list()
+            self.call_after_refresh(lambda: self.query_one("#prompt-input", HistoryInput).focus())

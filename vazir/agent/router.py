@@ -2,19 +2,25 @@
 
 from __future__ import annotations
 
+import errno
 import http.client
 import json
+import threading
 import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from vazir.core.config import MODEL_SELECTION_MODES, ModelConfig
+from vazir.core.config import MODEL_SELECTION_MODES, ModelConfig, discover_ollama_models
 
 
 class RouterError(RuntimeError):
     """Ошибка вызова моделей (ни один провайдер в каскаде не ответил)."""
+
+
+class TaskCancelled(RuntimeError):
+    """Прерывание текущей задачи пользователем."""
 
 
 class _ProviderHTTPError(RuntimeError):
@@ -24,7 +30,8 @@ class _ProviderHTTPError(RuntimeError):
         super().__init__(message)
         self.status_code = status_code
         self.retriable = status_code in (429, 500, 502, 503, 504, 529)
-        self.allow_fallback = status_code in (401, 403, 429, 500, 502, 503, 504, 529)
+        # 404 (удалённая/недоступная модель) не должен блокировать переход к следующей модели каскада.
+        self.allow_fallback = status_code in (401, 403, 404, 429, 500, 502, 503, 504, 529)
 
 
 @dataclass
@@ -89,6 +96,7 @@ class ModelRouter:
     ) -> None:
         self.models = list(models)
         self.active_model: Optional[str] = None
+        self.active_provider: Optional[str] = None
         self.selection_mode = selection_mode if selection_mode in MODEL_SELECTION_MODES else "auto"
         self.allow_fallback = allow_fallback
         self.max_retries = max(0, max_retries)
@@ -99,7 +107,7 @@ class ModelRouter:
     def _find_model(self, query: str) -> Optional[ModelConfig]:
         q = query.strip().lower()
         for cfg in self.models:
-            if cfg.name.lower() == q or cfg.model.lower() == q or cfg.provider.lower() == q:
+            if cfg.name.lower() == q or cfg.model.lower() == q:
                 return cfg
         return None
 
@@ -111,30 +119,47 @@ class ModelRouter:
         self.selection_mode = norm
         if norm != "manual":
             self.active_model = None
+            self.active_provider = None
         return True, f"Режим выбора моделей: {norm}"
 
     def select_model(self, target: Optional[str]) -> Tuple[bool, str]:
-        """Выбирает активную модель по имени/идентификатору или возвращает каскадный режим."""
+        """Выбирает конкретную модель, провайдер (все его модели) или режим auto."""
         if target is None or target.strip().lower() in ("", "auto", "cascade"):
             self.active_model = None
+            self.active_provider = None
             self.selection_mode = "auto"
             return True, "Включён каскадный режим выбора модели (auto)."
-        found = self._find_model(target)
-        if found is None:
-            known = ", ".join(m.name for m in self.models) or "(пусто)"
-            return False, f"Модель '{target}' не найдена. Доступные: {known}"
-        self.active_model = found.name
-        self.selection_mode = "manual"
-        if found.provider != "ollama" and found.api_key_env and not found.resolve_api_key():
-            return True, f"Выбрана модель {found.name}, но не задана переменная ${found.api_key_env}."
-        return True, f"Активная модель: {found.name} ({found.provider}: {found.model})"
+
+        q = target.strip().lower()
+        found = self._find_model(q)
+        if found is not None:
+            self.active_model = found.name
+            self.active_provider = None
+            self.selection_mode = "manual"
+            if found.provider != "ollama" and found.api_key_env and not found.resolve_api_key():
+                return True, f"Выбрана модель {found.name}, но не задана переменная ${found.api_key_env}."
+            return True, f"Активная модель: {found.name} ({found.provider}: {found.model})"
+
+        prov_models = [cfg for cfg in self.models if cfg.provider.lower() == q and cfg.enabled]
+        if prov_models:
+            self.active_model = None
+            self.active_provider = q
+            self.selection_mode = "manual"
+            names = ", ".join(m.name for m in prov_models)
+            return True, f"Выбран провайдер {q} (модели: {names})"
+
+        known = ", ".join(m.name for m in self.models) or "(пусто)"
+        return False, f"Модель или провайдер '{target}' не найдены. Доступные: {known}"
 
     def available_models(self) -> List[ModelConfig]:
-        """Возвращает модели в порядке приоритета, для которых есть ключ API (или он не нужен)."""
+        """Возвращает включённые модели в порядке приоритета, для которых есть ключ API."""
         ready: List[ModelConfig] = []
         for cfg in self.models:
+            if not cfg.enabled:
+                continue
             if cfg.provider == "ollama" or not cfg.api_key_env or cfg.resolve_api_key():
                 ready.append(cfg)
+        ready.sort(key=lambda c: c.priority)
 
         if self.active_model:
             pinned = [cfg for cfg in ready if cfg.name == self.active_model]
@@ -143,6 +168,14 @@ class ModelRouter:
             if not self.allow_fallback:
                 return pinned
             return pinned + [cfg for cfg in ready if cfg.name != self.active_model]
+
+        if self.active_provider:
+            prov = [cfg for cfg in ready if cfg.provider.lower() == self.active_provider]
+            if not prov:
+                return [] if not self.allow_fallback else ready
+            if not self.allow_fallback:
+                return prov
+            return prov + [cfg for cfg in ready if cfg.provider.lower() != self.active_provider]
 
         if self.selection_mode == "primary":
             primary = [cfg for cfg in ready if cfg.tier == "primary"]
@@ -156,11 +189,33 @@ class ModelRouter:
 
     def fast_models(self) -> List[ModelConfig]:
         """Возвращает доступные модели уровня fast (для фоновых задач и сжатия истории)."""
-        return [
+        items = [
             cfg for cfg in self.models
-            if cfg.tier == "fast"
+            if cfg.enabled and cfg.tier == "fast"
             and (cfg.provider == "ollama" or not cfg.api_key_env or cfg.resolve_api_key())
         ]
+        items.sort(key=lambda c: c.priority)
+        return items
+
+    @staticmethod
+    def _format_error(cfg: ModelConfig, exc: Exception) -> str:
+        if isinstance(exc, urllib.error.URLError):
+            reason = exc.reason
+            err_no = getattr(reason, "errno", None)
+            if isinstance(reason, ConnectionRefusedError) or err_no in (errno.ECONNREFUSED, 10061):
+                if cfg.provider == "ollama":
+                    return f"сервер Ollama не запущен ({cfg.base_url or 'http://localhost:11434'})"
+                return f"не удалось подключиться к {cfg.provider} ({cfg.base_url or 'API'})"
+            if isinstance(reason, TimeoutError):
+                return f"таймаут подключения к {cfg.provider} ({cfg.timeout}с)"
+            return str(reason or exc)
+        if isinstance(exc, ConnectionRefusedError) or getattr(exc, "errno", None) in (errno.ECONNREFUSED, 10061):
+            if cfg.provider == "ollama":
+                return f"сервер Ollama не запущен ({cfg.base_url or 'http://localhost:11434'})"
+            return f"не удалось подключиться к {cfg.provider}"
+        if isinstance(exc, TimeoutError):
+            return f"таймаут ответа ({cfg.timeout}с)"
+        return str(exc)
 
     def summarize_history(self, transcript: str) -> Optional[str]:
         """Сжимает старые шаги диалога с помощью fast-модели (возвращает None при недоступности)."""
@@ -192,7 +247,9 @@ class ModelRouter:
         first_ready = avail[0].name if avail else None
         lines: List[str] = [f"  Режим: {self.selection_mode} (fallback={'on' if self.allow_fallback else 'off'})"]
         for cfg in self.models:
-            if cfg.provider == "ollama" or not cfg.api_key_env:
+            if not cfg.enabled:
+                state = "disabled"
+            elif cfg.provider == "ollama" or not cfg.api_key_env:
                 state = "local/ready"
             elif cfg.resolve_api_key():
                 state = "key found"
@@ -201,10 +258,17 @@ class ModelRouter:
             tags = [state]
             if cfg.tier != "primary":
                 tags.append(f"tier:{cfg.tier}")
-            if self.active_model == cfg.name or (self.active_model is None and cfg.name == first_ready and cfg.name in ready_names):
+            if self.active_model == cfg.name or (
+                self.active_model is None and cfg.name == first_ready and cfg.name in ready_names
+            ):
                 tags.append("active")
             lines.append(f"  - {cfg.name} ({cfg.provider}: {cfg.model}) [{', '.join(tags)}]")
         return lines
+
+    @staticmethod
+    def _check_cancel(cancel_event: Optional[threading.Event]) -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise TaskCancelled("Задача остановлена пользователем.")
 
     def _invoke_with_retry(
         self,
@@ -212,10 +276,14 @@ class ModelRouter:
         fn: Callable[[], LLMResponse],
         *,
         can_retry: Callable[[], bool],
+        cancel_event: Optional[threading.Event] = None,
     ) -> LLMResponse:
         for attempt in range(self.max_retries + 1):
+            self._check_cancel(cancel_event)
             try:
                 return fn()
+            except TaskCancelled:
+                raise
             except urllib.error.HTTPError as e:
                 err = _ProviderHTTPError(e.code, f"HTTP {e.code} {e.reason}")
                 if err.retriable and attempt < self.max_retries and can_retry():
@@ -241,6 +309,8 @@ class ModelRouter:
         self,
         messages: List[LLMMessage],
         tools: Optional[List[Dict[str, Any]]] = None,
+        *,
+        cancel_event: Optional[threading.Event] = None,
     ) -> LLMResponse:
         errors: List[str] = []
         candidates = self.available_models()
@@ -251,19 +321,22 @@ class ModelRouter:
             )
 
         for cfg in candidates:
+            self._check_cancel(cancel_event)
             try:
                 return self._invoke_with_retry(
                     cfg,
                     lambda c=cfg: self._call_provider(c, messages, tools),
                     can_retry=lambda: True,
+                    cancel_event=cancel_event,
                 )
+            except TaskCancelled:
+                raise
             except _ProviderHTTPError as e:
-                msg = f"{cfg.name} ({cfg.provider}): {e}"
-                errors.append(msg)
+                errors.append(f"{cfg.name} ({cfg.provider}): {e}")
                 if not e.allow_fallback or not self.allow_fallback:
                     break
             except self._TRANSIENT_ERRORS as e:
-                errors.append(f"{cfg.name} ({cfg.provider}): {e}")
+                errors.append(f"{cfg.name} ({cfg.provider}): {self._format_error(cfg, e)}")
                 if not self.allow_fallback:
                     break
 
@@ -275,13 +348,18 @@ class ModelRouter:
         tools: Optional[List[Dict[str, Any]]] = None,
         *,
         on_token: Optional[Callable[[str], None]] = None,
+        cancel_event: Optional[threading.Event] = None,
     ) -> LLMResponse:
         """Выполняет запрос с потоковым выводом токенов (или делегирует переопределённому chat)."""
         if on_token is None:
-            return self.chat(messages, tools)
+            if type(self).chat is not ModelRouter.chat:
+                self._check_cancel(cancel_event)
+                return self.chat(messages, tools)
+            return self.chat(messages, tools, cancel_event=cancel_event)
 
         # Совместимость с тестовыми подклассами, переопределяющими только chat().
         if type(self).chat is not ModelRouter.chat and type(self).chat_stream is ModelRouter.chat_stream:
+            self._check_cancel(cancel_event)
             resp = self.chat(messages, tools)
             if resp.content:
                 on_token(resp.content)
@@ -296,10 +374,12 @@ class ModelRouter:
             )
 
         for cfg in candidates:
+            self._check_cancel(cancel_event)
             emitted = False
 
             def _emit(chunk: str) -> None:
                 nonlocal emitted
+                self._check_cancel(cancel_event)
                 if chunk:
                     emitted = True
                     on_token(chunk)
@@ -309,13 +389,16 @@ class ModelRouter:
                     cfg,
                     lambda c=cfg, cb=_emit: self._call_provider_stream(c, messages, tools, cb),
                     can_retry=lambda: not emitted,
+                    cancel_event=cancel_event,
                 )
+            except TaskCancelled:
+                raise
             except _ProviderHTTPError as e:
                 errors.append(f"{cfg.name} ({cfg.provider}): {e}")
                 if emitted or not e.allow_fallback or not self.allow_fallback:
                     break
             except self._TRANSIENT_ERRORS as e:
-                errors.append(f"{cfg.name} ({cfg.provider}): {e}")
+                errors.append(f"{cfg.name} ({cfg.provider}): {self._format_error(cfg, e)}")
                 if emitted or not self.allow_fallback:
                     break
 
@@ -831,6 +914,16 @@ class ModelRouter:
                     thought_signature=part.get("thoughtSignature"),
                 ))
 
+    @staticmethod
+    def _gemini_finish_note(finish_reason: str, has_output: bool) -> str:
+        if not finish_reason or finish_reason == "STOP":
+            return ""
+        if finish_reason == "MAX_TOKENS":
+            return "\n\n[Ответ обрезан по лимиту max_tokens]"
+        if not has_output:
+            return f"[Ответ модели прерван: finishReason={finish_reason}]"
+        return f"\n\n[Ответ завершён досрочно: finishReason={finish_reason}]"
+
     def _call_gemini(
         self,
         cfg: ModelConfig,
@@ -844,6 +937,13 @@ class ModelRouter:
         tcalls: List[ToolCall] = []
         self._parse_gemini_parts(data, text_parts, tcalls)
 
+        candidates = data.get("candidates") or []
+        finish_reason = str(candidates[0].get("finishReason") or "") if candidates else ""
+        content = "".join(text_parts)
+        note = self._gemini_finish_note(finish_reason, bool(content or tcalls))
+        if note:
+            content += note
+
         usage = data.get("usageMetadata") or {}
         in_tok = int(usage.get("promptTokenCount", 0))
         out_tok = int(usage.get("candidatesTokenCount", 0)) + int(usage.get("thoughtsTokenCount", 0))
@@ -851,7 +951,7 @@ class ModelRouter:
             model_name=cfg.name,
             provider=cfg.provider,
             model=cfg.model,
-            content="".join(text_parts),
+            content=content,
             tool_calls=tcalls,
             input_tokens=in_tok,
             output_tokens=out_tok,
@@ -871,6 +971,7 @@ class ModelRouter:
         tcalls: List[ToolCall] = []
         in_tok = 0
         out_tok = 0
+        finish_reason = ""
 
         with self._open_stream(url, payload, headers, cfg.timeout) as resp:
             for raw_line in resp:
@@ -880,8 +981,16 @@ class ModelRouter:
                 data_str = line[5:].strip()
                 if not data_str or data_str == "[DONE]":
                     continue
-                chunk = json.loads(data_str)
+                try:
+                    chunk = json.loads(data_str)
+                except json.JSONDecodeError:
+                    if text_parts or tcalls:
+                        break
+                    raise
                 self._parse_gemini_parts(chunk, text_parts, tcalls, on_token=on_token)
+                candidates = chunk.get("candidates") or []
+                if candidates and candidates[0].get("finishReason"):
+                    finish_reason = str(candidates[0]["finishReason"])
                 if isinstance(chunk.get("usageMetadata"), dict):
                     usage = chunk["usageMetadata"]
                     in_tok = int(usage.get("promptTokenCount", in_tok))
@@ -890,11 +999,17 @@ class ModelRouter:
                         + int(usage.get("thoughtsTokenCount", 0))
                     ) or out_tok
 
+        content = "".join(text_parts)
+        note = self._gemini_finish_note(finish_reason, bool(content or tcalls))
+        if note:
+            content += note
+            on_token(note)
+
         return LLMResponse(
             model_name=cfg.name,
             provider=cfg.provider,
             model=cfg.model,
-            content="".join(text_parts),
+            content=content,
             tool_calls=tcalls,
             input_tokens=in_tok,
             output_tokens=out_tok,

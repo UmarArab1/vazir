@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import sys
 from pathlib import Path
-from typing import Optional, Sequence
+from typing import List, Optional, Sequence, Tuple
 
 from vazir import __version__
 from vazir.agent.loop import AgentLoop, AgentState
@@ -21,11 +21,14 @@ from vazir.core.config import (
     MODEL_SELECTION_MODES,
     PROMPT_MODES,
     VazirConfig,
+    discover_ollama_models,
     ensure_user_configs,
     load_config,
+    merge_ollama_models,
     save_models_config,
     save_prompts_config,
 )
+from vazir.core.doctor import format_doctor_report, run_doctor
 from vazir.core.safety import SafetyManager
 from vazir.core.sessions import SessionManager
 from vazir.tools.fs import grep, read_file
@@ -34,33 +37,153 @@ from vazir.tools.runner import ExecutionRunner
 from vazir.tui import HAS_TEXTUAL, VazirTextualApp, session_to_state, state_to_session
 from vazir.ui import VazirUI
 
-INTERACTIVE_HELP = """Команды vazir:
-  /help                  — показать эту справку
-  /map                   — карта кодовых файлов
-  /tree [depth]          — дерево всех файлов проекта
-  /changed               — список изменённых файлов в git
-  /read <path> [s] [e]   — прочитать файл с номерами строк
-  /grep <pattern>        — поиск по коду (regex)
-  /notes                 — показать .ai/NOTES.md
-  /note <text>           — добавить заметку в .ai/NOTES.md
-  /checkpoints           — список чекпоинтов для /rewind
-  /undo                  — откатить все изменения последней задачи агента
-  /rewind [id]           — откат последнего или указанного чекпоинта
-  /exec <cmd>            — выполнить команду через ExecutionRunner
-  /models                — статус каскада моделей
-  /model [name|auto]     — выбрать активную модель или вернуть каскад
-  /mode [auto|primary|fast|manual] — режим автовыбора моделей
-  /prompt [default|custom|<text>]  — базовый CLI или CLI + пользовательский поверх
-  /config                — пути к раздельным конфигам (models.json, cli.json, prompts.json)
-  /sessions              — список сохранённых сессий проекта
-  /new [title]           — создать новую сессию
-  /load <id>             — загрузить сессию по ID
-  /cost                  — статистика шагов, токенов и стоимости сессии
-  /clear                 — очистить историю диалога (чекпоинты /undo сохраняются)
-  /lsp                   — обнаруженные LSP-серверы
-  /exit                  — выход
+try:
+    from rich import box
+    from rich.console import Group
+    from rich.panel import Panel
+    from rich.table import Table
+    from rich.text import Text
 
-Обычный ввод без `/` отправляется в автономный ReAct-агент (AgentLoop)."""
+    _HAS_RICH = True
+except ImportError:
+    _HAS_RICH = False
+
+_HELP_SECTIONS: List[Tuple[str, List[Tuple[str, str]]]] = [
+    (
+        "Код и контекст",
+        [
+            ("/map", "карта кодовых файлов"),
+            ("/tree [depth]", "дерево всех файлов проекта"),
+            ("/changed", "список изменённых файлов в git"),
+            ("/read <path> [s] [e]", "прочитать файл с номерами строк"),
+            ("/grep <pattern>", "поиск по коду (regex)"),
+            ("/notes", "показать .ai/NOTES.md"),
+            ("/note <text>", "добавить заметку в .ai/NOTES.md"),
+            ("/lsp", "обнаруженные LSP-серверы"),
+        ],
+    ),
+    (
+        "Агент и откат",
+        [
+            ("/undo", "откатить изменения последней задачи агента"),
+            ("/checkpoints", "список чекпоинтов для /rewind"),
+            ("/rewind [id]", "откат последнего или указанного чекпоинта"),
+            ("/exec <cmd>", "выполнить команду через ExecutionRunner"),
+        ],
+    ),
+    (
+        "Модели и промпт",
+        [
+            ("/models", "статус каскада моделей"),
+            ("/model [name|auto]", "выбрать активную модель или вернуть каскад"),
+            ("/mode [auto|primary|fast|manual]", "режим автовыбора моделей"),
+            ("/prompt [default|custom|<text>]", "базовый CLI или CLI + пользовательский поверх"),
+        ],
+    ),
+    (
+        "Сессии и система",
+        [
+            ("/sessions", "список сохранённых сессий проекта"),
+            ("/new [title]", "создать новую сессию"),
+            ("/load <id>", "загрузить сессию по ID"),
+            ("/confirm-edits [on|off]", "подтверждение каждой правки перед записью"),
+            ("/doctor", "диагностика конфигов, ключей, Ollama и LSP"),
+            ("/cost", "статистика шагов, токенов и стоимости сессии"),
+            ("/clear", "очистить историю диалога (/undo сохраняются)"),
+            ("/config", "пути к раздельным конфигам"),
+            ("/help", "показать эту справку"),
+            ("/exit", "выход"),
+        ],
+    ),
+]
+
+
+def _build_plain_help() -> str:
+    lines = ["Команды vazir:"]
+    for section, rows in _HELP_SECTIONS:
+        lines.append(f"\n[{section}]")
+        for cmd, desc in rows:
+            lines.append(f"  {cmd:<32} — {desc}")
+    lines.append("\nОбычный ввод без `/` отправляется в автономный ReAct-агент (AgentLoop).")
+    return "\n".join(lines)
+
+
+INTERACTIVE_HELP = _build_plain_help()
+
+
+def _render_table(
+    ui: VazirUI,
+    title: str,
+    columns: List[Tuple[str, str]],
+    rows: List[List[str]],
+    *,
+    border_style: str = "cyan",
+) -> None:
+    if _HAS_RICH and ui.console is not None:
+        table = Table(box=box.SIMPLE, show_header=bool(columns), header_style="bold cyan", pad_edge=False)
+        for col_name, col_style in columns:
+            table.add_column(col_name, style=col_style)
+        for row in rows:
+            # Text() отключает парсинг [скобок] как Rich-тегов (например, [key found], [missing $KEY]).
+            table.add_row(*(Text(cell, no_wrap=False) for cell in row))
+        ui.console.print(
+            Panel(
+                table,
+                title=Text(title),
+                title_align="left",
+                border_style=border_style,
+                box=box.ROUNDED,
+                padding=(0, 1),
+            )
+        )
+    else:
+        ui.show_info(f"{title}:")
+        for row in rows:
+            ui.show_info("  " + " — ".join(cell for cell in row if cell))
+
+
+def _show_help(ui: VazirUI) -> None:
+    if _HAS_RICH and ui.console is not None:
+        blocks = []
+        for section, rows in _HELP_SECTIONS:
+            table = Table.grid(padding=(0, 2))
+            table.add_column(style="bold cyan", min_width=32)
+            table.add_column(style="white")
+            for cmd, desc in rows:
+                table.add_row(Text(cmd, style="bold cyan"), Text(desc))
+            blocks.append(Text(section, style="bold yellow"))
+            blocks.append(table)
+            blocks.append(Text(""))
+        blocks.append(Text("Обычный ввод без `/` отправляется в автономный ReAct-агент (AgentLoop).", style="dim"))
+        ui.console.print(
+            Panel(
+                Group(*blocks),
+                title="Справка vazir",
+                title_align="left",
+                border_style="cyan",
+                box=box.ROUNDED,
+                padding=(1, 2),
+            )
+        )
+    else:
+        ui.show_info(INTERACTIVE_HELP)
+
+
+def _show_models_status(ui: VazirUI, router: ModelRouter) -> None:
+    lines = router.status_lines()
+    if _HAS_RICH and ui.console is not None:
+        active = router.active_model or "auto"
+        rows = [[s.strip()] for s in lines]
+        _render_table(
+            ui,
+            f"Каскад моделей · режим: {router.selection_mode} · активная: {active}",
+            [("Конфигурация", "")],
+            rows,
+        )
+    else:
+        ui.show_info("Каскад моделей:")
+        for s in lines:
+            ui.show_info(s)
 
 
 def _handle_slash_command(
@@ -76,19 +199,20 @@ def _handle_slash_command(
     auto_confirm: bool = False,
 ) -> bool:
     """Обрабатывает slash-команду; возвращает False при запросе выхода."""
-    cmd, _, arg = line.partition(' ')
+    cmd, _, arg = line.partition(" ")
     arg = arg.strip()
 
     if cmd in ("/exit", "/quit"):
         return False
     if cmd == "/help":
-        ui.show_info(INTERACTIVE_HELP)
+        _show_help(ui)
     elif cmd == "/map":
         entries, _ = collect_files(
             root,
             all_files=False,
             ignore_dirs=cfg.project.ignore_dirs,
             ignore_files=cfg.project.ignore_files,
+            max_files=500,
             on_info=ui.show_info,
         )
         ui.show_info(render_code_map(root, entries))
@@ -119,7 +243,7 @@ def _handle_slash_command(
         end = int(parts[2]) if len(parts) > 2 else None
         ok, out = read_file(root, parts[0], start, end)
         if ok:
-            lang = Path(parts[0]).suffix.lstrip('.') or 'text'
+            lang = Path(parts[0]).suffix.lstrip(".") or "text"
             ui.show_code(out, language=lang, title=parts[0])
         else:
             ui.show_error(out)
@@ -141,9 +265,9 @@ def _handle_slash_command(
         cps = SafetyManager.list_checkpoints(root)
         if not cps:
             ui.show_info("Чекпоинтов нет.")
-        for cp in cps:
-            label = f" — {cp['label']}" if cp["label"] else ""
-            ui.show_info(f"  {cp['id']} ({len(cp['files'])} files){label}")
+        else:
+            rows = [[str(cp["id"]), f"{len(cp['files'])} files", cp["label"] or "—"] for cp in cps]
+            _render_table(ui, "Чекпоинты", [("ID", "bold cyan"), ("Файлы", "dim"), ("Метка", "")], rows)
     elif cmd == "/undo":
         if state is None:
             ui.show_warning("Нет задач агента для отката.")
@@ -167,15 +291,35 @@ def _handle_slash_command(
             confirm_fn=ui.confirm_command,
         )
         (ui.show_info if ok else ui.show_error)(out)
+    elif cmd == "/doctor":
+        ollama_cfg = next((m for m in cfg.models if m.provider == "ollama"), None)
+        tags = discover_ollama_models(ollama_cfg.base_url if ollama_cfg else None, timeout=0.8)
+        if tags and merge_ollama_models(cfg, tags, base_url=ollama_cfg.base_url if ollama_cfg else None):
+            router.models = list(cfg.models)
+        checks = run_doctor(root, cfg, router, lsp)
+        ui.show_info(format_doctor_report(checks))
+    elif cmd == "/confirm-edits":
+        if not arg:
+            ui.show_info(f"Подтверждение правок (--confirm-edits): {'on' if loop.confirm_edits else 'off'}")
+        elif arg.lower() in ("on", "1", "true", "да"):
+            loop.confirm_edits = True
+            cfg.project.confirm_edits = True
+            ui.show_info("Подтверждение правок включено.")
+        elif arg.lower() in ("off", "0", "false", "нет"):
+            loop.confirm_edits = False
+            cfg.project.confirm_edits = False
+            ui.show_info("Подтверждение правок отключено.")
+        else:
+            ui.show_warning("Использование: /confirm-edits [on|off]")
     elif cmd == "/models":
-        ui.show_info("Каскад моделей:")
-        for s in router.status_lines():
-            ui.show_info(s)
+        ollama_cfg = next((m for m in cfg.models if m.provider == "ollama"), None)
+        tags = discover_ollama_models(ollama_cfg.base_url if ollama_cfg else None, timeout=0.5)
+        if tags and merge_ollama_models(cfg, tags, base_url=ollama_cfg.base_url if ollama_cfg else None):
+            router.models = list(cfg.models)
+        _show_models_status(ui, router)
     elif cmd == "/model":
         if not arg:
-            ui.show_info("Каскад моделей:")
-            for s in router.status_lines():
-                ui.show_info(s)
+            _show_models_status(ui, router)
         else:
             ok, msg = router.select_model(arg)
             if ok:
@@ -184,7 +328,9 @@ def _handle_slash_command(
             (ui.show_info if ok else ui.show_warning)(msg)
     elif cmd == "/mode":
         if not arg:
-            ui.show_info(f"Текущий режим моделей: {router.selection_mode} (доступны: {', '.join(MODEL_SELECTION_MODES)})")
+            ui.show_info(
+                f"Текущий режим моделей: {router.selection_mode} (доступны: {', '.join(MODEL_SELECTION_MODES)})"
+            )
         else:
             ok, msg = router.set_selection_mode(arg)
             if ok:
@@ -193,9 +339,22 @@ def _handle_slash_command(
             (ui.show_info if ok else ui.show_warning)(msg)
     elif cmd == "/prompt":
         if not arg or arg == "show":
-            mode = (state.prompt_mode if state and state.prompt_mode else cfg.prompts.active_prompt)
-            ui.show_info(f"Активный системный промпт: {mode}")
-            ui.show_info(loop._build_system_prompt(state))
+            mode = state.prompt_mode if state and state.prompt_mode else cfg.prompts.active_prompt
+            prompt_text = loop._build_system_prompt(state)
+            if _HAS_RICH and ui.console is not None:
+                ui.console.print(
+                    Panel(
+                        Text(prompt_text),
+                        title=f"Системный промпт ({mode})",
+                        title_align="left",
+                        border_style="magenta",
+                        box=box.ROUNDED,
+                        padding=(0, 1),
+                    )
+                )
+            else:
+                ui.show_info(f"Активный системный промпт: {mode}")
+                ui.show_info(prompt_text)
         elif arg.lower() in PROMPT_MODES:
             mode = arg.lower()
             cfg.prompts.active_prompt = mode
@@ -215,20 +374,34 @@ def _handle_slash_command(
                 loop.refresh_system_prompt(state)
             ui.show_info("Пользовательский системный промпт обновлён и активирован.")
     elif cmd == "/config":
-        ui.show_info("Конфигурационные файлы:")
-        for key, path in sorted(cfg.config_files.items()):
-            ui.show_info(f"  {key}: {path}")
+        rows = [[key, str(path)] for key, path in sorted(cfg.config_files.items())]
         if cfg.source_path:
-            ui.show_info(f"  project: {cfg.source_path}")
-        if not cfg.config_files and not cfg.source_path:
-            ui.show_info("  (используются встроенные настройки)")
+            rows.append(["project", str(cfg.source_path)])
+        if not rows:
+            ui.show_info("Конфигурационные файлы: (используются встроенные настройки)")
+        else:
+            _render_table(ui, "Конфигурационные файлы", [("Раздел", "bold cyan"), ("Путь", "")], rows)
     elif cmd == "/sessions":
         mgr = SessionManager(root)
         items = mgr.list_sessions()
         if not items:
             ui.show_info("Сохранённых сессий нет.")
-        for rec in items:
-            ui.show_info(f"  {rec.id} — {rec.title} ({len(rec.messages)} msgs)")
+        else:
+            rows = [
+                [
+                    rec.id,
+                    rec.title or "Новая сессия",
+                    f"{len(rec.messages)} msgs",
+                    f"${getattr(rec, 'total_cost_usd', 0.0):.4f}",
+                ]
+                for rec in items
+            ]
+            _render_table(
+                ui,
+                "Сохранённые сессии",
+                [("ID", "bold cyan"), ("Заголовок", ""), ("История", "dim"), ("Стоимость", "green")],
+                rows,
+            )
     elif cmd == "/new":
         if state is not None:
             state.messages = [LLMMessage(role="system", content=loop._build_system_prompt(state))]
@@ -251,6 +424,10 @@ def _handle_slash_command(
         if rec is None:
             ui.show_warning(f"Сессия '{arg}' не найдена.")
             return True
+        if rec.active_model:
+            router.select_model(rec.active_model)
+        elif rec.selection_mode:
+            router.set_selection_mode(rec.selection_mode)
         if state is not None:
             loaded = session_to_state(rec, loop._build_system_prompt())
             state.messages = loaded.messages
@@ -266,14 +443,21 @@ def _handle_slash_command(
         if state is None or not state.steps:
             ui.show_info("Статистика сессии пока пуста (0 шагов, $0.0000).")
         else:
-            ui.show_info(
-                f"Сессия: {len(state.steps)} шагов | "
-                f"input={state.total_input_tokens} tok | output={state.total_output_tokens} tok | "
-                f"стоимость=${state.total_cost_usd:.4f}"
+            rows = [[
+                str(len(state.steps)),
+                str(state.total_input_tokens),
+                str(state.total_output_tokens),
+                f"${state.total_cost_usd:.4f}",
+            ]]
+            _render_table(
+                ui,
+                "Статистика сессии",
+                [("Шаги", "bold cyan"), ("Input tok", ""), ("Output tok", ""), ("Стоимость", "green")],
+                rows,
             )
     elif cmd == "/clear":
         if state is not None:
-            state.messages = [LLMMessage(role="system", content=loop._build_system_prompt())]
+            state.messages = [LLMMessage(role="system", content=loop._build_system_prompt(state))]
             state.steps.clear()
             state.modified_files.clear()
             state.total_cost_usd = 0.0
@@ -290,8 +474,8 @@ def _handle_slash_command(
         if not servers:
             ui.show_info("LSP-серверы не найдены (pyright-langserver, typescript-language-server, rust-analyzer, gopls).")
         else:
-            for lang, server_cmd in servers.items():
-                ui.show_info(f"  {lang}: {' '.join(server_cmd)}")
+            rows = [[lang, " ".join(server_cmd)] for lang, server_cmd in servers.items()]
+            _render_table(ui, "LSP-серверы", [("Язык", "bold cyan"), ("Команда", "")], rows)
     else:
         ui.show_warning(f"Неизвестная команда: {cmd}. Введите /help для списка команд.")
     return True
@@ -305,6 +489,7 @@ def _create_loop(
     ui: VazirUI,
     *,
     auto_confirm: bool,
+    confirm_edits: Optional[bool] = None,
 ) -> AgentLoop:
     def _on_event(kind: str, msg: str) -> None:
         if kind == "stream_end":
@@ -320,7 +505,9 @@ def _create_loop(
         on_event=_on_event,
         on_token=ui.stream_token,
         confirm_fn=ui.confirm_command,
+        edit_confirm_fn=ui.confirm_edit,
         auto_confirm=auto_confirm,
+        confirm_edits=confirm_edits,
     )
 
 
@@ -356,6 +543,7 @@ def run_single_task(
     *,
     config_path: Optional[Path] = None,
     auto_confirm: bool = False,
+    confirm_edits: Optional[bool] = None,
     model: Optional[str] = None,
     selection_mode: Optional[str] = None,
     prompt_mode: Optional[str] = None,
@@ -365,9 +553,11 @@ def run_single_task(
     cfg = load_config(root, explicit_path=config_path)
     if prompt_mode in PROMPT_MODES:
         cfg.prompts.active_prompt = prompt_mode
+    ollama_cfg = next((m for m in cfg.models if m.provider == "ollama"), None)
+    merge_ollama_models(cfg, discover_ollama_models(ollama_cfg.base_url if ollama_cfg else None, timeout=0.4))
     router = _init_router(cfg, ui, model=model, selection_mode=selection_mode, allow_fallback=allow_fallback)
     lsp = LSPManager(root)
-    loop = _create_loop(root, cfg, router, lsp, ui, auto_confirm=auto_confirm)
+    loop = _create_loop(root, cfg, router, lsp, ui, auto_confirm=auto_confirm, confirm_edits=confirm_edits)
     try:
         answer, st = loop.run(task)
         ui.show_answer(answer, already_streamed=True)
@@ -389,6 +579,7 @@ def run_interactive_tui(
     *,
     config_path: Optional[Path] = None,
     auto_confirm: bool = False,
+    confirm_edits: Optional[bool] = None,
     model: Optional[str] = None,
     selection_mode: Optional[str] = None,
     prompt_mode: Optional[str] = None,
@@ -398,18 +589,49 @@ def run_interactive_tui(
     cfg = load_config(root, explicit_path=config_path)
     if prompt_mode in PROMPT_MODES:
         cfg.prompts.active_prompt = prompt_mode
+    ollama_cfg = next((m for m in cfg.models if m.provider == "ollama"), None)
+    merge_ollama_models(cfg, discover_ollama_models(ollama_cfg.base_url if ollama_cfg else None, timeout=0.4))
     router = _init_router(cfg, ui, model=model, selection_mode=selection_mode, allow_fallback=allow_fallback)
     lsp = LSPManager(root)
-    loop = _create_loop(root, cfg, router, lsp, ui, auto_confirm=auto_confirm)
+    loop = _create_loop(root, cfg, router, lsp, ui, auto_confirm=auto_confirm, confirm_edits=confirm_edits)
 
     cfg_label = str(cfg.source_path or cfg.user_config_path or cfg.config_files.get("cli", "")) or None
-    ui.show_banner(__version__, root.name, cfg_label)
+    sess_mgr = SessionManager(root)
+    sessions_list = sess_mgr.list_sessions()
+    active_session_title = sessions_list[0].title if sessions_list else "новая сессия"
+
+    avail = router.available_models()
+    active_model = router.active_model or (avail[0].name if avail else "нет модели")
+    ui.show_banner(
+        __version__,
+        root.name,
+        cfg_label,
+        model_name=active_model,
+        session_count=len(sessions_list),
+        prompt_mode=cfg.prompts.active_prompt,
+    )
+    try:
+        if root == Path.home().resolve():
+            ui.show_warning("Запуск в домашнем каталоге: для работы с кодом лучше перейти в папку проекта (cd <project>).")
+    except OSError:
+        pass
 
     state = AgentState(
         messages=[LLMMessage(role="system", content=loop._build_system_prompt())],
         prompt_mode=cfg.prompts.active_prompt,
     )
     while True:
+        avail = router.available_models()
+        active_model = router.active_model or (avail[0].name if avail else "нет модели")
+        ui.set_prompt_context(
+            project_name=root.name,
+            session_title=active_session_title,
+            model_name=active_model,
+            selection_mode=router.selection_mode,
+            confirm_edits=loop.confirm_edits,
+            prompt_mode=state.prompt_mode or cfg.prompts.active_prompt,
+            session_count=len(sess_mgr.list_sessions()),
+        )
         try:
             line = ui.prompt_input("vazir> ")
         except (EOFError, KeyboardInterrupt):
@@ -418,16 +640,21 @@ def run_interactive_tui(
         if not line:
             continue
 
-        if line.startswith('/'):
-            if not _handle_slash_command(
-                line, root, cfg, router, lsp, loop, state, ui, auto_confirm=auto_confirm
-            ):
-                return
+        if line.startswith("/"):
+            try:
+                if not _handle_slash_command(
+                    line, root, cfg, router, lsp, loop, state, ui, auto_confirm=auto_confirm
+                ):
+                    return
+            except KeyboardInterrupt:
+                ui.show_warning("Команда прервана (Ctrl+C).")
             continue
 
         try:
             answer, state = loop.run(line, state=state)
             ui.show_answer(answer, already_streamed=True)
+            if not answer.strip():
+                ui.show_warning("Модель вернула пустой ответ.")
             ui.show_stats(
                 state.last_steps,
                 state.last_input_tokens,
@@ -447,6 +674,14 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="vazir",
         description="vazir — автономный локальный coding-агент с чекпоинтами, LSP и TUI",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Примеры:\n"
+            "  vazir                         запуск полноэкранного TUI\n"
+            "  vazir --classic               запуск классического REPL\n"
+            "  vazir \"добавь тесты\"          одноразовый автономный запуск\n"
+            "  vazir --model qwen --yes      указать модель и автоподтверждение команд"
+        ),
     )
     p.add_argument("task", nargs="*", help="Необязательная задача для автономного одноразового запуска")
     p.add_argument("--version", action="version", version=f"vazir {__version__}")
@@ -456,8 +691,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--prompt-mode", choices=PROMPT_MODES, help="Системный промпт (default или custom)")
     p.add_argument("--no-fallback", action="store_true", help="Не переключаться на резервные модели каскада")
     p.add_argument("--yes", "-y", action="store_true", help="Автоматически подтверждать команды вне белого списка")
+    p.add_argument("--confirm-edits", action="store_true", help="Запрашивать подтверждение перед каждой правкой файла")
     p.add_argument("--plain", action="store_true", help="Отключить rich-оформление (чистый текст)")
-    p.add_argument("--classic", action="store_true", help="Использовать строчный REPL вместо полноэкранного TUI")
+    p.add_argument("--classic", action="store_true", help="Использовать минималистичный inline CLI (режим по умолчанию)")
+    p.add_argument("--tui", action="store_true", help="Запустить полноэкранный TUI с левой панелью сессий")
+    p.add_argument("--mouse", action="store_true", help="Включить захват мыши в --tui (отключает обычное выделение текста)")
     return p
 
 
@@ -465,7 +703,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     # Консоль Windows по умолчанию в cp1251/cp866: без этого эмодзи роняют скрипт.
     for stream in (sys.stdout, sys.stderr):
         try:
-            stream.reconfigure(encoding='utf-8', errors='replace')
+            stream.reconfigure(encoding="utf-8", errors="replace")
         except (AttributeError, ValueError):
             pass
 
@@ -481,6 +719,17 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
 
     task_text = " ".join(args.task).strip()
     allow_fallback: Optional[bool] = False if args.no_fallback else None
+    confirm_edits: Optional[bool] = True if args.confirm_edits else None
+
+    if task_text.lower() == "doctor":
+        cfg = load_config(root, explicit_path=explicit)
+        ollama_cfg = next((m for m in cfg.models if m.provider == "ollama"), None)
+        merge_ollama_models(cfg, discover_ollama_models(ollama_cfg.base_url if ollama_cfg else None, timeout=0.8))
+        router = _init_router(cfg, ui, model=args.model, selection_mode=args.mode, allow_fallback=allow_fallback)
+        checks = run_doctor(root, cfg, router, LSPManager(root))
+        ui.show_info(format_doctor_report(checks))
+        sys.exit(1 if any(c.status == "ERR" for c in checks) else 0)
+
     if task_text:
         code = run_single_task(
             root,
@@ -488,6 +737,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             task_text,
             config_path=explicit,
             auto_confirm=args.yes,
+            confirm_edits=confirm_edits,
             model=args.model,
             selection_mode=args.mode,
             prompt_mode=args.prompt_mode,
@@ -498,7 +748,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     cfg = load_config(root, explicit_path=explicit)
     if args.prompt_mode in PROMPT_MODES:
         cfg.prompts.active_prompt = args.prompt_mode
-    if HAS_TEXTUAL and not args.plain and not args.classic and cfg.ui.mode == "tui":
+    if args.tui and HAS_TEXTUAL and not args.plain and not args.classic:
         router = _init_router(
             cfg,
             ui,
@@ -513,9 +763,10 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             router,
             lsp,
             auto_confirm=args.yes,
+            confirm_edits=confirm_edits,
             slash_handler=_handle_slash_command,
         )
-        app.run(mouse=cfg.ui.mouse_enabled)
+        app.run(mouse=bool(args.mouse))
         return
 
     run_interactive_tui(
@@ -523,6 +774,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         ui,
         config_path=explicit,
         auto_confirm=args.yes,
+        confirm_edits=confirm_edits,
         model=args.model,
         selection_mode=args.mode,
         prompt_mode=args.prompt_mode,

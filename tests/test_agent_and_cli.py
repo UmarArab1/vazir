@@ -6,7 +6,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from vazir.agent.loop import AgentLoop, AgentState
-from vazir.agent.router import LLMMessage, LLMResponse, ModelRouter, RouterError, ToolCall
+import threading
+from vazir.agent.router import LLMMessage, LLMResponse, ModelRouter, RouterError, TaskCancelled, ToolCall
 from vazir.cli import _handle_slash_command, build_parser, run_interactive_tui
 from vazir.core.config import DEFAULT_CLI_SYSTEM_PROMPT, BudgetConfig, ModelConfig, VazirConfig, default_models
 from vazir.core.sessions import SessionRecord
@@ -523,6 +524,161 @@ def test_cli_modes_prompts_sessions_and_parser(tmp_path: Path, monkeypatch):
     restored = session_to_state(rec, "sys")
     assert restored.messages[-1].content == "test msg"
     assert restored.prompt_mode == "custom"
+
+
+def test_router_provider_switch_priority_clean_error_and_cancel(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "gk")
+    models = [
+        ModelConfig(name="gem-2", provider="gemini", model="gemini-2.5-pro", api_key_env="GEMINI_API_KEY", priority=40),
+        ModelConfig(name="gem-1", provider="gemini", model="gemini-2.5-flash", api_key_env="GEMINI_API_KEY", tier="fast", priority=20),
+        ModelConfig(name="disabled-m", provider="gemini", model="old", api_key_env="GEMINI_API_KEY", enabled=False, priority=1),
+        ModelConfig(name="oll", provider="ollama", model="qwen", priority=90),
+    ]
+    router = ModelRouter(models, retry_base_delay=0.0)
+    assert [m.name for m in router.available_models()] == ["gem-1", "gem-2", "oll"]
+
+    ok, msg = router.select_model("gemini")
+    assert ok and "gemini" in msg
+    router.allow_fallback = False
+    assert [m.name for m in router.available_models()] == ["gem-1", "gem-2"]
+
+    # Понятная ошибка для выключенной Ollama
+    oll_router = ModelRouter([ModelConfig(name="oll", provider="ollama", model="qwen", base_url="http://localhost:11434")], max_retries=0)
+    monkeypatch.setattr(
+        ModelRouter,
+        "_open_stream",
+        staticmethod(lambda *a, **kw: (_ for _ in ()).throw(urllib.error.URLError(ConnectionRefusedError(10061, "refused")))),
+    )
+    try:
+        oll_router.chat([LLMMessage(role="user", content="hi")])
+        assert False, "Expected RouterError"
+    except RouterError as e:
+        assert "сервер Ollama не запущен" in str(e)
+
+    # Отмена через cancel_event
+    ev = threading.Event()
+    ev.set()
+    try:
+        oll_router.chat([LLMMessage(role="user", content="hi")], cancel_event=ev)
+        assert False, "Expected TaskCancelled"
+    except TaskCancelled:
+        pass
+
+
+def test_agent_loop_mentions_cancel_and_confirm_edits(tmp_path: Path):
+    (tmp_path / "helper.py").write_text("VAL = 1\n", encoding="utf-8")
+    (tmp_path / ".env").write_text("SECRET=1\n", encoding="utf-8")
+    cfg = VazirConfig(models=[ModelConfig(name="fake", provider="ollama", model="fake")])
+    cfg.project.auto_lsp_check = False
+    cfg.project.auto_context_map = False
+
+    # @helper.py прикрепляется, @.env блокируется
+    loop_m = AgentLoop(tmp_path, cfg, router=FakeRouter([
+        LLMResponse(model_name="fake", provider="ollama", model="fake", content="OK", tool_calls=[]),
+    ]))
+    _, st_m = loop_m.run("Check @helper.py and @.env")
+    assert "[ATTACHED FILE: helper.py]" in st_m.messages[1].content
+    assert "SECRET=1" not in st_m.messages[1].content
+
+    # Отмена через cancel_event
+    ev = threading.Event()
+    ev.set()
+    ans_c, _ = loop_m.run("Cancelled", cancel_event=ev)
+    assert "остановлена пользователем" in ans_c
+
+    # --confirm-edits: skip -> allow -> allow_all
+    choices = iter(["skip", "allow", "allow_all"])
+    prompts: List[str] = []
+
+    def _confirm(summary: str, diff: str) -> str:
+        prompts.append(summary)
+        return next(choices)
+
+    edit_router = FakeRouter([
+        LLMResponse(model_name="fake", provider="ollama", model="fake", tool_calls=[
+            ToolCall(id="1", name="apply_patch", arguments={"path": "helper.py", "search": "VAL = 1", "replace": "VAL = 2"}),
+        ]),
+        LLMResponse(model_name="fake", provider="ollama", model="fake", tool_calls=[
+            ToolCall(id="2", name="apply_patch", arguments={"path": "helper.py", "search": "VAL = 1", "replace": "VAL = 3"}),
+        ]),
+        LLMResponse(model_name="fake", provider="ollama", model="fake", tool_calls=[
+            ToolCall(id="3", name="write_file", arguments={"path": "a.txt", "content": "A"}),
+            ToolCall(id="4", name="write_file", arguments={"path": "b.txt", "content": "B"}),
+        ]),
+        LLMResponse(model_name="fake", provider="ollama", model="fake", content="Done", tool_calls=[]),
+    ])
+    loop_e = AgentLoop(tmp_path, cfg, router=edit_router, confirm_edits=True, edit_confirm_fn=_confirm)
+    ans_e, _ = loop_e.run("Edit")
+    assert ans_e == "Done"
+    assert len(prompts) == 3  # 4-й вызов пошёл без запроса после allow_all
+    assert (tmp_path / "helper.py").read_text(encoding="utf-8") == "VAL = 3\n"
+    assert (tmp_path / "a.txt").read_text(encoding="utf-8") == "A"
+    assert (tmp_path / "b.txt").read_text(encoding="utf-8") == "B"
+
+
+def test_cli_doctor_and_confirm_edits_flags(tmp_path: Path, monkeypatch, capsys):
+    parser = build_parser()
+    args = parser.parse_args(["--confirm-edits", "doctor"])
+    assert args.confirm_edits is True
+    assert args.task == ["doctor"]
+
+    cfg = VazirConfig(models=[ModelConfig(name="local", provider="ollama", model="qwen")])
+    router = ModelRouter(cfg.models)
+    lsp = LSPManager(tmp_path)
+    loop = AgentLoop(tmp_path, cfg, router=router)
+    ui = VazirUI(force_plain=True, enable_history=False)
+    state = AgentState(messages=[LLMMessage(role="system", content="sys")])
+
+    monkeypatch.setattr("vazir.cli.discover_ollama_models", lambda *a, **kw: [])
+    assert _handle_slash_command("/confirm-edits on", tmp_path, cfg, router, lsp, loop, state, ui)
+    assert loop.confirm_edits is True
+    assert _handle_slash_command("/confirm-edits off", tmp_path, cfg, router, lsp, loop, state, ui)
+    assert loop.confirm_edits is False
+    assert _handle_slash_command("/doctor", tmp_path, cfg, router, lsp, loop, state, ui)
+    out = capsys.readouterr().out
+    assert "Диагностика vazir (doctor):" in out
+
+
+def test_textual_tui_model_select_visible_and_mentions_autocomplete(tmp_path: Path, monkeypatch):
+    import asyncio
+    from vazir.tui import HAS_TEXTUAL, VazirTextualApp
+
+    if not HAS_TEXTUAL:
+        return
+
+    (tmp_path / "billing.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "receipt.py").write_text("y = 2\n", encoding="utf-8")
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+    monkeypatch.delenv("VAZIR_CONFIG_DIR", raising=False)
+    monkeypatch.setattr("vazir.tui.discover_ollama_models", lambda *a, **kw: [])
+
+    cfg = VazirConfig(models=[
+        ModelConfig(name="gem-main", provider="gemini", model="gemini-3.8-flash", tier="primary"),
+        ModelConfig(name="gem-fast", provider="gemini", model="gemini-2.5-flash", tier="fast"),
+    ])
+    app = VazirTextualApp(tmp_path, cfg, ModelRouter(cfg.models), LSPManager(tmp_path))
+
+    async def _run():
+        async with app.run_test(size=(110, 32)) as pilot:
+            await pilot.pause()
+            assert app.query_one("#mode-select").region.height >= 1
+            assert app.query_one("#model-select").region.height >= 1
+            assert app.query_one("#prompt-mode-btn").region.height >= 1
+
+            inp = app.query_one("#prompt-input")
+            inp.value = "check @rec"
+            inp.cursor_position = len(inp.value)
+            await pilot.pause()
+            ol = app.query_one("#mention-list")
+            assert ol.display is True
+            await pilot.press("tab")
+            await pilot.pause()
+            assert "@receipt.py " in inp.value
+            assert ol.display is False
+
+    asyncio.run(_run())
 
 
 def test_router_gemini_function_calling_thought_signature_and_stream(monkeypatch):

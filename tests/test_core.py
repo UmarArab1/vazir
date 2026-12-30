@@ -3,7 +3,17 @@
 import json
 from pathlib import Path
 
-from vazir.core.config import ensure_user_configs, load_config, save_models_config, save_prompts_config
+from vazir.core.config import (
+    VazirConfig,
+    default_models,
+    discover_ollama_models,
+    ensure_user_configs,
+    load_config,
+    merge_ollama_models,
+    save_models_config,
+    save_prompts_config,
+)
+from vazir.core.doctor import format_doctor_report, run_doctor
 from vazir.core.safety import SafetyManager
 from vazir.core.security import is_allowed, is_secret, resolve_inside
 from vazir.core.sessions import SessionManager
@@ -169,6 +179,45 @@ def test_split_configs_auto_creation_and_session_manager(tmp_path: Path, monkeyp
     assert len(mgr.list_sessions()) == 1
     assert mgr.delete(rec.id)
     assert mgr.list_sessions() == []
+
+
+def test_multi_provider_models_ollama_discovery_and_doctor(tmp_path: Path, monkeypatch):
+    import io
+    import urllib.request
+    from vazir.agent.router import ModelRouter
+    from vazir.tools.lsp import LSPManager
+
+    defaults = default_models()
+    assert sum(1 for m in defaults if m.provider == "gemini") >= 3
+    assert sum(1 for m in defaults if m.provider == "openai") >= 2
+    assert sum(1 for m in defaults if m.provider == "anthropic") >= 2
+
+    class _Resp(io.BytesIO):
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            self.close()
+            return False
+
+    monkeypatch.setattr(
+        urllib.request,
+        "urlopen",
+        lambda req, timeout=1.0: _Resp(b'{"models":[{"name":"codellama:7b"},{"name":"deepseek-coder:33b"}]}'),
+    )
+    tags = discover_ollama_models("http://localhost:11434")
+    assert tags == ["codellama:7b", "deepseek-coder:33b"]
+
+    cfg = VazirConfig()
+    added = merge_ollama_models(cfg, tags)
+    assert added == 2
+    added_map = {m.model: m for m in cfg.models}
+    assert added_map["codellama:7b"].tier == "fast"
+    assert added_map["deepseek-coder:33b"].tier == "primary"
+
+    checks = run_doctor(tmp_path, cfg, ModelRouter(cfg.models), LSPManager(tmp_path))
+    report = format_doctor_report(checks)
+    assert "Диагностика vazir (doctor):" in report
+    assert "codellama:7b" in report
 
 
 def test_safety_blocks_malicious_meta_paths(tmp_path: Path):

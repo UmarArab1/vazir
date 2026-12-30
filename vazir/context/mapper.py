@@ -101,6 +101,7 @@ def collect_files(
     skip_paths: Optional[Set[Path]] = None,
     ignore_dirs: Optional[Set[str]] = None,
     ignore_files: Optional[Set[str]] = None,
+    max_files: Optional[int] = None,
     on_info: Optional[Callable[[str], None]] = None,
 ) -> Tuple[List[FileEntry], int]:
     """Возвращает (файлы, число скрытых секретных файлов)."""
@@ -112,6 +113,7 @@ def collect_files(
     entries: List[FileEntry] = []
     hidden = 0
     skipped = 0
+    truncated = False
 
     root_resolved = root.resolve()
     for cur, dirs, names in os.walk(root_resolved):
@@ -121,16 +123,20 @@ def collect_files(
             if is_secret(p):
                 hidden += 1
                 continue
-            resolved = p.resolve()
-            if not is_allowed(root_resolved, resolved):
-                continue
-            if name == '.DS_Store' or resolved in excluded:
+            if name == '.DS_Store':
                 continue
             if not all_files:
                 if name in ignored_files:
                     continue
                 if p.suffix.lower() not in CODE_EXTENSIONS and name != 'Makefile':
                     continue
+            # Избегаем дорогого resolve()/_getfinalpathname на каждом обычном файле в Windows.
+            is_link = p.is_symlink()
+            resolved = p.resolve() if (is_link or tracked is not None or excluded) else p
+            if not is_allowed(root_resolved, resolved):
+                continue
+            if excluded and resolved in excluded:
+                continue
             if tracked is not None and resolved not in tracked:
                 skipped += 1
                 continue
@@ -138,10 +144,17 @@ def collect_files(
                 size = p.stat().st_size
             except OSError:
                 continue
-            entries.append(FileEntry(p, p.relative_to(root).as_posix(), size))
+            entries.append(FileEntry(p, p.relative_to(root_resolved).as_posix(), size))
+            if max_files is not None and len(entries) >= max_files:
+                truncated = True
+                break
+        if truncated:
+            break
 
     if skipped and on_info is not None:
         on_info(f"Git-фильтр скрыл файлов: {skipped} (.gitignore / вложенные репозитории)")
+    if truncated and on_info is not None:
+        on_info(f"Показаны первые {max_files} файлов (каталог слишком большой).")
     entries.sort(key=lambda e: e.rel)
     return entries, hidden
 

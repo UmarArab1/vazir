@@ -307,6 +307,17 @@ def apply_patches(target: Path, edits: List[Tuple[str, str]]) -> Tuple[bool, str
     return True, f"Применено правок: {len(edits)}\n" + "\n---\n".join(reports)
 
 
+def _edit_lines_in_memory(content: str, start_line: int, end_line: int, replace: str) -> Tuple[bool, str, str, int]:
+    lines = content.split('\n')
+    total = len(lines)
+    if start_line < 1 or end_line < start_line or end_line > total:
+        return False, f"Некорректный диапазон строк {start_line}-{end_line} (всего строк: {total}).", content, 0
+    rep_norm = replace.replace('\r\n', '\n').strip('\n')
+    rep_lines = rep_norm.split('\n') if rep_norm != "" else []
+    new_lines = lines[:start_line - 1] + rep_lines + lines[end_line:]
+    return True, f"Патч по строкам {start_line}-{end_line} применён (line range)", '\n'.join(new_lines), max(1, len(rep_lines))
+
+
 def edit_lines(target: Path, start_line: int, end_line: int, replace: str) -> Tuple[bool, str]:
     """Заменяет диапазон строк [start_line..end_line] (1-based inclusive) в файле."""
     if not target.is_file():
@@ -318,18 +329,52 @@ def edit_lines(target: Path, start_line: int, end_line: int, replace: str) -> Tu
     except UnicodeDecodeError:
         return False, "Файл не в UTF-8 — правка пропущена, чтобы не испортить кодировку."
 
-    lines = content.split('\n')
-    total = len(lines)
-    if start_line < 1 or end_line < start_line or end_line > total:
-        return False, f"Некорректный диапазон строк {start_line}-{end_line} (всего строк: {total})."
-
-    rep_norm = replace.replace('\r\n', '\n').strip('\n')
-    rep_lines = rep_norm.split('\n') if rep_norm != "" else []
-    new_lines = lines[:start_line - 1] + rep_lines + lines[end_line:]
-    new_content = '\n'.join(new_lines)
+    ok, msg, new_content, span = _edit_lines_in_memory(content, start_line, end_line, replace)
+    if not ok:
+        return False, msg
     write_text(target, new_content, eol)
-    snippet = _snippet_around(new_content, start_line - 1, max(1, len(rep_lines)))
-    return True, f"Патч по строкам {start_line}-{end_line} применён (line range)\n{snippet}"
+    snippet = _snippet_around(new_content, start_line - 1, span)
+    return True, f"{msg}\n{snippet}"
+
+
+def preview_patch(
+    root: Path,
+    rel: str,
+    search: str = "",
+    replace: str = "",
+    *,
+    edits: Optional[List[Tuple[str, str]]] = None,
+    start_line: Optional[int] = None,
+    end_line: Optional[int] = None,
+) -> Tuple[bool, str, str]:
+    """Строит diff будущего патча в памяти без записи на диск (для --confirm-edits)."""
+    target = resolve_inside(root, rel)
+    if target is None:
+        return False, "", f"Заблокировано (вне проекта, секрет или пустой путь): {rel}"
+    if not target.is_file():
+        return False, "", f"Файл не найден: {rel}"
+    try:
+        content, _ = read_text(target, strict=True)
+    except (OSError, UnicodeDecodeError) as e:
+        return False, "", str(e)
+
+    cur = content
+    if edits is not None:
+        for idx, (s, r) in enumerate(edits, 1):
+            ok, msg, cur, _, _ = _patch_in_memory(cur, s, r)
+            if not ok:
+                return False, "", f"Правка #{idx}: {msg}"
+    elif start_line is not None and end_line is not None:
+        ok, msg, cur, _ = _edit_lines_in_memory(cur, start_line, end_line, replace)
+        if not ok:
+            return False, "", msg
+    else:
+        ok, msg, cur, _, _ = _patch_in_memory(cur, search, replace)
+        if not ok:
+            return False, "", msg
+
+    rel_posix = target.relative_to(root).as_posix()
+    return True, compute_diff(content, cur, rel_posix), ""
 
 
 def patch_file(

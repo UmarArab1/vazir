@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import urllib.error
+import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -14,6 +16,8 @@ DEFAULT_IGNORE_DIRS: Set[str] = {
     'venv', '.venv', 'env', '.idea', '.vscode', 'obj', 'bin', '.dart_tool',
     '.gradle', 'gradle', 'target', 'vendor', 'Pods', '.next', '.nuxt',
     'coverage', '.pytest_cache', '.mypy_cache', '.ai_backups', '.ai',
+    'AppData', 'Application Data', 'Local Settings', 'Cookies',
+    'NetHood', 'PrintHood', 'Recent', 'SendTo', 'Templates', 'Start Menu',
 }
 
 DEFAULT_IGNORE_FILES: Set[str] = {
@@ -86,6 +90,8 @@ class ModelConfig:
     cost_per_1k_input: float = 0.0
     cost_per_1k_output: float = 0.0
     tier: str = "primary"
+    enabled: bool = True
+    priority: int = 100
 
     def resolve_api_key(self) -> Optional[str]:
         if not self.api_key_env:
@@ -113,14 +119,15 @@ class ProjectConfig:
     notes_enabled: bool = True
     auto_lsp_check: bool = True
     auto_context_map: bool = True
+    confirm_edits: bool = False
     max_checkpoints: int = MAX_CHECKPOINTS
     command_timeout: int = COMMAND_TIMEOUT
 
 
 @dataclass
 class UIConfig:
-    mode: str = "tui"  # "tui" | "classic" | "plain"
-    mouse_enabled: bool = True
+    mode: str = "cli"  # "cli" | "tui" | "classic" | "plain"
+    mouse_enabled: bool = False
     show_logo: bool = True
     max_history: int = 500
 
@@ -132,33 +139,114 @@ class PromptsConfig:
 
 
 def default_models() -> List[ModelConfig]:
+    openai_url = os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1")
+    anthropic_url = os.environ.get("ANTHROPIC_BASE_URL", "https://api.anthropic.com/v1")
+    gemini_url = os.environ.get("GEMINI_BASE_URL", "https://generativelanguage.googleapis.com/v1beta")
+    ollama_url = os.environ.get("OLLAMA_HOST", "http://localhost:11434")
     return [
         ModelConfig(
             name="openai-default",
             provider="openai",
             model=os.environ.get("VAZIR_OPENAI_MODEL", "gpt-4.1"),
             api_key_env="OPENAI_API_KEY",
-            base_url=os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1"),
+            base_url=openai_url,
             cost_per_1k_input=0.002,
             cost_per_1k_output=0.008,
+            tier="primary",
+            priority=10,
+        ),
+        ModelConfig(
+            name="openai-fast",
+            provider="openai",
+            model="gpt-4.1-mini",
+            api_key_env="OPENAI_API_KEY",
+            base_url=openai_url,
+            cost_per_1k_input=0.0004,
+            cost_per_1k_output=0.0016,
+            tier="fast",
+            priority=20,
         ),
         ModelConfig(
             name="anthropic-default",
             provider="anthropic",
             model=os.environ.get("VAZIR_ANTHROPIC_MODEL", "claude-sonnet-4-20250514"),
             api_key_env="ANTHROPIC_API_KEY",
-            base_url=os.environ.get("ANTHROPIC_BASE_URL", "https://api.anthropic.com/v1"),
+            base_url=anthropic_url,
             cost_per_1k_input=0.003,
             cost_per_1k_output=0.015,
+            tier="primary",
+            priority=15,
+        ),
+        ModelConfig(
+            name="anthropic-fast",
+            provider="anthropic",
+            model="claude-haiku-4-5-20251001",
+            api_key_env="ANTHROPIC_API_KEY",
+            base_url=anthropic_url,
+            cost_per_1k_input=0.0008,
+            cost_per_1k_output=0.004,
+            tier="fast",
+            priority=25,
         ),
         ModelConfig(
             name="gemini-default",
             provider="gemini",
             model=os.environ.get("VAZIR_GEMINI_MODEL", "gemini-3.8-flash"),
             api_key_env="GEMINI_API_KEY",
-            base_url=os.environ.get("GEMINI_BASE_URL", "https://generativelanguage.googleapis.com/v1beta"),
+            base_url=gemini_url,
+            max_tokens=8192,
+            cost_per_1k_input=0.00075,
+            cost_per_1k_output=0.00375,
+            tier="primary",
+            priority=30,
+        ),
+        ModelConfig(
+            name="gemini-helium",
+            provider="gemini",
+            model="gemini-helium",
+            api_key_env="GEMINI_API_KEY",
+            base_url=gemini_url,
+            max_tokens=8192,
             cost_per_1k_input=0.0015,
             cost_per_1k_output=0.0075,
+            tier="primary",
+            priority=32,
+        ),
+        ModelConfig(
+            name="gemini-hydrogen",
+            provider="gemini",
+            model="gemini-4-hydrogen",
+            api_key_env="GEMINI_API_KEY",
+            base_url=gemini_url,
+            max_tokens=8192,
+            cost_per_1k_input=0.0015,
+            cost_per_1k_output=0.0075,
+            tier="primary",
+            priority=34,
+        ),
+        ModelConfig(
+            name="gemini-flash-lite",
+            provider="gemini",
+            model="gemini-3.5-flash-lite",
+            api_key_env="GEMINI_API_KEY",
+            base_url=gemini_url,
+            max_tokens=8192,
+            cost_per_1k_input=0.0003,
+            cost_per_1k_output=0.0025,
+            tier="fast",
+            priority=38,
+        ),
+        ModelConfig(
+            name="gemini-lite",
+            provider="gemini",
+            model="gemini-3.1-flash-lite",
+            api_key_env="GEMINI_API_KEY",
+            base_url=gemini_url,
+            max_tokens=8192,
+            cost_per_1k_input=0.00025,
+            cost_per_1k_output=0.0015,
+            tier="fast",
+            priority=40,
         ),
         ModelConfig(
             name="openrouter-default",
@@ -166,15 +254,79 @@ def default_models() -> List[ModelConfig]:
             model=os.environ.get("VAZIR_OPENROUTER_MODEL", "anthropic/claude-sonnet-4"),
             api_key_env="OPENROUTER_API_KEY",
             base_url="https://openrouter.ai/api/v1",
+            tier="primary",
+            priority=50,
+        ),
+        ModelConfig(
+            name="openrouter-fast",
+            provider="openrouter",
+            model="google/gemini-2.5-flash",
+            api_key_env="OPENROUTER_API_KEY",
+            base_url="https://openrouter.ai/api/v1",
+            tier="fast",
+            priority=55,
         ),
         ModelConfig(
             name="ollama-local",
             provider="ollama",
             model=os.environ.get("VAZIR_OLLAMA_MODEL", "qwen2.5-coder:14b"),
             api_key_env=None,
-            base_url=os.environ.get("OLLAMA_HOST", "http://localhost:11434"),
+            base_url=ollama_url,
+            tier="fast",
+            priority=90,
         ),
     ]
+
+
+def discover_ollama_models(base_url: Optional[str] = None, *, timeout: float = 1.0) -> List[str]:
+    """Запрашивает GET /api/tags у локальной Ollama и возвращает список установленных моделей."""
+    base = (base_url or os.environ.get("OLLAMA_HOST", "http://localhost:11434")).rstrip("/")
+    req = urllib.request.Request(f"{base}/api/tags", method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError, json.JSONDecodeError):
+        return []
+    names: List[str] = []
+    for item in data.get("models") or []:
+        if isinstance(item, dict) and item.get("name"):
+            names.append(str(item["name"]))
+    return names
+
+
+def merge_ollama_models(cfg: VazirConfig, discovered: List[str], *, base_url: Optional[str] = None) -> int:
+    """Добавляет скачанные модели Ollama в конфиг, не дублируя уже настроенные."""
+    if not discovered:
+        return 0
+    url = (base_url or os.environ.get("OLLAMA_HOST", "http://localhost:11434")).rstrip("/")
+    existing_ollama = {m.model for m in cfg.models if m.provider == "ollama"}
+    existing_names = {m.name for m in cfg.models}
+    added = 0
+    for tag in discovered:
+        if tag in existing_ollama:
+            continue
+        cand_name = f"ollama-{tag}"
+        if cand_name in existing_names:
+            continue
+        low = tag.lower()
+        is_fast = re.search(
+            r'(?:^|[:\-_])(0\.5b|1b|1\.5b|3b|4b|7b|8b|9b|mini|flash|small|nano|tiny)(?:$|[:\-_])',
+            low,
+        )
+        tier = "fast" if is_fast else "primary"
+        cfg.models.append(ModelConfig(
+            name=cand_name,
+            provider="ollama",
+            model=tag,
+            api_key_env=None,
+            base_url=url,
+            tier=tier,
+            priority=85,
+        ))
+        existing_ollama.add(tag)
+        existing_names.add(cand_name)
+        added += 1
+    return added
 
 
 @dataclass
@@ -216,6 +368,8 @@ def _model_to_dict(m: ModelConfig) -> Dict[str, Any]:
         "provider": m.provider,
         "model": m.model,
         "tier": m.tier,
+        "enabled": m.enabled,
+        "priority": m.priority,
         "max_tokens": m.max_tokens,
         "temperature": m.temperature,
         "timeout": m.timeout,
@@ -264,6 +418,7 @@ def save_cli_config(cfg: VazirConfig, target_dir: Optional[Path] = None) -> Path
         "project": {
             "auto_context_map": cfg.project.auto_context_map,
             "auto_lsp_check": cfg.project.auto_lsp_check,
+            "confirm_edits": cfg.project.confirm_edits,
             "notes_enabled": cfg.project.notes_enabled,
             "max_checkpoints": cfg.project.max_checkpoints,
             "command_timeout": cfg.project.command_timeout,
@@ -361,6 +516,8 @@ def _apply_models_dict(cfg: VazirConfig, raw: Dict[str, Any]) -> None:
                 cost_per_1k_input=float(item.get("cost_per_1k_input", 0.0)),
                 cost_per_1k_output=float(item.get("cost_per_1k_output", 0.0)),
                 tier=str(item.get("tier", "primary")).lower(),
+                enabled=bool(item.get("enabled", True)),
+                priority=int(item.get("priority", 100)),
             ))
         if parsed:
             cfg.models = parsed
@@ -370,7 +527,7 @@ def _apply_cli_dict(cfg: VazirConfig, raw: Dict[str, Any]) -> None:
     if isinstance(raw.get("ui"), dict):
         u = raw["ui"]
         mode = str(u.get("mode", cfg.ui.mode)).lower()
-        if mode in ("tui", "classic", "plain"):
+        if mode in ("cli", "tui", "classic", "plain"):
             cfg.ui.mode = mode
         if "mouse_enabled" in u:
             cfg.ui.mouse_enabled = bool(u["mouse_enabled"])
@@ -404,6 +561,8 @@ def _apply_cli_dict(cfg: VazirConfig, raw: Dict[str, Any]) -> None:
             cfg.project.auto_lsp_check = bool(p["auto_lsp_check"])
         if "auto_context_map" in p:
             cfg.project.auto_context_map = bool(p["auto_context_map"])
+        if "confirm_edits" in p:
+            cfg.project.confirm_edits = bool(p["confirm_edits"])
         if "max_checkpoints" in p:
             cfg.project.max_checkpoints = max(1, int(p["max_checkpoints"]))
         if "command_timeout" in p:

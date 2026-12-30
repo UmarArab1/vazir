@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import re
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from vazir.agent.router import LLMMessage, ModelRouter, ToolCall
+from vazir.agent.router import LLMMessage, ModelRouter, TaskCancelled, ToolCall
 from vazir.context.mapper import (
     collect_files,
     estimate_tokens,
@@ -27,6 +29,7 @@ from vazir.tools.fs import (
     grep,
     move_file,
     patch_file,
+    preview_patch,
     read_file,
     read_source,
     write_file,
@@ -273,7 +276,9 @@ class AgentLoop:
         on_event: Optional[Callable[[str, str], None]] = None,
         on_token: Optional[Callable[[str], None]] = None,
         confirm_fn: Optional[Callable[[str], bool]] = None,
+        edit_confirm_fn: Optional[Callable[[str, str], str]] = None,
         auto_confirm: bool = False,
+        confirm_edits: Optional[bool] = None,
     ) -> None:
         self.root = root.resolve()
         self.config = config
@@ -282,7 +287,9 @@ class AgentLoop:
         self.on_event = on_event
         self.on_token = on_token
         self.confirm_fn = confirm_fn
+        self.edit_confirm_fn = edit_confirm_fn
         self.auto_confirm = auto_confirm
+        self.confirm_edits = config.project.confirm_edits if confirm_edits is None else confirm_edits
 
     def _emit(self, kind: str, message: str) -> None:
         if self.on_event is not None:
@@ -309,11 +316,17 @@ class AgentLoop:
             state.messages.insert(0, LLMMessage(role="system", content=prompt_text))
 
     def _build_auto_context(self) -> str:
+        try:
+            if self.root == Path.home().resolve():
+                return ""
+        except OSError:
+            pass
         entries, _ = collect_files(
             self.root,
             all_files=False,
             ignore_dirs=self.config.project.ignore_dirs,
             ignore_files=self.config.project.ignore_files,
+            max_files=500,
         )
         if not entries:
             return ""
@@ -321,6 +334,74 @@ class AgentLoop:
         if len(tree_map) > 3500:
             tree_map = tree_map[:3500] + "\n... (карта сокращена)"
         return f"[AUTO CONTEXT MAP (depth=2)]\n{tree_map}"
+
+    def expand_file_mentions(self, text: str) -> str:
+        """Подкладывает содержимое/скелеты файлов из @path-упоминаний в текст задачи."""
+        matches = re.findall(r'(?<!\w)@([A-Za-z0-9_.\-/\\]+)', text)
+        if not matches:
+            return text
+        seen: set[str] = set()
+        blocks: List[str] = []
+        for raw in matches:
+            rel_clean = raw.rstrip(".,;:!?)\"'`")
+            target = resolve_inside(self.root, rel_clean)
+            if target is None or not target.is_file():
+                continue
+            norm = target.relative_to(self.root).as_posix()
+            if norm in seen:
+                continue
+            seen.add(norm)
+            try:
+                src = read_source(target)
+            except (OSError, ValueError):
+                continue
+            if len(src) <= 12_000:
+                ok, body = read_file(self.root, norm)
+                content = body if ok else src
+            else:
+                content = UniversalSkeletonExtractor.extract(src, target)
+            blocks.append(f"[ATTACHED FILE: {norm}]\n{content}")
+        if not blocks:
+            return text
+        return text + "\n\n" + "\n\n".join(blocks)
+
+    def _preview_edit(self, tc: ToolCall) -> Tuple[bool, str, str]:
+        """Возвращает (нужно_ли_подтверждение, заголовок, diff) перед изменением файла."""
+        args = tc.arguments if isinstance(tc.arguments, dict) else {}
+        rel = str(args.get("path", ""))
+        norm = self._norm_rel(rel)
+        if tc.name == "write_file":
+            old_text = self._snapshot_text(rel) or ""
+            new_text = str(args.get("content", "")).replace('\r\n', '\n')
+            return True, f"write_file: {norm}", compute_diff(old_text, new_text, norm)
+        if tc.name == "delete_file":
+            old_text = self._snapshot_text(rel)
+            if old_text is None:
+                return False, "", ""
+            return True, f"delete_file: {norm}", compute_diff(old_text, "", norm)
+        if tc.name == "move_file":
+            dst = self._norm_rel(str(args.get("to", "")))
+            return True, f"move_file: {norm} -> {dst}", f"--- a/{norm}\n+++ b/{dst}\n"
+        if tc.name == "apply_patch":
+            raw_edits = args.get("edits")
+            edits: Optional[List[Tuple[str, str]]] = None
+            if isinstance(raw_edits, list):
+                edits = [(str(i.get("search", "")), str(i.get("replace", ""))) for i in raw_edits if isinstance(i, dict)]
+            start_ln = int(args["start_line"]) if args.get("start_line") is not None else None
+            end_ln = int(args["end_line"]) if args.get("end_line") is not None else None
+            ok, diff, _ = preview_patch(
+                self.root,
+                rel,
+                str(args.get("search", "")),
+                str(args.get("replace", "")),
+                edits=edits,
+                start_line=start_ln,
+                end_line=end_ln,
+            )
+            if not ok:
+                return False, "", ""
+            return True, f"apply_patch: {norm}", diff
+        return False, "", ""
 
     def _truncate(self, text: str) -> str:
         limit = self.config.budget.max_tool_output_chars
@@ -687,21 +768,23 @@ class AgentLoop:
         state: Optional[AgentState] = None,
         *,
         on_token: Optional[Callable[[str], None]] = None,
+        cancel_event: Optional[threading.Event] = None,
     ) -> Tuple[str, AgentState]:
         """Выполняет автономный ReAct-цикл до финального ответа, бюджета или лимита шагов."""
         st = state or AgentState(messages=[LLMMessage(role="system", content=self._build_system_prompt())])
         self.refresh_system_prompt(st)
-        user_content = task
+        user_content = self.expand_file_mentions(task)
         if not st.steps and self.config.project.auto_context_map:
             auto_ctx = self._build_auto_context()
             if auto_ctx:
-                user_content = f"{auto_ctx}\n\n{task}"
+                user_content = f"{auto_ctx}\n\n{user_content}"
         st.messages.append(LLMMessage(role="user", content=user_content))
         token_cb = on_token if on_token is not None else self.on_token
 
         baseline_cps = {cp["id"] for cp in SafetyManager.list_checkpoints(self.root)}
         first_task_cp: Optional[str] = None
         task_modified_files: List[str] = []
+        task_allow_all_edits = False
         start_cost = st.total_cost_usd
         start_in = st.total_input_tokens
         start_out = st.total_output_tokens
@@ -712,6 +795,8 @@ class AgentLoop:
 
         try:
             for step_idx in range(1, self.config.budget.max_steps + 1):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise TaskCancelled("Задача остановлена пользователем.")
                 if st.total_cost_usd >= self.config.budget.max_cost_usd:
                     msg = f"Остановлено: достигнут лимит бюджета (${self.config.budget.max_cost_usd:.2f})."
                     self._emit("budget", msg)
@@ -730,9 +815,12 @@ class AgentLoop:
                     st.messages,
                     tools=TOOL_SCHEMAS,
                     on_token=_token_hook if token_cb is not None else None,
+                    cancel_event=cancel_event,
                 )
                 if streamed_any:
                     self._emit("stream_end", "")
+                if cancel_event is not None and cancel_event.is_set():
+                    raise TaskCancelled("Задача остановлена пользователем.")
 
                 task_steps += 1
                 last_model = resp.model or resp.model_name
@@ -763,15 +851,40 @@ class AgentLoop:
 
                 loop_stop_msg: Optional[str] = None
                 for tc in resp.tool_calls:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise TaskCancelled("Задача остановлена пользователем.")
                     self._emit("tool_call", f"{tc.name}({tc.arguments})")
-                    if first_task_cp is not None and tc.name in ("write_file", "apply_patch", "delete_file", "move_file"):
-                        args_dict = tc.arguments if isinstance(tc.arguments, dict) else {}
-                        for pkey in ("path", "to"):
-                            if args_dict.get(pkey):
-                                target_pre = resolve_inside(self.root, str(args_dict.get(pkey, "")))
-                                if target_pre is not None:
-                                    SafetyManager.add_file_to_checkpoint(self.root, first_task_cp, target_pre)
-                    result = self.dispatch_tool(tc, state=st, step_idx=step_idx)
+
+                    skipped_by_user = False
+                    if (
+                        self.confirm_edits
+                        and not task_allow_all_edits
+                        and tc.name in ("write_file", "apply_patch", "delete_file", "move_file")
+                        and self.edit_confirm_fn is not None
+                    ):
+                        need_ask, summary, diff_preview = self._preview_edit(tc)
+                        if need_ask:
+                            choice = self.edit_confirm_fn(summary, diff_preview)
+                            if choice == "allow_all":
+                                task_allow_all_edits = True
+                            elif choice == "skip":
+                                skipped_by_user = True
+
+                    if skipped_by_user:
+                        result = ToolResult(
+                            name=tc.name,
+                            ok=False,
+                            output="Правка пропущена пользователем (--confirm-edits).",
+                        )
+                    else:
+                        if first_task_cp is not None and tc.name in ("write_file", "apply_patch", "delete_file", "move_file"):
+                            args_dict = tc.arguments if isinstance(tc.arguments, dict) else {}
+                            for pkey in ("path", "to"):
+                                if args_dict.get(pkey):
+                                    target_pre = resolve_inside(self.root, str(args_dict.get(pkey, "")))
+                                    if target_pre is not None:
+                                        SafetyManager.add_file_to_checkpoint(self.root, first_task_cp, target_pre)
+                        result = self.dispatch_tool(tc, state=st, step_idx=step_idx)
                     if first_task_cp is None:
                         for cp in SafetyManager.list_checkpoints(self.root):
                             if cp["id"] not in baseline_cps:
@@ -838,6 +951,10 @@ class AgentLoop:
 
             msg = f"Остановлено: превышен лимит шагов ({self.config.budget.max_steps})."
             self._emit("limit", msg)
+            return msg, st
+        except TaskCancelled:
+            msg = "Задача остановлена пользователем."
+            self._emit("cancelled", msg)
             return msg, st
         finally:
             if first_task_cp is not None:
