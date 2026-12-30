@@ -1,0 +1,233 @@
+"""Тесты для vazir.tools (fs, runner, lsp), vazir.context и vazir.ui."""
+
+from pathlib import Path
+
+from vazir.context.mapper import build_changed_summary, collect_files, find_files, render_code_map, render_tree
+from vazir.context.notes import add_note, load_notes, notes_block
+from vazir.context.skeleton import UniversalImportTracer, UniversalSkeletonExtractor
+from vazir.tools.fs import apply_patch, apply_patches, compute_diff, delete_file, grep, read_file, write_file
+from vazir.tools.lsp import LSPClient, LSPManager
+from vazir.tools.runner import ExecutionRunner
+from vazir.ui import VazirUI
+
+
+def test_fs_read_write_patch_delete_diff_and_grep(tmp_path: Path):
+    ok, msg = write_file(tmp_path, "src/demo.py", "def add(a, b):\n    return a + b\n")
+    assert ok, msg
+
+    ok, out = read_file(tmp_path, "src/demo.py", 1, 2)
+    assert ok
+    assert "1 | def add(a, b):" in out
+    assert "2 |     return a + b" in out
+
+    ok, msg = apply_patch(
+        tmp_path / "src/demo.py",
+        "return a + b",
+        "return a + b + 1",
+    )
+    assert ok
+    assert "exact match" in msg
+    assert "2 |     return a + b + 1" in msg
+
+    ok, msg = apply_patch(
+        tmp_path / "src/demo.py",
+        "\t\treturn a + b + 1",
+        "\t\treturn a * b",
+    )
+    assert ok
+    assert "smart tabs/indent match" in msg
+    assert "    return a * b" in (tmp_path / "src/demo.py").read_text(encoding="utf-8")
+
+    diff = compute_diff("a = 1\n", "a = 2\n", "src/demo.py")
+    assert "-a = 1" in diff
+    assert "+a = 2" in diff
+
+    ok, hits = grep(tmp_path, r"a \* b")
+    assert ok
+    assert "src/demo.py:2:" in hits
+
+    ok, _ = delete_file(tmp_path, "src/demo.py")
+    assert ok
+    assert not (tmp_path / "src/demo.py").exists()
+
+    # CRLF preservation without doubling \r
+    crlf_target = tmp_path / "win.txt"
+    crlf_target.write_bytes(b"a\r\nb\r\n")
+    ok, _ = write_file(tmp_path, "win.txt", "x\r\ny\r\n")
+    assert ok
+    assert crlf_target.read_bytes() == b"x\r\ny\r\n"
+
+
+def test_skeleton_c_family_lexical_scanner_and_context(tmp_path: Path):
+    c_code = '''#include "hdr.h"
+// comment with fake brace {
+/* multi-line comment
+   with } and {
+*/
+int multi_sig(
+    int a,
+    const char *msg
+) {
+    const char *s = "} fake close";
+    if (a > 0) {
+        return a;
+    }
+    return 0;
+}
+
+void allman_fn(int x)
+{
+    int y = x + 1;
+}
+'''
+    skel_c = UniversalSkeletonExtractor.extract(c_code, tmp_path / "test.c")
+    assert "int multi_sig(" in skel_c
+    assert "const char *msg" in skel_c
+    assert ") { /* ... */ }" in skel_c
+    assert "void allman_fn(int x) { /* ... */ }" in skel_c
+    assert "fake close" not in skel_c
+    assert "int y = x + 1;" not in skel_c
+
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+    (tmp_path / "pkg" / "sub.py").write_text("VAL = 1\n", encoding="utf-8")
+    (tmp_path / "lib.py").write_text("def helper(x):\n    \"\"\"doc\"\"\"\n    return x * 2\n", encoding="utf-8")
+    (tmp_path / "app.py").write_text(
+        "from lib import helper\nfrom pkg import sub\nprint(helper(sub.VAL))\n",
+        encoding="utf-8",
+    )
+    (tmp_path / ".env").write_text("SECRET=1", encoding="utf-8")
+
+    entries, hidden = collect_files(tmp_path, all_files=False, use_git=False)
+    assert [e.rel for e in entries] == ["app.py", "lib.py", "pkg/__init__.py", "pkg/sub.py"]
+    assert hidden == 1
+    assert "app.py" in "\n".join(render_tree(entries))
+
+    deps = UniversalImportTracer.trace(tmp_path / "app.py", tmp_path)
+    assert (tmp_path / "lib.py").resolve() in deps
+    assert (tmp_path / "pkg" / "sub.py").resolve() in deps
+
+    ok, note_msg = add_note(tmp_path, "Use pytest for checks")
+    assert ok
+    assert "NOTES.md" in note_msg
+    assert "Use pytest for checks" in load_notes(tmp_path)
+    assert "PROJECT NOTES (.ai/NOTES.md):" in notes_block(tmp_path)
+
+    ok_chg, msg_chg = build_changed_summary(tmp_path)
+    assert not ok_chg
+    assert "git" in msg_chg
+
+
+def test_apply_patches_atomic_and_grep_ignores_ignored_dirs(tmp_path: Path):
+    target = tmp_path / "mod.py"
+    target.write_text("a = 1\nb = 2\nc = 3\n", encoding="utf-8")
+
+    ok_fail, msg_fail = apply_patches(target, [("a = 1", "a = 10"), ("missing", "x")])
+    assert not ok_fail
+    assert "Правка #2" in msg_fail
+    assert target.read_text(encoding="utf-8") == "a = 1\nb = 2\nc = 3\n"
+
+    ok, msg = apply_patches(target, [("a = 1", "a = 10"), ("c = 3", "c = 30")])
+    assert ok
+    assert "Применено правок: 2" in msg
+    assert target.read_text(encoding="utf-8") == "a = 10\nb = 2\nc = 30\n"
+
+    (tmp_path / "node_modules" / "pkg").mkdir(parents=True)
+    (tmp_path / "node_modules" / "pkg" / "x.js").write_text("NEEDLE\n", encoding="utf-8")
+    (tmp_path / "src").mkdir(exist_ok=True)
+    (tmp_path / "src" / "app.js").write_text("NEEDLE\n", encoding="utf-8")
+
+    ok_g, hits = grep(tmp_path, "NEEDLE", file_glob="**/*.js")
+    assert ok_g
+    assert "src/app.js:1:" in hits
+    assert "node_modules" not in hits
+
+
+def test_skeleton_line_numbers_syntax_error_find_files_and_ui_logo(tmp_path: Path, capsys):
+    py_src = (
+        "# top comment\n"
+        "def greet(name: str) -> str:\n"
+        "    \"\"\"Return greeting.\"\"\"\n"
+        "    msg = f'hi {name}'\n"
+        "    return msg\n"
+    )
+    skel_py = UniversalSkeletonExtractor.extract(py_src, tmp_path / "g.py")
+    assert "# top comment" in skel_py
+    assert '"""Return greeting."""' in skel_py
+    assert "# L2-5" in skel_py
+    assert "msg = f'hi {name}'" not in skel_py
+
+    broken_py = "def broken(:\n    pass\n"
+    skel_bad = UniversalSkeletonExtractor.extract(broken_py, tmp_path / "bad.py")
+    assert "SyntaxError" in skel_bad
+
+    c_src = "int f(int x) {\n    return x + 1;\n}\n"
+    skel_c = UniversalSkeletonExtractor.extract(c_src, tmp_path / "f.c")
+    assert "// L1-3" in skel_c
+
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / "one.py").write_text("x = 1\n", encoding="utf-8")
+    ok_f, found = find_files(tmp_path, "*.py", sub_path="sub")
+    assert ok_f
+    assert "sub/one.py" in found
+
+    entries, _ = collect_files(tmp_path, all_files=False, use_git=False)
+    code_map = render_code_map(tmp_path, entries, depth=1)
+    assert "sub/" in code_map
+
+    ui = VazirUI(force_plain=True, enable_history=False)
+    ui.show_banner("0.1.0", "demo")
+    ui.show_stats(2, 1500, 200, 0.0123, "gpt-4.1")
+    out = capsys.readouterr().out
+    assert "██╗   ██╗" in out
+    assert "[2 steps | 1.5k in / 200 out | $0.0123 | gpt-4.1]" in out
+
+
+def test_runner_confirm_fn_lsp_and_ui(tmp_path: Path, capsys):
+    assert ExecutionRunner.is_trusted("pytest -q")
+    assert not ExecutionRunner.is_trusted("pytest; rm -rf /")
+    assert not ExecutionRunner.is_trusted("pytest\rrm -rf /")
+    assert not ExecutionRunner.is_trusted("curl http://example.com")
+
+    # Недоверенная команда без confirm_fn отклоняется безопасно без input()
+    ok, msg = ExecutionRunner.run_streaming('python -c "print(1)"', tmp_path)
+    assert not ok
+    assert "denied" in msg
+
+    # С confirm_fn -> True выполняется и стримит строки
+    streamed = []
+    ok, out = ExecutionRunner.run_streaming(
+        'python -c "print(123)"',
+        tmp_path,
+        on_line=streamed.append,
+        confirm_fn=lambda cmd: "123" in cmd,
+    )
+    assert ok
+    assert "123" in streamed
+    assert "SUCCESS" in out
+
+    (tmp_path / "sample.unknownext").write_text("x", encoding="utf-8")
+    lsp = LSPManager(tmp_path)
+    ok, diags, msg = lsp.check_file("sample.unknownext")
+    assert ok
+    assert diags == []
+    assert "не установлен" in msg
+
+    client = LSPClient(["fake"], tmp_path, timeout=0.05)
+    assert client._read_message() is None
+    sent = []
+    client._send = sent.append  # type: ignore[method-assign]
+    client._inbox.put({"jsonrpc": "2.0", "id": 99, "method": "workspace/configuration", "params": {"items": [{}]}})
+    assert client._read_message() is not None
+    assert sent == [{"jsonrpc": "2.0", "id": 99, "result": [{}]}]
+
+    ui = VazirUI(force_plain=True)
+    ui.show_event("diff", "-a\n+b")
+    captured = capsys.readouterr().out
+    assert "+b" in captured
+
+    ui_auto = VazirUI()
+    ui_auto.show_info("  - gemini-default [key found] /tree [depth]")
+    out_auto = capsys.readouterr().out
+    assert "[key found]" in out_auto
+    assert "[depth]" in out_auto

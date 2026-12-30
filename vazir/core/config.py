@@ -1,0 +1,280 @@
+"""Конфигурация моделей, лимитов бюджета, правил проекта и базовых констант."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+DEFAULT_IGNORE_DIRS: Set[str] = {
+    '.git', '.svn', '.hg', '__pycache__', 'node_modules', 'build', 'dist',
+    'venv', '.venv', 'env', '.idea', '.vscode', 'obj', 'bin', '.dart_tool',
+    '.gradle', 'gradle', 'target', 'vendor', 'Pods', '.next', '.nuxt',
+    'coverage', '.pytest_cache', '.mypy_cache', '.ai_backups', '.ai',
+}
+
+DEFAULT_IGNORE_FILES: Set[str] = {
+    'package-lock.json', 'yarn.lock', 'pnpm-lock.yaml', 'composer.lock',
+    'Cargo.lock', 'poetry.lock', 'Gemfile.lock', 'pubspec.lock',
+}
+
+SECRET_FILES_PATTERNS: Set[str] = {
+    '.env', '.env.local', '.env.production', 'id_rsa', 'id_ed25519',
+    'id_dsa', 'id_ecdsa', 'serviceaccountkey.json', 'credentials.json',
+    '.npmrc', '.pypirc', '.netrc',
+}
+SECRET_EXTENSIONS: Set[str] = {'.pem', '.key', '.p12', '.pfx', '.keystore', '.jks'}
+
+CODE_EXTENSIONS: Set[str] = {
+    '.dart', '.py', '.js', '.jsx', '.ts', '.tsx', '.vue', '.svelte',
+    '.html', '.css', '.scss', '.go', '.rs', '.java', '.kt', '.kts',
+    '.scala', '.groovy', '.gradle', '.c', '.cpp', '.h', '.hpp', '.cc',
+    '.cs', '.swift', '.php', '.rb', '.json', '.yaml', '.yml', '.toml',
+    '.xml', '.sql', '.md', '.proto', '.asm', '.s', '.ld', '.glsl', '.vert',
+    '.frag', '.sh', '.bat', '.ps1',
+}
+
+SAFE_COMMAND_PREFIXES: Set[str] = {
+    'make', 'ninja', 'cmake', 'pytest', 'python -m unittest', 'npm test',
+    'npm run', 'cargo test', 'cargo check', 'cargo build',
+    'flutter test', 'flutter analyze', 'flutter build', 'go test', 'go vet',
+    'golangci-lint', 'tsc', 'ruff', 'black --check', 'mvn test',
+    'gradle test', 'git diff', 'git status',
+}
+
+SHELL_META = re.compile(r'[;&|`$<>\r\n\x00]')
+
+BACKUP_DIR_NAME = ".ai_backups"
+AI_DIR_NAME = ".ai"
+CONFIG_FILE_CANDIDATES: Tuple[str, ...] = (
+    ".vazir.json",
+    ".ai/config.json",
+    ".vazir.toml",
+    ".ai/config.toml",
+)
+
+MAX_CHECKPOINTS = 20
+MAX_TEXT_BYTES = 500_000
+MAX_NOTES_BYTES = 20_000
+COMMAND_TIMEOUT = 120
+
+
+@dataclass
+class ModelConfig:
+    name: str
+    provider: str
+    model: str
+    api_key_env: Optional[str] = None
+    base_url: Optional[str] = None
+    max_tokens: int = 4096
+    temperature: float = 0.2
+    timeout: int = 90
+    cost_per_1k_input: float = 0.0
+    cost_per_1k_output: float = 0.0
+    tier: str = "primary"
+
+    def resolve_api_key(self) -> Optional[str]:
+        if not self.api_key_env:
+            return None
+        val = os.environ.get(self.api_key_env)
+        if not val and self.provider == "gemini" and self.api_key_env == "GEMINI_API_KEY":
+            val = os.environ.get("GOOGLE_API_KEY")
+        return val
+
+
+@dataclass
+class BudgetConfig:
+    max_steps: int = 20
+    max_cost_usd: float = 1.0
+    max_context_tokens: int = 120_000
+    max_tool_output_chars: int = 16_000
+
+
+@dataclass
+class ProjectConfig:
+    ignore_dirs: Set[str] = field(default_factory=lambda: set(DEFAULT_IGNORE_DIRS))
+    ignore_files: Set[str] = field(default_factory=lambda: set(DEFAULT_IGNORE_FILES))
+    safe_command_prefixes: Set[str] = field(default_factory=lambda: set(SAFE_COMMAND_PREFIXES))
+    verification_commands: List[str] = field(default_factory=list)
+    notes_enabled: bool = True
+    auto_lsp_check: bool = True
+    max_checkpoints: int = MAX_CHECKPOINTS
+    command_timeout: int = COMMAND_TIMEOUT
+
+
+def default_models() -> List[ModelConfig]:
+    return [
+        ModelConfig(
+            name="openai-default",
+            provider="openai",
+            model=os.environ.get("VAZIR_OPENAI_MODEL", "gpt-4.1"),
+            api_key_env="OPENAI_API_KEY",
+            base_url=os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1"),
+            cost_per_1k_input=0.002,
+            cost_per_1k_output=0.008,
+        ),
+        ModelConfig(
+            name="anthropic-default",
+            provider="anthropic",
+            model=os.environ.get("VAZIR_ANTHROPIC_MODEL", "claude-sonnet-4-20250514"),
+            api_key_env="ANTHROPIC_API_KEY",
+            base_url=os.environ.get("ANTHROPIC_BASE_URL", "https://api.anthropic.com/v1"),
+            cost_per_1k_input=0.003,
+            cost_per_1k_output=0.015,
+        ),
+        ModelConfig(
+            name="gemini-default",
+            provider="gemini",
+            model=os.environ.get("VAZIR_GEMINI_MODEL", "gemini-3.8-flash"),
+            api_key_env="GEMINI_API_KEY",
+            base_url=os.environ.get("GEMINI_BASE_URL", "https://generativelanguage.googleapis.com/v1beta"),
+            cost_per_1k_input=0.0015,
+            cost_per_1k_output=0.0075,
+        ),
+        ModelConfig(
+            name="openrouter-default",
+            provider="openrouter",
+            model=os.environ.get("VAZIR_OPENROUTER_MODEL", "anthropic/claude-sonnet-4"),
+            api_key_env="OPENROUTER_API_KEY",
+            base_url="https://openrouter.ai/api/v1",
+        ),
+        ModelConfig(
+            name="ollama-local",
+            provider="ollama",
+            model=os.environ.get("VAZIR_OLLAMA_MODEL", "qwen2.5-coder:14b"),
+            api_key_env=None,
+            base_url=os.environ.get("OLLAMA_HOST", "http://localhost:11434"),
+        ),
+    ]
+
+
+@dataclass
+class VazirConfig:
+    models: List[ModelConfig] = field(default_factory=default_models)
+    budget: BudgetConfig = field(default_factory=BudgetConfig)
+    project: ProjectConfig = field(default_factory=ProjectConfig)
+    source_path: Optional[Path] = None
+    user_config_path: Optional[Path] = None
+    warnings: List[str] = field(default_factory=list)
+
+
+def user_config_candidates() -> Tuple[Path, ...]:
+    home = Path.home()
+    return (
+        home / ".config" / "vazir" / "config.toml",
+        home / ".config" / "vazir" / "config.json",
+        home / ".vazir.toml",
+        home / ".vazir.json",
+    )
+
+
+def _load_toml(path: Path) -> Dict[str, Any]:
+    try:
+        import tomllib
+    except ImportError:
+        try:
+            import tomli as tomllib
+        except ImportError as e:
+            raise ValueError("для чтения TOML на Python < 3.11 установите пакет tomli") from e
+    with open(path, 'rb') as f:
+        data = tomllib.load(f)
+    if not isinstance(data, dict):
+        raise ValueError("корень TOML-конфига должен быть таблицей")
+    return data
+
+
+def _load_raw_config(path: Path) -> Dict[str, Any]:
+    if path.suffix.lower() == '.toml':
+        return _load_toml(path)
+    data = json.loads(path.read_text(encoding='utf-8'))
+    if not isinstance(data, dict):
+        raise ValueError("корень JSON-конфига должен быть объектом")
+    return data
+
+
+def _apply_dict(cfg: VazirConfig, raw: Dict[str, Any]) -> None:
+    if isinstance(raw.get("models"), list):
+        parsed: List[ModelConfig] = []
+        for item in raw["models"]:
+            if not isinstance(item, dict) or not {"name", "provider", "model"} <= item.keys():
+                continue
+            parsed.append(ModelConfig(
+                name=str(item["name"]),
+                provider=str(item["provider"]).lower(),
+                model=str(item["model"]),
+                api_key_env=item.get("api_key_env"),
+                base_url=item.get("base_url"),
+                max_tokens=int(item.get("max_tokens", 4096)),
+                temperature=float(item.get("temperature", 0.2)),
+                timeout=int(item.get("timeout", 90)),
+                cost_per_1k_input=float(item.get("cost_per_1k_input", 0.0)),
+                cost_per_1k_output=float(item.get("cost_per_1k_output", 0.0)),
+                tier=str(item.get("tier", "primary")).lower(),
+            ))
+        if parsed:
+            cfg.models = parsed
+
+    if isinstance(raw.get("budget"), dict):
+        b = raw["budget"]
+        cfg.budget = BudgetConfig(
+            max_steps=int(b.get("max_steps", cfg.budget.max_steps)),
+            max_cost_usd=float(b.get("max_cost_usd", cfg.budget.max_cost_usd)),
+            max_context_tokens=int(b.get("max_context_tokens", cfg.budget.max_context_tokens)),
+            max_tool_output_chars=int(b.get("max_tool_output_chars", cfg.budget.max_tool_output_chars)),
+        )
+
+    if isinstance(raw.get("project"), dict):
+        p = raw["project"]
+        if isinstance(p.get("ignore_dirs"), list):
+            cfg.project.ignore_dirs |= {str(x) for x in p["ignore_dirs"]}
+        if isinstance(p.get("ignore_files"), list):
+            cfg.project.ignore_files |= {str(x) for x in p["ignore_files"]}
+        if isinstance(p.get("safe_command_prefixes"), list):
+            cfg.project.safe_command_prefixes |= {str(x) for x in p["safe_command_prefixes"]}
+        if isinstance(p.get("verification_commands"), list):
+            cfg.project.verification_commands = [str(x) for x in p["verification_commands"]]
+        if "notes_enabled" in p:
+            cfg.project.notes_enabled = bool(p["notes_enabled"])
+        if "auto_lsp_check" in p:
+            cfg.project.auto_lsp_check = bool(p["auto_lsp_check"])
+        if "max_checkpoints" in p:
+            cfg.project.max_checkpoints = max(1, int(p["max_checkpoints"]))
+        if "command_timeout" in p:
+            cfg.project.command_timeout = max(1, int(p["command_timeout"]))
+
+
+def load_config(
+    root: Path,
+    explicit_path: Optional[Path] = None,
+    *,
+    include_user_config: bool = True,
+) -> VazirConfig:
+    cfg = VazirConfig()
+
+    if include_user_config:
+        for user_path in user_config_candidates():
+            if user_path.is_file():
+                try:
+                    _apply_dict(cfg, _load_raw_config(user_path))
+                    cfg.user_config_path = user_path
+                except (OSError, ValueError, TypeError) as e:
+                    cfg.warnings.append(f"Не удалось загрузить пользовательский конфиг {user_path}: {e}")
+                break
+
+    if explicit_path is not None and not explicit_path.is_file():
+        cfg.warnings.append(f"Указанный файл конфигурации не найден: {explicit_path}")
+        return cfg
+
+    candidates = [explicit_path] if explicit_path else [root / rel for rel in CONFIG_FILE_CANDIDATES]
+    for path in candidates:
+        if path is not None and path.is_file():
+            try:
+                _apply_dict(cfg, _load_raw_config(path))
+                cfg.source_path = path
+            except (OSError, ValueError, TypeError) as e:
+                cfg.warnings.append(f"Ошибка в файле конфигурации {path}: {e}")
+            break
+    return cfg

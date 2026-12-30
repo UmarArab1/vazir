@@ -1,0 +1,356 @@
+"""Операции с файлами: read_file, write_file, patch_file, delete_file, grep и unified diff."""
+
+from __future__ import annotations
+
+import difflib
+import os
+import re
+import shutil
+from pathlib import Path
+from typing import List, Optional, Set, Tuple
+
+from vazir.context.mapper import match_glob
+from vazir.core.config import DEFAULT_IGNORE_DIRS, MAX_CHECKPOINTS, MAX_TEXT_BYTES
+from vazir.core.safety import SafetyManager
+from vazir.core.security import is_allowed, is_secret, resolve_inside
+
+
+def read_text(path: Path, strict: bool = False) -> Tuple[str, str]:
+    """Возвращает (текст с LF, исходный перевод строки), чтобы CRLF-файлы не превращались в LF."""
+    with open(path, 'r', encoding='utf-8', errors='strict' if strict else 'replace', newline='') as f:
+        raw = f.read()
+    return raw.replace('\r\n', '\n'), '\r\n' if '\r\n' in raw else '\n'
+
+
+def write_text(path: Path, text: str, eol: str = '\n') -> None:
+    """Запись через временный файл: сбой посреди записи не оставит обрезанный исходник."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    normalized = text.replace('\r\n', '\n')
+    data = normalized.replace('\n', eol) if eol != '\n' else normalized
+    tmp = path.with_name(path.name + ".ai_tmp")
+    try:
+        with open(tmp, 'w', encoding='utf-8', newline='') as f:
+            f.write(data)
+        if path.exists():
+            shutil.copymode(path, tmp)
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def read_source(p: Path) -> str:
+    """Читает исходник с проверкой размера и бинарности."""
+    if p.stat().st_size > MAX_TEXT_BYTES:
+        raise ValueError(f"файл больше {MAX_TEXT_BYTES // 1000} KB")
+    data = p.read_bytes()
+    if b'\0' in data[:8192]:
+        raise ValueError("бинарный файл")
+    return data.decode('utf-8', errors='replace').replace('\r\n', '\n')
+
+
+def compute_diff(old_text: str, new_text: str, rel_path: str) -> str:
+    """Строит unified diff для отображения в UI."""
+    old_lines = old_text.splitlines(keepends=True)
+    new_lines = new_text.splitlines(keepends=True)
+    return "".join(difflib.unified_diff(
+        old_lines,
+        new_lines,
+        fromfile=f"a/{rel_path}",
+        tofile=f"b/{rel_path}",
+    ))
+
+
+def read_file(
+    root: Path,
+    rel: str,
+    start_line: int = 1,
+    end_line: Optional[int] = None,
+) -> Tuple[bool, str]:
+    """Читает файл внутри проекта и возвращает содержимое с номерами строк."""
+    target = resolve_inside(root, rel)
+    if target is None:
+        return False, f"Заблокировано (вне проекта, секрет или пустой путь): {rel}"
+    if not target.is_file():
+        return False, f"Файл не найден: {rel}"
+
+    try:
+        content = read_source(target)
+    except (OSError, ValueError) as e:
+        return False, f"Не удалось прочитать {rel}: {e}"
+
+    lines = content.split('\n')
+    total = len(lines)
+    start = max(1, int(start_line))
+    end = total if end_line is None else min(total, int(end_line))
+    if start > total:
+        return False, f"start_line={start} выходит за пределы файла ({total} строк)."
+    if end < start:
+        return False, f"end_line={end} меньше start_line={start}."
+
+    width = len(str(end))
+    numbered = [f"{idx:>{width}} | {lines[idx - 1]}" for idx in range(start, end + 1)]
+    header = f"# {target.relative_to(root).as_posix()} (lines {start}-{end} of {total})"
+    return True, "\n".join([header, *numbered])
+
+
+def write_file(
+    root: Path,
+    rel: str,
+    content: str,
+    *,
+    checkpoint: bool = True,
+    max_checkpoints: int = MAX_CHECKPOINTS,
+) -> Tuple[bool, str]:
+    """Атомарно записывает файл внутри проекта с опциональным чекпоинтом."""
+    target = resolve_inside(root, rel)
+    if target is None:
+        return False, f"Заблокировано (вне проекта, секрет или пустой путь): {rel}"
+
+    try:
+        if checkpoint:
+            SafetyManager.create_checkpoint(
+                root, [target], label=f"write {rel}", max_checkpoints=max_checkpoints
+            )
+        eol = '\r\n' if target.is_file() and b'\r\n' in target.read_bytes()[:65536] else '\n'
+        write_text(target, content, eol)
+    except OSError as e:
+        return False, f"Ошибка записи {rel}: {e}"
+    line_count = content.count('\n') + (1 if content and not content.endswith('\n') else 0)
+    return True, f"Файл записан: {rel} ({line_count} строк)"
+
+
+def delete_file(
+    root: Path,
+    rel: str,
+    *,
+    checkpoint: bool = True,
+    max_checkpoints: int = MAX_CHECKPOINTS,
+) -> Tuple[bool, str]:
+    """Удаляет файл внутри проекта с сохранением чекпоинта для отката."""
+    target = resolve_inside(root, rel)
+    if target is None:
+        return False, f"Заблокировано (вне проекта, секрет или пустой путь): {rel}"
+    if not target.is_file():
+        return False, f"Файл не найден: {rel}"
+    try:
+        if checkpoint:
+            SafetyManager.create_checkpoint(
+                root, [target], label=f"delete {rel}", max_checkpoints=max_checkpoints
+            )
+        target.unlink()
+    except OSError as e:
+        return False, f"Ошибка удаления {rel}: {e}"
+    return True, f"Файл удален: {rel}"
+
+
+def _indent_of(line: str) -> str:
+    return line[:len(line) - len(line.lstrip())]
+
+
+def _adapt_indent(line_indent: str, search_indent: str, file_indent: str) -> str:
+    if line_indent.startswith(search_indent):
+        return file_indent + line_indent[len(search_indent):]
+    if search_indent.startswith(line_indent):
+        dedent_len = min(len(file_indent), len(search_indent) - len(line_indent))
+        return file_indent[:len(file_indent) - dedent_len]
+
+    # Смешанные табы и пробелы: считаем относительный сдвиг по ширине отступа.
+    delta = len(line_indent.expandtabs(4)) - len(search_indent.expandtabs(4))
+    unit = "\t" if "\t" in file_indent else " "
+    if delta > 0:
+        step = "\t" * max(1, delta // 4) if unit == "\t" else " " * delta
+        return file_indent + step
+    if delta < 0:
+        if unit == "\t":
+            cut = min(len(file_indent), max(1, (-delta) // 4))
+            return file_indent[:-cut] if cut else file_indent
+        return file_indent[:max(0, len(file_indent) + delta)]
+    return file_indent
+
+
+def _snippet_around(text: str, start_line_0: int, span_lines: int, pad: int = 3) -> str:
+    lines = text.split('\n')
+    lo = max(0, start_line_0 - pad)
+    hi = min(len(lines), start_line_0 + max(1, span_lines) + pad)
+    width = len(str(hi))
+    return "\n".join(f"{idx + 1:>{width}} | {lines[idx]}" for idx in range(lo, hi))
+
+
+def _patch_in_memory(content: str, search: str, replace: str) -> Tuple[bool, str, str, int, int]:
+    search = search.replace('\r\n', '\n').strip('\n')
+    replace = replace.replace('\r\n', '\n').strip('\n')
+    if not search.strip():
+        return False, "Блок search пуст.", content, 0, 0
+
+    count = content.count(search)
+    if count > 1:
+        return False, f"Блок search неоднозначен ({count} точных совпадений). Добавьте контекста.", content, 0, 0
+    if count == 1:
+        idx = content.index(search)
+        start_line = content[:idx].count('\n')
+        new_content = content.replace(search, replace, 1)
+        span = replace.count('\n') + 1 if replace else 0
+        return True, "Патч успешно применен (exact match)", new_content, start_line, span
+
+    lines = content.split('\n')
+    stripped = [l.strip() for l in lines]
+    search_lines = search.split('\n')
+    wanted = [l.strip() for l in search_lines]
+    n = len(search_lines)
+
+    hits = [i for i in range(len(lines) - n + 1) if stripped[i:i + n] == wanted]
+    if len(hits) > 1:
+        return False, f"Неоднозначное совпадение: найдено {len(hits)} подходящих мест.", content, 0, 0
+    if not hits:
+        return (
+            False,
+            "Блок search не найден в файле. Возможно, реальный код отличается от предположений модели.",
+            content,
+            0,
+            0,
+        )
+
+    start = hits[0]
+    anchor = next(i for i, l in enumerate(search_lines) if l.strip())
+    file_indent = _indent_of(lines[start + anchor])
+    search_indent = _indent_of(search_lines[anchor])
+
+    adapted: List[str] = []
+    for line in replace.split('\n'):
+        if not line.strip():
+            adapted.append("")
+            continue
+        adapted_indent = _adapt_indent(_indent_of(line), search_indent, file_indent)
+        adapted.append(adapted_indent + line.strip())
+
+    new_content = '\n'.join(lines[:start] + adapted + lines[start + n:])
+    return True, "Патч успешно применен (smart tabs/indent match)", new_content, start, len(adapted)
+
+
+def apply_patch(target: Path, search: str, replace: str) -> Tuple[bool, str]:
+    """Применяет патч: сначала точное совпадение, затем умное сопоставление отступов."""
+    if not target.is_file():
+        return False, f"Файл не найден: {target.name}"
+    if target.stat().st_size > MAX_TEXT_BYTES:
+        return False, f"Файл больше {MAX_TEXT_BYTES // 1000} KB — патч пропущен."
+    try:
+        content, eol = read_text(target, strict=True)
+    except UnicodeDecodeError:
+        return False, "Файл не в UTF-8 — патч пропущен, чтобы не испортить кодировку."
+
+    ok, msg, new_content, start_line, span = _patch_in_memory(content, search, replace)
+    if not ok:
+        return False, msg
+    write_text(target, new_content, eol)
+    snippet = _snippet_around(new_content, start_line, span)
+    return True, f"{msg}\n{snippet}"
+
+
+def apply_patches(target: Path, edits: List[Tuple[str, str]]) -> Tuple[bool, str]:
+    """Атомарно применяет несколько последовательных правок к одному файлу."""
+    if not edits:
+        return False, "Список правок edits пуст."
+    if not target.is_file():
+        return False, f"Файл не найден: {target.name}"
+    if target.stat().st_size > MAX_TEXT_BYTES:
+        return False, f"Файл больше {MAX_TEXT_BYTES // 1000} KB — патч пропущен."
+    try:
+        content, eol = read_text(target, strict=True)
+    except UnicodeDecodeError:
+        return False, "Файл не в UTF-8 — патч пропущен, чтобы не испортить кодировку."
+
+    cur = content
+    reports: List[str] = []
+    for idx, (search, replace) in enumerate(edits, 1):
+        ok, msg, cur, start_line, span = _patch_in_memory(cur, search, replace)
+        if not ok:
+            return False, f"Правка #{idx}: {msg}"
+        reports.append(f"[{idx}] {msg}\n{_snippet_around(cur, start_line, span)}")
+
+    write_text(target, cur, eol)
+    return True, f"Применено правок: {len(edits)}\n" + "\n---\n".join(reports)
+
+
+def patch_file(
+    root: Path,
+    rel: str,
+    search: str = "",
+    replace: str = "",
+    *,
+    edits: Optional[List[Tuple[str, str]]] = None,
+    checkpoint: bool = True,
+    max_checkpoints: int = MAX_CHECKPOINTS,
+) -> Tuple[bool, str]:
+    """Безопасная обёртка над apply_patch/apply_patches для агентного режима."""
+    target = resolve_inside(root, rel)
+    if target is None:
+        return False, f"Заблокировано (вне проекта, секрет или пустой путь): {rel}"
+    if checkpoint and target.is_file():
+        SafetyManager.create_checkpoint(
+            root, [target], label=f"patch {rel}", max_checkpoints=max_checkpoints
+        )
+    if edits is not None:
+        return apply_patches(target, edits)
+    return apply_patch(target, search, replace)
+
+
+def grep(
+    root: Path,
+    pattern: str,
+    *,
+    file_glob: Optional[str] = None,
+    max_matches: int = 100,
+    ignore_case: bool = False,
+    ignore_dirs: Optional[Set[str]] = None,
+) -> Tuple[bool, str]:
+    """Ищет регулярное выражение по текстовым файлам проекта с учётом фильтров безопасности."""
+    flags = re.IGNORECASE if ignore_case else 0
+    try:
+        regex = re.compile(pattern, flags)
+    except re.error as e:
+        return False, f"Некорректное регулярное выражение: {e}"
+
+    ignored = DEFAULT_IGNORE_DIRS if ignore_dirs is None else ignore_dirs
+    root_resolved = root.resolve()
+
+    if file_glob:
+        clean_glob = file_glob.strip().replace("\\", "/")
+        if clean_glob.startswith("/") or ".." in clean_glob.split("/"):
+            return False, f"Некорректная маска {file_glob}"
+
+    candidates: List[Path] = []
+    for cur, dirs, names in os.walk(root_resolved):
+        dirs[:] = sorted(d for d in dirs if d not in ignored)
+        for name in sorted(names):
+            p = (Path(cur) / name).resolve()
+            if is_secret(p) or not is_allowed(root_resolved, p):
+                continue
+            if file_glob:
+                rel_candidate = p.relative_to(root_resolved).as_posix()
+                if not match_glob(rel_candidate, file_glob):
+                    continue
+            candidates.append(p)
+
+    hits: List[str] = []
+    truncated = False
+    for p in candidates:
+        try:
+            text = read_source(p)
+        except (OSError, ValueError):
+            continue
+        rel = p.relative_to(root).as_posix()
+        for line_no, line in enumerate(text.splitlines(), 1):
+            if regex.search(line):
+                hits.append(f"{rel}:{line_no}: {line}")
+                if len(hits) >= max_matches:
+                    truncated = True
+                    break
+        if truncated:
+            break
+
+    if not hits:
+        return True, f"Совпадений для /{pattern}/ не найдено."
+    out = "\n".join(hits)
+    if truncated:
+        out += f"\n... (обрезано на {max_matches} совпадениях)"
+    return True, out

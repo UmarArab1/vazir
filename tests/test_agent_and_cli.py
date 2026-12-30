@@ -1,0 +1,474 @@
+"""Тесты для vazir.agent (ModelRouter, streaming, AgentLoop, /undo) и CLI парсера."""
+
+import io
+import urllib.error
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from vazir.agent.loop import AgentLoop, AgentState
+from vazir.agent.router import LLMMessage, LLMResponse, ModelRouter, RouterError, ToolCall
+from vazir.cli import _handle_slash_command, build_parser, run_interactive_tui
+from vazir.core.config import BudgetConfig, ModelConfig, VazirConfig, default_models
+from vazir.tools.lsp import LSPManager
+from vazir.ui import VazirUI
+
+
+class FakeRouter(ModelRouter):
+    def __init__(self, responses: List[LLMResponse]) -> None:
+        super().__init__([])
+        self._responses = list(responses)
+
+    def chat(self, messages: List[LLMMessage], tools: Optional[List[Dict[str, Any]]] = None) -> LLMResponse:
+        return self._responses.pop(0)
+
+
+class _FakeStreamResp(io.BytesIO):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
+
+def test_agent_loop_executes_tools_emits_diff_and_undo_task(tmp_path: Path):
+    (tmp_path / "existing.py").write_text("x = 1\n", encoding="utf-8")
+    cfg = VazirConfig(
+        models=[ModelConfig(name="fake", provider="ollama", model="fake")],
+    )
+    cfg.project.auto_lsp_check = False
+
+    router = FakeRouter([
+        LLMResponse(
+            model_name="fake",
+            provider="ollama",
+            model="fake",
+            content="Working",
+            tool_calls=[
+                ToolCall(id="1", name="write_file", arguments={"path": "./note.txt", "content": "hello\n"}),
+                ToolCall(id="2", name="apply_patch", arguments={"path": "existing.py", "search": "x = 1", "replace": "x = 2"}),
+            ],
+        ),
+        LLMResponse(
+            model_name="fake",
+            provider="ollama",
+            model="fake",
+            content="Skeleton check",
+            tool_calls=[
+                ToolCall(id="3", name="get_skeleton", arguments={"path": "existing.py"}),
+            ],
+        ),
+        LLMResponse(
+            model_name="fake",
+            provider="ollama",
+            model="fake",
+            content="Done!",
+            tool_calls=[],
+        ),
+    ])
+
+    events = []
+    tokens = []
+    loop = AgentLoop(
+        tmp_path,
+        cfg,
+        router=router,
+        on_event=lambda k, m: events.append((k, m)),
+        on_token=tokens.append,
+    )
+    answer, state = loop.run("Create note.txt and update existing.py")
+
+    assert answer == "Done!"
+    assert "".join(tokens) == "WorkingSkeleton checkDone!"
+    assert state.modified_files == ["note.txt", "existing.py"]
+    assert (tmp_path / "note.txt").read_text(encoding="utf-8") == "hello\n"
+    assert (tmp_path / "existing.py").read_text(encoding="utf-8") == "x = 2\n"
+    assert any(k == "diff" and "+x = 2" in m for k, m in events)
+    assert len(state.undo_stack) == 1
+
+    # Откат всей задачи целиком за один шаг
+    ok, msg = loop.undo_last_task(state)
+    assert ok, msg
+    assert not (tmp_path / "note.txt").exists()
+    assert (tmp_path / "existing.py").read_text(encoding="utf-8") == "x = 1\n"
+    assert state.undo_stack == []
+
+
+def test_agent_loop_handles_invalid_tool_args_and_trims_history(tmp_path: Path):
+    cfg = VazirConfig(
+        models=[ModelConfig(name="fake", provider="ollama", model="fake")],
+        budget=BudgetConfig(max_context_tokens=120),
+    )
+    cfg.project.auto_lsp_check = False
+
+    loop = AgentLoop(tmp_path, cfg, router=FakeRouter([]))
+    res = loop.dispatch_tool(ToolCall(id="1", name="read_file", arguments={"path": "a.py", "start_line": "bad"}))
+    assert not res.ok
+    assert "start_line" in res.output
+
+    state = AgentState(messages=[
+        LLMMessage(role="system", content="sys"),
+        LLMMessage(role="user", content="u1"),
+        LLMMessage(role="assistant", content="a1", tool_calls=[ToolCall(id="t1", name="read_file", arguments={"path": "x"})]),
+        LLMMessage(role="tool", tool_call_id="t1", name="read_file", content="X" * 2000),
+        LLMMessage(role="user", content="u2"),
+        LLMMessage(role="assistant", content="a2"),
+    ])
+    loop._trim_history(state.messages)
+    assert state.messages[0].role == "system"
+    assert state.messages[-1].content == "a2"
+
+
+def test_router_anthropic_and_ollama_batch_plus_streaming(monkeypatch):
+    captured: List[Dict[str, Any]] = []
+
+    def fake_post(url: str, payload: Dict[str, Any], headers: Dict[str, str], timeout: int) -> Dict[str, Any]:
+        captured.append(payload)
+        if "messages" in url:
+            return {"content": [{"type": "text", "text": "ok"}], "usage": {"input_tokens": 1, "output_tokens": 1}}
+        return {"message": {"content": "ok"}, "prompt_eval_count": 1, "eval_count": 1}
+
+    monkeypatch.setattr(ModelRouter, "_post_json", staticmethod(fake_post))
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    monkeypatch.setenv("OPENAI_API_KEY", "test-openai")
+
+    msgs = [
+        LLMMessage(role="system", content="sys"),
+        LLMMessage(role="user", content="go"),
+        LLMMessage(
+            role="assistant",
+            content="",
+            tool_calls=[
+                ToolCall(id="c1", name="read_file", arguments={"path": "a.py"}),
+                ToolCall(id="c2", name="read_file", arguments={"path": "b.py"}),
+            ],
+        ),
+        LLMMessage(role="tool", tool_call_id="c1", name="read_file", content="A"),
+        LLMMessage(role="tool", tool_call_id="c2", name="read_file", content="B"),
+    ]
+
+    anth = ModelRouter([ModelConfig(name="a", provider="anthropic", model="claude", api_key_env="ANTHROPIC_API_KEY")])
+    anth.chat(msgs)
+    anth_msgs = captured[0]["messages"]
+    assert anth_msgs[-1]["role"] == "user"
+    assert len(anth_msgs[-1]["content"]) == 2
+
+    oll = ModelRouter([ModelConfig(name="o", provider="ollama", model="qwen")])
+    oll.chat(msgs)
+    oll_msgs = captured[1]["messages"]
+    assert "tool_calls" in oll_msgs[2]
+    assert oll_msgs[3]["tool_name"] == "read_file"
+
+    # Проверка потокового OpenAI SSE (текст + фрагментированный tool_call)
+    sse = (
+        b'data: {"choices":[{"delta":{"content":"Hi "}}]}\n'
+        b'data: {"choices":[{"delta":{"content":"there","tool_calls":[{"index":0,"id":"tc1","function":{"name":"read_file","arguments":"{\\"path\\": "}}]}}]}\n'
+        b'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\\"a.py\\"}"}}]}}]}\n'
+        b'data: [DONE]\n'
+    )
+    monkeypatch.setattr(ModelRouter, "_open_stream", staticmethod(lambda *a, **kw: _FakeStreamResp(sse)))
+    streamed_tokens: List[str] = []
+    oa = ModelRouter([ModelConfig(name="oa", provider="openai", model="gpt", api_key_env="OPENAI_API_KEY")])
+    resp = oa.chat_stream(msgs, on_token=streamed_tokens.append)
+    assert "".join(streamed_tokens) == "Hi there"
+    assert resp.content == "Hi there"
+    assert resp.tool_calls == [ToolCall(id="tc1", name="read_file", arguments={"path": "a.py"})]
+
+
+def test_cli_autonomous_parser():
+    parser = build_parser()
+    args_repl = parser.parse_args([])
+    assert args_repl.task == []
+    assert not args_repl.yes
+
+    args_task = parser.parse_args([
+        "--config", "vazir.json", "--model", "ollama-local", "--no-fallback", "-y", "--plain", "fix", "tests"
+    ])
+    assert args_task.config == "vazir.json"
+    assert args_task.model == "ollama-local"
+    assert args_task.no_fallback is True
+    assert args_task.yes is True
+    assert args_task.plain is True
+    assert args_task.task == ["fix", "tests"]
+
+
+def test_trim_history_preserves_valid_turn_structure(tmp_path: Path):
+    cfg = VazirConfig(
+        models=[ModelConfig(name="fake", provider="ollama", model="fake")],
+        budget=BudgetConfig(max_context_tokens=150),
+    )
+    loop = AgentLoop(tmp_path, cfg, router=FakeRouter([]))
+    msgs = [
+        LLMMessage(role="system", content="sys"),
+        LLMMessage(role="user", content="task"),
+        LLMMessage(role="assistant", content="s1", tool_calls=[ToolCall(id="1", name="read_file", arguments={"path": "a"})]),
+        LLMMessage(role="tool", tool_call_id="1", name="read_file", content="A" * 600),
+        LLMMessage(role="assistant", content="s2", tool_calls=[ToolCall(id="2", name="read_file", arguments={"path": "b"})]),
+        LLMMessage(role="tool", tool_call_id="2", name="read_file", content="B" * 600),
+        LLMMessage(role="assistant", content="s3", tool_calls=[ToolCall(id="3", name="read_file", arguments={"path": "c"})]),
+        LLMMessage(role="tool", tool_call_id="3", name="read_file", content="OK"),
+    ]
+    loop._trim_history(msgs)
+    assert msgs[0].role == "system"
+    assert msgs[1].role == "user"
+    assert msgs[2].role != "tool"
+    for i, m in enumerate(msgs):
+        if m.role == "tool":
+            assert i > 0 and msgs[i - 1].role in ("assistant", "tool")
+
+
+def test_agent_loop_detection_and_scoped_verification(tmp_path: Path):
+    (tmp_path / "app.py").write_text("x = 1\n", encoding="utf-8")
+    cfg = VazirConfig(
+        models=[ModelConfig(name="fake", provider="ollama", model="fake")],
+        budget=BudgetConfig(max_steps=10),
+    )
+    cfg.project.auto_lsp_check = False
+    cfg.project.verification_commands = ["python -c \"raise SystemExit(1)\""]
+
+    bad_tc = ToolCall(id="p", name="apply_patch", arguments={"path": "app.py", "search": "missing", "replace": "y"})
+    loop_router = FakeRouter([
+        LLMResponse(model_name="fake", provider="ollama", model="fake", tool_calls=[bad_tc]),
+        LLMResponse(model_name="fake", provider="ollama", model="fake", tool_calls=[bad_tc]),
+        LLMResponse(model_name="fake", provider="ollama", model="fake", tool_calls=[bad_tc]),
+    ])
+    loop = AgentLoop(tmp_path, cfg, router=loop_router, auto_confirm=True)
+    ans, st = loop.run("bad patch")
+    assert "зацикливание" in ans
+    assert any(m.role == "tool" and "[LOOP HINT]" in m.content for m in st.messages)
+
+    cfg2 = VazirConfig(models=[ModelConfig(name="fake", provider="ollama", model="fake")])
+    cfg2.project.auto_lsp_check = False
+    verify_calls: List[str] = []
+    loop2 = AgentLoop(tmp_path, cfg2, router=FakeRouter([
+        LLMResponse(model_name="fake", provider="ollama", model="fake", content="Answer only", tool_calls=[]),
+    ]))
+    loop2.run_verification = lambda: (verify_calls.append("ran") or True, "ok")  # type: ignore[method-assign]
+    st_prev = AgentState(
+        messages=[LLMMessage(role="system", content="sys")],
+        modified_files=["app.py"],
+    )
+    cfg2.project.verification_commands = ["pytest"]
+    ans2, _ = loop2.run("Explain app.py", state=st_prev)
+    assert ans2 == "Answer only"
+    assert verify_calls == []
+
+
+def test_agent_loop_find_files_and_batch_edits_with_pinned_undo(tmp_path: Path):
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg" / "m.py").write_text("a = 1\nb = 2\nc = 3\n", encoding="utf-8")
+    cfg = VazirConfig(models=[ModelConfig(name="fake", provider="ollama", model="fake")])
+    cfg.project.auto_lsp_check = False
+    cfg.project.max_checkpoints = 1
+
+    router = FakeRouter([
+        LLMResponse(
+            model_name="fake",
+            provider="ollama",
+            model="fake",
+            tool_calls=[
+                ToolCall(id="1", name="find_files", arguments={"pattern": "*.py", "path": "pkg"}),
+                ToolCall(
+                    id="2",
+                    name="apply_patch",
+                    arguments={
+                        "path": "pkg/m.py",
+                        "edits": [
+                            {"search": "a = 1", "replace": "a = 10"},
+                            {"search": "c = 3", "replace": "c = 30"},
+                        ],
+                    },
+                ),
+            ],
+        ),
+        LLMResponse(
+            model_name="fake",
+            provider="ollama",
+            model="fake",
+            tool_calls=[
+                ToolCall(id="3", name="write_file", arguments={"path": "extra1.txt", "content": "1"}),
+                ToolCall(id="4", name="write_file", arguments={"path": "extra2.txt", "content": "2"}),
+            ],
+        ),
+        LLMResponse(model_name="fake", provider="ollama", model="fake", content="All done", tool_calls=[]),
+    ])
+    loop = AgentLoop(tmp_path, cfg, router=router)
+    ans, state = loop.run("Batch edit and write")
+    assert ans == "All done"
+    assert (tmp_path / "pkg" / "m.py").read_text(encoding="utf-8") == "a = 10\nb = 2\nc = 30\n"
+    assert "pkg/m.py" in state.messages[3].content or "pkg/m.py" in state.messages[2].content
+
+    ok, msg = loop.undo_last_task(state)
+    assert ok, msg
+    assert (tmp_path / "pkg" / "m.py").read_text(encoding="utf-8") == "a = 1\nb = 2\nc = 3\n"
+    assert not (tmp_path / "extra1.txt").exists()
+
+
+def test_router_select_model_retry_and_client_error_no_fallback(monkeypatch):
+    models = [
+        ModelConfig(name="oa", provider="openai", model="gpt-4.1", api_key_env="OPENAI_API_KEY", cost_per_1k_input=0.002, cost_per_1k_output=0.008),
+        ModelConfig(name="oll", provider="ollama", model="qwen", tier="fast"),
+    ]
+    monkeypatch.setenv("OPENAI_API_KEY", "k")
+    router = ModelRouter(models, retry_base_delay=0.0)
+    ok, msg = router.select_model("oll")
+    assert ok and "oll" in msg
+    assert [m.name for m in router.available_models()] == ["oll", "oa"]
+
+    router.allow_fallback = False
+    assert [m.name for m in router.available_models()] == ["oll"]
+    assert any("active" in ln for ln in router.status_lines())
+    router.select_model("auto")
+    router.allow_fallback = True
+
+    captured_payloads: List[Dict[str, Any]] = []
+    sse = (
+        b'data: {"choices":[{"delta":{"content":"Hi"}}]}\n'
+        b'data: {"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":50}}\n'
+        b'data: [DONE]\n'
+    )
+
+    def fake_open(url, payload, headers, timeout):
+        captured_payloads.append(payload)
+        return _FakeStreamResp(sse)
+
+    monkeypatch.setattr(ModelRouter, "_open_stream", staticmethod(fake_open))
+    resp = router.chat_stream([LLMMessage(role="user", content="hi")], on_token=lambda _: None)
+    assert captured_payloads[0]["stream_options"] == {"include_usage": True}
+    assert resp.input_tokens == 100 and resp.output_tokens == 50
+    assert resp.cost_usd > 0
+
+    attempts = {"n": 0}
+
+    def flaky_open(url, payload, headers, timeout):
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise urllib.error.HTTPError(url, 429, "Too Many Requests", {}, io.BytesIO(b"rate limit"))
+        return _FakeStreamResp(b'data: {"choices":[{"delta":{"content":"Recovered"}}]}\ndata: [DONE]\n')
+
+    monkeypatch.setattr(ModelRouter, "_open_stream", staticmethod(flaky_open))
+    resp2 = router.chat_stream([LLMMessage(role="user", content="retry")], on_token=lambda _: None)
+    assert attempts["n"] == 2
+    assert resp2.content == "Recovered"
+
+    called_urls: List[str] = []
+
+    def bad_req(url, payload, headers, timeout):
+        called_urls.append(url)
+        raise urllib.error.HTTPError(url, 400, "Bad Request", {}, io.BytesIO(b"invalid schema"))
+
+    monkeypatch.setattr(ModelRouter, "_open_stream", staticmethod(bad_req))
+    try:
+        router.chat([LLMMessage(role="user", content="bad")])
+        assert False, "Expected RouterError on HTTP 400"
+    except RouterError as e:
+        assert "400" in str(e)
+        assert len(called_urls) == 1
+
+
+def test_cli_slash_commands_and_ctrl_c_in_repl(tmp_path: Path, monkeypatch, capsys):
+    cfg = VazirConfig(models=[ModelConfig(name="local", provider="ollama", model="qwen")])
+    router = ModelRouter(cfg.models)
+    lsp = LSPManager(tmp_path)
+    loop = AgentLoop(tmp_path, cfg, router=router)
+    ui = VazirUI(force_plain=True, enable_history=False)
+    state = AgentState(
+        messages=[LLMMessage(role="system", content="sys"), LLMMessage(role="user", content="hi")],
+        total_cost_usd=0.05,
+        total_input_tokens=100,
+        total_output_tokens=20,
+        undo_stack=["cp1"],
+    )
+
+    assert _handle_slash_command("/model local", tmp_path, cfg, router, lsp, loop, state, ui)
+    assert router.active_model == "local"
+    assert _handle_slash_command("/cost", tmp_path, cfg, router, lsp, loop, state, ui)
+    assert _handle_slash_command("/clear", tmp_path, cfg, router, lsp, loop, state, ui)
+    assert len(state.messages) == 1
+    assert state.total_cost_usd == 0.0
+    assert state.undo_stack == ["cp1"]
+
+    inputs = iter(["do task", "/exit"])
+    monkeypatch.setattr(VazirUI, "prompt_input", lambda self, prompt_text="vazir> ": next(inputs))
+    monkeypatch.setattr(AgentLoop, "run", lambda self, task, state=None, **kw: (_ for _ in ()).throw(KeyboardInterrupt()))
+    run_interactive_tui(tmp_path, ui)
+    out = capsys.readouterr().out
+    assert "Задача прервана (Ctrl+C)" in out
+
+
+def test_router_gemini_function_calling_thought_signature_and_stream(monkeypatch):
+    captured: List[Dict[str, Any]] = []
+    captured_urls: List[str] = []
+    captured_headers: List[Dict[str, str]] = []
+
+    def fake_post(url: str, payload: Dict[str, Any], headers: Dict[str, str], timeout: int) -> Dict[str, Any]:
+        captured_urls.append(url)
+        captured_headers.append(headers)
+        captured.append(payload)
+        return {
+            "candidates": [{
+                "content": {
+                    "role": "model",
+                    "parts": [
+                        {"thought": True, "text": "internal"},
+                        {
+                            "functionCall": {"name": "read_file", "args": {"path": "a.py"}},
+                            "thoughtSignature": "sig_abc",
+                        },
+                    ],
+                }
+            }],
+            "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 5, "thoughtsTokenCount": 2},
+        }
+
+    monkeypatch.setattr(ModelRouter, "_post_json", staticmethod(fake_post))
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setenv("GOOGLE_API_KEY", "goog-fallback-key")
+
+    assert any(m.provider == "gemini" for m in default_models())
+    gem_cfg = ModelConfig(name="gem", provider="gemini", model="gemini-3.8-flash", api_key_env="GEMINI_API_KEY")
+    assert gem_cfg.resolve_api_key() == "goog-fallback-key"
+
+    router = ModelRouter([gem_cfg])
+    msgs = [
+        LLMMessage(role="system", content="sys prompt"),
+        LLMMessage(role="user", content="read a.py and b.py"),
+        LLMMessage(
+            role="assistant",
+            content="",
+            tool_calls=[
+                ToolCall(id="fc1", name="read_file", arguments={"path": "a.py"}, thought_signature="sig_prev"),
+                ToolCall(id="fc2", name="read_file", arguments={"path": "b.py"}),
+            ],
+        ),
+        LLMMessage(role="tool", tool_call_id="fc1", name="read_file", content="A"),
+        LLMMessage(role="tool", tool_call_id="fc2", name="read_file", content="B"),
+    ]
+    tools = [{"type": "function", "function": {"name": "read_file", "description": "Read", "parameters": {"type": "object"}}}]
+
+    resp = router.chat(msgs, tools=tools)
+    assert captured_urls[0].endswith("/models/gemini-3.8-flash:generateContent")
+    assert captured_headers[0]["x-goog-api-key"] == "goog-fallback-key"
+    sent = captured[0]
+    assert sent["systemInstruction"]["parts"][0]["text"] == "sys prompt"
+    assert sent["tools"][0]["functionDeclarations"][0]["name"] == "read_file"
+    assert sent["contents"][1]["parts"][0]["thoughtSignature"] == "sig_prev"
+    assert len(sent["contents"][2]["parts"]) == 2
+    assert sent["contents"][2]["parts"][0]["functionResponse"]["name"] == "read_file"
+    assert resp.content == ""
+    assert resp.input_tokens == 10
+    assert resp.output_tokens == 7
+    assert resp.tool_calls == [
+        ToolCall(id="gemini_0", name="read_file", arguments={"path": "a.py"}, thought_signature="sig_abc")
+    ]
+
+    sse = (
+        b'data: {"candidates":[{"content":{"parts":[{"thought":true,"text":"hmm"},{"text":"Hello "}]}}]}\n'
+        b'data: {"candidates":[{"content":{"parts":[{"text":"Gemini!"}]}}],"usageMetadata":{"promptTokenCount":4,"candidatesTokenCount":3}}\n'
+    )
+    monkeypatch.setattr(ModelRouter, "_open_stream", staticmethod(lambda *a, **kw: _FakeStreamResp(sse)))
+    streamed: List[str] = []
+    sresp = router.chat_stream([LLMMessage(role="user", content="hi")], on_token=streamed.append)
+    assert "".join(streamed) == "Hello Gemini!"
+    assert sresp.content == "Hello Gemini!"
+    assert (sresp.input_tokens, sresp.output_tokens) == (4, 3)

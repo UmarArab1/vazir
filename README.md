@@ -1,0 +1,173 @@
+# vazir
+
+[![Tests](https://github.com/UmarArab1/vazir/actions/workflows/tests.yml/badge.svg)](https://github.com/UmarArab1/vazir/actions/workflows/tests.yml)
+[![Python](https://img.shields.io/badge/python-%3E%3D3.10-blue.svg)](https://www.python.org/downloads/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+
+Автономный локальный coding-агент `vazir` (ReAct-цикл, чекпоинты/откаты, LSP-обратная связь, потоковый рендер Markdown и TUI на `rich`) без обязательных внешних зависимостей.
+
+## Ключевые возможности
+
+- **Мультипровайдерный каскад LLM** с потоковым стримингом и вызовом инструментов: OpenAI, Anthropic, Gemini, OpenRouter и локальная Ollama.
+- **Безопасные правки с чекпоинтами:** атомарная запись файлов (сохранение CRLF/LF), откат всей задачи (`/undo`) и пошаговый откат (`/rewind`), защита от выхода за пределы проекта и чтения секретов.
+- **Контекстный движок:** карта кода, дерево проекта, поиск файлов по маскам (`find_files`), `grep`, скелеты Python (AST) и C-family с диапазонами строк, постоянная память `.ai/NOTES.md`.
+- **LSP-обратная связь:** автоматическая диагностика изменённых файлов через `pyright-langserver`/`pylsp`, `typescript-language-server`, `rust-analyzer`, `gopls`.
+- **Песочница команд:** белый список доверенных команд, блокировка shell-инъекций, запрос подтверждения и завершение всего дерева процессов по таймауту.
+
+## Структура репозитория
+
+```text
+vazir/
+├── cli.py              # Интерактивный REPL/TUI и одноразовый режим (`vazir "задача"`)
+├── ui.py               # Вывод на rich (diff, Markdown, стриминг) с fallback на stdout
+├── core/
+│   ├── security.py     # is_secret, is_allowed, resolve_inside
+│   ├── safety.py       # SafetyManager (чекпоинты, /rewind и /undo задач)
+│   └── config.py       # Конфиг моделей, лимитов бюджета и правил проекта
+├── context/
+│   ├── mapper.py       # collect_files, render_tree, GitDetector
+│   ├── skeleton.py     # UniversalSkeletonExtractor (AST + C-family сканер) и UniversalImportTracer
+│   └── notes.py        # Память проекта .ai/NOTES.md
+├── tools/
+│   ├── fs.py           # read_file, write_file, patch_file, delete_file, grep, compute_diff
+│   ├── runner.py       # ExecutionRunner (allowlist + стриминг вывода)
+│   └── lsp.py          # JSON-RPC stdio-клиент к pyright / tsserver / rust-analyzer / gopls
+└── agent/
+    ├── router.py       # Каскад моделей с потоковым стримингом (OpenAI / Anthropic / Gemini / OpenRouter / Ollama)
+    └── loop.py         # Автономный ReAct-цикл (LLM -> Tool Call -> LSP check -> Verification)
+```
+
+## Установка
+
+```bash
+# Базовая установка (только стандартная библиотека Python >= 3.10)
+pip install -e .
+
+# С цветным TUI на rich
+pip install -e ".[tui]"
+
+# Полная установка для разработки (rich + tomli для Python 3.10 + pytest)
+pip install -e ".[tui,toml,dev]"
+```
+
+## Запуск и флаги CLI
+
+```bash
+# Интерактивный REPL/TUI
+vazir
+python -m vazir.cli
+python main.py
+
+# Одноразовый автономный запуск задачи
+vazir "добавь unit-тесты для модуля config"
+
+# Явный выбор модели без перехода на резервные модели
+vazir --model anthropic-default --no-fallback "проведи аудит router.py"
+```
+
+| Флаг | Описание |
+|---|---|
+| `task` | Необязательная задача для автономного одноразового запуска |
+| `--config <path>` | Путь к явному файлу конфигурации (`.json` или `.toml`) |
+| `--model <name>` | Имя конфигурации модели, ID модели или провайдер |
+| `--no-fallback` | Запретить переключение на резервные модели каскада при ошибке |
+| `--yes`, `-y` | Автоматически подтверждать команды вне белого списка |
+| `--plain` | Отключить `rich`-оформление (чистый текстовый вывод) |
+| `--version` | Показать версию `vazir` |
+
+## Команды интерактивного режима (REPL)
+
+| Команда | Назначение |
+|---|---|
+| `/help` | Список всех доступных команд |
+| `/map` | Карта кодовых файлов проекта |
+| `/tree [depth]` | Дерево всех файлов проекта (с ограничением глубины) |
+| `/changed` | Список изменённых файлов в `git` |
+| `/read <path> [s] [e]` | Прочитать файл с номерами строк |
+| `/grep <pattern>` | Поиск по коду (регулярное выражение) |
+| `/notes` | Показать заметки проекта из `.ai/NOTES.md` |
+| `/note <text>` | Добавить заметку в `.ai/NOTES.md` |
+| `/checkpoints` | Список сохранённых чекпоинтов |
+| `/undo` | Откатить все изменения последней задачи агента |
+| `/rewind [id]` | Откат последнего или указанного чекпоинта |
+| `/exec <cmd>` | Выполнить команду через `ExecutionRunner` |
+| `/models` | Статус каскада моделей и активной модели |
+| `/model [name\|auto]` | Выбрать активную модель или вернуть каскад (`auto`) |
+| `/cost` | Статистика шагов, токенов и стоимости текущей сессии |
+| `/clear` | Очистить историю диалога (чекпоинты `/undo` сохраняются) |
+| `/lsp` | Показать обнаруженные локальные LSP-серверы |
+| `/exit` / `/quit` | Выход из REPL |
+
+## Конфигурация
+
+`vazir` загружает настройки послойно:
+1. Встроенные значения по умолчанию.
+2. Персональный конфиг (первый найденный): `~/.config/vazir/config.toml`, `~/.config/vazir/config.json`, `~/.vazir.toml`, `~/.vazir.json`.
+3. Проектный конфиг (первый найденный): `.vazir.json`, `.ai/config.json`, `.vazir.toml`, `.ai/config.toml` (либо путь из `--config`).
+
+### Переменные окружения
+
+- Ключи API: `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY` (или `GOOGLE_API_KEY`), `OPENROUTER_API_KEY`.
+- Переопределение моделей/эндпоинтов по умолчанию: `VAZIR_OPENAI_MODEL`, `VAZIR_ANTHROPIC_MODEL`, `VAZIR_GEMINI_MODEL`, `VAZIR_OPENROUTER_MODEL`, `VAZIR_OLLAMA_MODEL`, `OPENAI_BASE_URL`, `ANTHROPIC_BASE_URL`, `GEMINI_BASE_URL`, `OLLAMA_HOST`.
+
+### Пример `.vazir.json`
+
+```json
+{
+  "budget": {
+    "max_steps": 20,
+    "max_cost_usd": 1.0,
+    "max_context_tokens": 120000,
+    "max_tool_output_chars": 16000
+  },
+  "project": {
+    "verification_commands": ["pytest -q"],
+    "auto_lsp_check": true,
+    "notes_enabled": true,
+    "max_checkpoints": 20,
+    "command_timeout": 120,
+    "ignore_dirs": [".cache"],
+    "safe_command_prefixes": ["poetry run pytest"]
+  },
+  "models": [
+    {
+      "name": "fast-local",
+      "provider": "ollama",
+      "model": "qwen2.5-coder:14b",
+      "tier": "fast"
+    }
+  ]
+}
+```
+
+### Пример `.vazir.toml`
+
+```toml
+[budget]
+max_steps = 20
+max_cost_usd = 1.0
+
+[project]
+verification_commands = ["pytest -q"]
+auto_lsp_check = true
+notes_enabled = true
+
+[[models]]
+name = "openai-main"
+provider = "openai"
+model = "gpt-4.1"
+api_key_env = "OPENAI_API_KEY"
+cost_per_1k_input = 0.002
+cost_per_1k_output = 0.008
+tier = "primary"
+```
+
+## Тесты
+
+```bash
+pytest -v
+```
+
+## Лицензия
+
+Проект распространяется под лицензией [MIT](LICENSE).

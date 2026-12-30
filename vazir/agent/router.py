@@ -1,0 +1,958 @@
+"""Каскад моделей с потоковым стримингом: OpenAI / Anthropic / Gemini / OpenRouter / Ollama."""
+
+from __future__ import annotations
+
+import http.client
+import json
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+from vazir.core.config import ModelConfig
+
+
+class RouterError(RuntimeError):
+    """Ошибка вызова моделей (ни один провайдер в каскаде не ответил)."""
+
+
+class _ProviderHTTPError(RuntimeError):
+    """Внутренняя HTTP-ошибка провайдера с разделением на retry и fallback."""
+
+    def __init__(self, status_code: int, message: str) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.retriable = status_code in (429, 500, 502, 503, 504, 529)
+        self.allow_fallback = status_code in (401, 403, 429, 500, 502, 503, 504, 529)
+
+
+@dataclass
+class ToolCall:
+    """Вызов инструмента, запрошенный LLM."""
+
+    id: str
+    name: str
+    arguments: Dict[str, Any]
+    thought_signature: Optional[str] = None
+
+
+@dataclass
+class LLMMessage:
+    """Унифицированное сообщение диалога для всех провайдеров."""
+
+    role: str  # "system" | "user" | "assistant" | "tool"
+    content: str = ""
+    tool_calls: List[ToolCall] = field(default_factory=list)
+    tool_call_id: Optional[str] = None
+    name: Optional[str] = None
+
+
+@dataclass
+class LLMResponse:
+    """Нормализованный ответ от выбранной модели каскада."""
+
+    model_name: str
+    provider: str
+    model: str
+    content: str = ""
+    tool_calls: List[ToolCall] = field(default_factory=list)
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cost_usd: float = 0.0
+    raw: Dict[str, Any] = field(default_factory=dict)
+
+
+class ModelRouter:
+    """Последовательно пробует модели из каскада (или выбранную модель) до успешного ответа."""
+
+    _TRANSIENT_ERRORS = (
+        urllib.error.URLError,
+        http.client.HTTPException,
+        TimeoutError,
+        OSError,
+        ValueError,
+        KeyError,
+        json.JSONDecodeError,
+    )
+
+    def __init__(
+        self,
+        models: List[ModelConfig],
+        *,
+        active_model: Optional[str] = None,
+        allow_fallback: bool = True,
+        max_retries: int = 2,
+        retry_base_delay: float = 0.5,
+    ) -> None:
+        self.models = list(models)
+        self.active_model: Optional[str] = None
+        self.allow_fallback = allow_fallback
+        self.max_retries = max(0, max_retries)
+        self.retry_base_delay = max(0.0, retry_base_delay)
+        if active_model:
+            self.select_model(active_model)
+
+    def _find_model(self, query: str) -> Optional[ModelConfig]:
+        q = query.strip().lower()
+        for cfg in self.models:
+            if cfg.name.lower() == q or cfg.model.lower() == q or cfg.provider.lower() == q:
+                return cfg
+        return None
+
+    def select_model(self, target: Optional[str]) -> Tuple[bool, str]:
+        """Выбирает активную модель по имени/идентификатору или возвращает каскадный режим."""
+        if target is None or target.strip().lower() in ("", "auto", "cascade"):
+            self.active_model = None
+            return True, "Включён каскадный режим выбора модели."
+        found = self._find_model(target)
+        if found is None:
+            known = ", ".join(m.name for m in self.models) or "(пусто)"
+            return False, f"Модель '{target}' не найдена. Доступные: {known}"
+        self.active_model = found.name
+        if found.provider != "ollama" and found.api_key_env and not found.resolve_api_key():
+            return True, f"Выбрана модель {found.name}, но не задана переменная ${found.api_key_env}."
+        return True, f"Активная модель: {found.name} ({found.provider}: {found.model})"
+
+    def available_models(self) -> List[ModelConfig]:
+        """Возвращает модели в порядке приоритета, для которых есть ключ API (или он не нужен)."""
+        ready: List[ModelConfig] = []
+        for cfg in self.models:
+            if cfg.provider == "ollama" or not cfg.api_key_env or cfg.resolve_api_key():
+                ready.append(cfg)
+        if not self.active_model:
+            return ready
+        pinned = [cfg for cfg in ready if cfg.name == self.active_model]
+        if not pinned:
+            return [] if not self.allow_fallback else ready
+        if not self.allow_fallback:
+            return pinned
+        return pinned + [cfg for cfg in ready if cfg.name != self.active_model]
+
+    def status_lines(self) -> List[str]:
+        """Форматирует список моделей каскада для вывода в TUI."""
+        ready_names = {c.name for c in self.available_models()}
+        first_ready = self.available_models()[0].name if self.available_models() else None
+        lines: List[str] = []
+        for cfg in self.models:
+            if cfg.provider == "ollama" or not cfg.api_key_env:
+                state = "local/ready"
+            elif cfg.resolve_api_key():
+                state = "key found"
+            else:
+                state = f"missing ${cfg.api_key_env}"
+            tags = [state]
+            if cfg.tier != "primary":
+                tags.append(f"tier:{cfg.tier}")
+            if self.active_model == cfg.name or (self.active_model is None and cfg.name == first_ready and cfg.name in ready_names):
+                tags.append("active")
+            lines.append(f"  - {cfg.name} ({cfg.provider}: {cfg.model}) [{', '.join(tags)}]")
+        return lines
+
+    def _invoke_with_retry(
+        self,
+        cfg: ModelConfig,
+        fn: Callable[[], LLMResponse],
+        *,
+        can_retry: Callable[[], bool],
+    ) -> LLMResponse:
+        for attempt in range(self.max_retries + 1):
+            try:
+                return fn()
+            except urllib.error.HTTPError as e:
+                err = _ProviderHTTPError(e.code, f"HTTP {e.code} {e.reason}")
+                if err.retriable and attempt < self.max_retries and can_retry():
+                    if self.retry_base_delay > 0:
+                        time.sleep(self.retry_base_delay * (2 ** attempt))
+                    continue
+                raise err from e
+            except _ProviderHTTPError as e:
+                if e.retriable and attempt < self.max_retries and can_retry():
+                    if self.retry_base_delay > 0:
+                        time.sleep(self.retry_base_delay * (2 ** attempt))
+                    continue
+                raise
+            except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError):
+                if attempt < self.max_retries and can_retry():
+                    if self.retry_base_delay > 0:
+                        time.sleep(self.retry_base_delay * (2 ** attempt))
+                    continue
+                raise
+        raise AssertionError("unreachable")
+
+    def chat(
+        self,
+        messages: List[LLMMessage],
+        tools: Optional[List[Dict[str, Any]]] = None,
+    ) -> LLMResponse:
+        errors: List[str] = []
+        candidates = self.available_models()
+        if not candidates:
+            raise RouterError(
+                "Нет доступных моделей: задайте OPENAI_API_KEY / ANTHROPIC_API_KEY / "
+                "GEMINI_API_KEY / OPENROUTER_API_KEY или запустите локальную Ollama."
+            )
+
+        for cfg in candidates:
+            try:
+                return self._invoke_with_retry(
+                    cfg,
+                    lambda c=cfg: self._call_provider(c, messages, tools),
+                    can_retry=lambda: True,
+                )
+            except _ProviderHTTPError as e:
+                msg = f"{cfg.name} ({cfg.provider}): {e}"
+                errors.append(msg)
+                if not e.allow_fallback or not self.allow_fallback:
+                    break
+            except self._TRANSIENT_ERRORS as e:
+                errors.append(f"{cfg.name} ({cfg.provider}): {e}")
+                if not self.allow_fallback:
+                    break
+
+        raise RouterError("Все модели в каскаде завершились с ошибкой:\n" + "\n".join(errors))
+
+    def chat_stream(
+        self,
+        messages: List[LLMMessage],
+        tools: Optional[List[Dict[str, Any]]] = None,
+        *,
+        on_token: Optional[Callable[[str], None]] = None,
+    ) -> LLMResponse:
+        """Выполняет запрос с потоковым выводом токенов (или делегирует переопределённому chat)."""
+        if on_token is None:
+            return self.chat(messages, tools)
+
+        # Совместимость с тестовыми подклассами, переопределяющими только chat().
+        if type(self).chat is not ModelRouter.chat and type(self).chat_stream is ModelRouter.chat_stream:
+            resp = self.chat(messages, tools)
+            if resp.content:
+                on_token(resp.content)
+            return resp
+
+        errors: List[str] = []
+        candidates = self.available_models()
+        if not candidates:
+            raise RouterError(
+                "Нет доступных моделей: задайте OPENAI_API_KEY / ANTHROPIC_API_KEY / "
+                "GEMINI_API_KEY / OPENROUTER_API_KEY или запустите локальную Ollama."
+            )
+
+        for cfg in candidates:
+            emitted = False
+
+            def _emit(chunk: str) -> None:
+                nonlocal emitted
+                if chunk:
+                    emitted = True
+                    on_token(chunk)
+
+            try:
+                return self._invoke_with_retry(
+                    cfg,
+                    lambda c=cfg, cb=_emit: self._call_provider_stream(c, messages, tools, cb),
+                    can_retry=lambda: not emitted,
+                )
+            except _ProviderHTTPError as e:
+                errors.append(f"{cfg.name} ({cfg.provider}): {e}")
+                if emitted or not e.allow_fallback or not self.allow_fallback:
+                    break
+            except self._TRANSIENT_ERRORS as e:
+                errors.append(f"{cfg.name} ({cfg.provider}): {e}")
+                if emitted or not self.allow_fallback:
+                    break
+
+        raise RouterError("Все модели в каскаде завершились с ошибкой:\n" + "\n".join(errors))
+
+    def _call_provider(
+        self,
+        cfg: ModelConfig,
+        messages: List[LLMMessage],
+        tools: Optional[List[Dict[str, Any]]] = None,
+    ) -> LLMResponse:
+        if cfg.provider in ("openai", "openrouter"):
+            return self._call_openai_compat(cfg, messages, tools)
+        if cfg.provider == "anthropic":
+            return self._call_anthropic(cfg, messages, tools)
+        if cfg.provider == "gemini":
+            return self._call_gemini(cfg, messages, tools)
+        if cfg.provider == "ollama":
+            return self._call_ollama(cfg, messages, tools)
+        raise ValueError(f"Неизвестный провайдер: {cfg.provider}")
+
+    def _call_provider_stream(
+        self,
+        cfg: ModelConfig,
+        messages: List[LLMMessage],
+        tools: Optional[List[Dict[str, Any]]],
+        on_token: Callable[[str], None],
+    ) -> LLMResponse:
+        if cfg.provider in ("openai", "openrouter"):
+            return self._call_openai_compat_stream(cfg, messages, tools, on_token)
+        if cfg.provider == "anthropic":
+            return self._call_anthropic_stream(cfg, messages, tools, on_token)
+        if cfg.provider == "gemini":
+            return self._call_gemini_stream(cfg, messages, tools, on_token)
+        if cfg.provider == "ollama":
+            return self._call_ollama_stream(cfg, messages, tools, on_token)
+        raise ValueError(f"Неизвестный провайдер: {cfg.provider}")
+
+    @staticmethod
+    def _open_stream(url: str, payload: Dict[str, Any], headers: Dict[str, str], timeout: int):
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode('utf-8'),
+            headers={"Content-Type": "application/json", **headers},
+            method="POST",
+        )
+        try:
+            return urllib.request.urlopen(req, timeout=timeout)
+        except urllib.error.HTTPError as e:
+            body = ""
+            try:
+                body = e.read().decode('utf-8', errors='replace').strip()
+            except OSError:
+                pass
+            detail = f": {body[:300]}" if body else ""
+            raise _ProviderHTTPError(e.code, f"HTTP {e.code} {e.reason}{detail}") from e
+
+    @classmethod
+    def _post_json(cls, url: str, payload: Dict[str, Any], headers: Dict[str, str], timeout: int) -> Dict[str, Any]:
+        with cls._open_stream(url, payload, headers, timeout) as resp:
+            return json.loads(resp.read().decode('utf-8'))
+
+    @staticmethod
+    def _estimate_cost(cfg: ModelConfig, in_tok: int, out_tok: int) -> float:
+        return (in_tok / 1000.0) * cfg.cost_per_1k_input + (out_tok / 1000.0) * cfg.cost_per_1k_output
+
+    @staticmethod
+    def _parse_tool_args(raw_args: Any, tool_name: str) -> Dict[str, Any]:
+        if isinstance(raw_args, dict):
+            return dict(raw_args)
+        if isinstance(raw_args, str):
+            stripped = raw_args.strip()
+            if not stripped:
+                return {}
+            try:
+                parsed = json.loads(stripped)
+            except json.JSONDecodeError as e:
+                raise ValueError(f"Некорректный JSON аргументов {tool_name}: {e}") from e
+            if isinstance(parsed, dict):
+                return parsed
+            raise ValueError(f"Аргументы инструмента {tool_name} не являются JSON-объектом.")
+        return {}
+
+    def _openai_request(
+        self,
+        cfg: ModelConfig,
+        messages: List[LLMMessage],
+        tools: Optional[List[Dict[str, Any]]],
+        *,
+        stream: bool,
+    ) -> tuple[str, Dict[str, Any], Dict[str, str]]:
+        api_key = cfg.resolve_api_key()
+        if cfg.api_key_env and not api_key:
+            raise ValueError(f"Не задана переменная окружения {cfg.api_key_env}")
+
+        base = (cfg.base_url or "https://api.openai.com/v1").rstrip('/')
+        url = f"{base}/chat/completions"
+        payload: Dict[str, Any] = {
+            "model": cfg.model,
+            "temperature": cfg.temperature,
+            "max_tokens": cfg.max_tokens,
+            "messages": [self._to_openai_msg(m) for m in messages],
+            "stream": stream,
+        }
+        if stream and cfg.provider in ("openai", "openrouter"):
+            payload["stream_options"] = {"include_usage": True}
+        if tools:
+            payload["tools"] = tools
+        headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+        return url, payload, headers
+
+    def _call_openai_compat(
+        self,
+        cfg: ModelConfig,
+        messages: List[LLMMessage],
+        tools: Optional[List[Dict[str, Any]]] = None,
+    ) -> LLMResponse:
+        url, payload, headers = self._openai_request(cfg, messages, tools, stream=False)
+        data = self._post_json(url, payload, headers, cfg.timeout)
+
+        choices = data.get("choices") or []
+        if not choices:
+            raise ValueError("Пустой список choices в ответе API.")
+        choice = choices[0].get("message", {})
+        tcalls: List[ToolCall] = []
+        for idx, tc in enumerate(choice.get("tool_calls") or []):
+            fn = tc.get("function", {})
+            fn_name = str(fn.get("name", ""))
+            args = self._parse_tool_args(fn.get("arguments", "{}"), fn_name)
+            tcalls.append(ToolCall(id=tc.get("id", f"call_{idx}"), name=fn_name, arguments=args))
+
+        usage = data.get("usage", {})
+        in_tok = int(usage.get("prompt_tokens", 0))
+        out_tok = int(usage.get("completion_tokens", 0))
+        return LLMResponse(
+            model_name=cfg.name,
+            provider=cfg.provider,
+            model=cfg.model,
+            content=choice.get("content") or "",
+            tool_calls=tcalls,
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            cost_usd=self._estimate_cost(cfg, in_tok, out_tok),
+            raw=data,
+        )
+
+    def _call_openai_compat_stream(
+        self,
+        cfg: ModelConfig,
+        messages: List[LLMMessage],
+        tools: Optional[List[Dict[str, Any]]],
+        on_token: Callable[[str], None],
+    ) -> LLMResponse:
+        url, payload, headers = self._openai_request(cfg, messages, tools, stream=True)
+        content_parts: List[str] = []
+        tc_acc: Dict[int, Dict[str, Any]] = {}
+        in_tok = 0
+        out_tok = 0
+
+        with self._open_stream(url, payload, headers, cfg.timeout) as resp:
+            for raw_line in resp:
+                line = raw_line.decode('utf-8', errors='replace').strip()
+                if not line or not line.startswith("data:"):
+                    continue
+                data_str = line[5:].strip()
+                if data_str == "[DONE]":
+                    break
+                chunk = json.loads(data_str)
+                if isinstance(chunk.get("usage"), dict):
+                    in_tok = int(chunk["usage"].get("prompt_tokens", in_tok))
+                    out_tok = int(chunk["usage"].get("completion_tokens", out_tok))
+                choices = chunk.get("choices") or []
+                if not choices:
+                    continue
+                delta = choices[0].get("delta") or {}
+                text = delta.get("content")
+                if text:
+                    content_parts.append(text)
+                    on_token(text)
+                for tc in delta.get("tool_calls") or []:
+                    idx = int(tc.get("index", 0))
+                    entry = tc_acc.setdefault(idx, {"id": f"call_{idx}", "name": "", "args": []})
+                    if tc.get("id"):
+                        entry["id"] = tc["id"]
+                    fn = tc.get("function") or {}
+                    if fn.get("name"):
+                        entry["name"] += str(fn["name"])
+                    if fn.get("arguments"):
+                        entry["args"].append(str(fn["arguments"]))
+
+        tcalls = [
+            ToolCall(
+                id=entry["id"],
+                name=entry["name"],
+                arguments=self._parse_tool_args("".join(entry["args"]), entry["name"]),
+            )
+            for _, entry in sorted(tc_acc.items())
+        ]
+        return LLMResponse(
+            model_name=cfg.name,
+            provider=cfg.provider,
+            model=cfg.model,
+            content="".join(content_parts),
+            tool_calls=tcalls,
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            cost_usd=self._estimate_cost(cfg, in_tok, out_tok),
+        )
+
+    def _anthropic_request(
+        self,
+        cfg: ModelConfig,
+        messages: List[LLMMessage],
+        tools: Optional[List[Dict[str, Any]]],
+        *,
+        stream: bool,
+    ) -> tuple[str, Dict[str, Any], Dict[str, str]]:
+        api_key = cfg.resolve_api_key()
+        if not api_key:
+            raise ValueError(f"Не задана переменная окружения {cfg.api_key_env}")
+
+        base = (cfg.base_url or "https://api.anthropic.com/v1").rstrip('/')
+        url = f"{base}/messages"
+        system_parts: List[str] = []
+        anthropic_msgs: List[Dict[str, Any]] = []
+        for m in messages:
+            if m.role == "system":
+                system_parts.append(m.content)
+            elif m.role == "tool":
+                block = {
+                    "type": "tool_result",
+                    "tool_use_id": m.tool_call_id or "",
+                    "content": m.content,
+                }
+                if (
+                    anthropic_msgs
+                    and anthropic_msgs[-1]["role"] == "user"
+                    and isinstance(anthropic_msgs[-1]["content"], list)
+                ):
+                    anthropic_msgs[-1]["content"].append(block)
+                else:
+                    anthropic_msgs.append({"role": "user", "content": [block]})
+            elif m.role == "assistant" and m.tool_calls:
+                blocks: List[Dict[str, Any]] = []
+                if m.content:
+                    blocks.append({"type": "text", "text": m.content})
+                for tc in m.tool_calls:
+                    blocks.append({
+                        "type": "tool_use",
+                        "id": tc.id,
+                        "name": tc.name,
+                        "input": tc.arguments,
+                    })
+                anthropic_msgs.append({"role": "assistant", "content": blocks})
+            else:
+                anthropic_msgs.append({"role": m.role, "content": m.content})
+
+        payload: Dict[str, Any] = {
+            "model": cfg.model,
+            "max_tokens": cfg.max_tokens,
+            "temperature": cfg.temperature,
+            "messages": anthropic_msgs,
+            "stream": stream,
+        }
+        if system_parts:
+            payload["system"] = "\n\n".join(system_parts)
+        if tools:
+            payload["tools"] = [
+                {
+                    "name": t["function"]["name"],
+                    "description": t["function"].get("description", ""),
+                    "input_schema": t["function"].get("parameters", {"type": "object", "properties": {}}),
+                }
+                for t in tools
+                if "function" in t
+            ]
+        headers = {"x-api-key": api_key, "anthropic-version": "2023-06-01"}
+        return url, payload, headers
+
+    def _call_anthropic(
+        self,
+        cfg: ModelConfig,
+        messages: List[LLMMessage],
+        tools: Optional[List[Dict[str, Any]]] = None,
+    ) -> LLMResponse:
+        url, payload, headers = self._anthropic_request(cfg, messages, tools, stream=False)
+        data = self._post_json(url, payload, headers, cfg.timeout)
+
+        text_parts: List[str] = []
+        tcalls: List[ToolCall] = []
+        for block in data.get("content", []):
+            if block.get("type") == "text":
+                text_parts.append(block.get("text", ""))
+            elif block.get("type") == "tool_use":
+                tcalls.append(ToolCall(
+                    id=block.get("id", ""),
+                    name=block.get("name", ""),
+                    arguments=dict(block.get("input") or {}),
+                ))
+
+        usage = data.get("usage", {})
+        in_tok = int(usage.get("input_tokens", 0))
+        out_tok = int(usage.get("output_tokens", 0))
+        return LLMResponse(
+            model_name=cfg.name,
+            provider=cfg.provider,
+            model=cfg.model,
+            content="\n".join(text_parts),
+            tool_calls=tcalls,
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            cost_usd=self._estimate_cost(cfg, in_tok, out_tok),
+            raw=data,
+        )
+
+    def _call_anthropic_stream(
+        self,
+        cfg: ModelConfig,
+        messages: List[LLMMessage],
+        tools: Optional[List[Dict[str, Any]]],
+        on_token: Callable[[str], None],
+    ) -> LLMResponse:
+        url, payload, headers = self._anthropic_request(cfg, messages, tools, stream=True)
+        text_parts: List[str] = []
+        tool_blocks: Dict[int, Dict[str, Any]] = {}
+        in_tok = 0
+        out_tok = 0
+
+        with self._open_stream(url, payload, headers, cfg.timeout) as resp:
+            for raw_line in resp:
+                line = raw_line.decode('utf-8', errors='replace').strip()
+                if not line.startswith("data:"):
+                    continue
+                data_str = line[5:].strip()
+                if not data_str or data_str == "[DONE]":
+                    continue
+                ev = json.loads(data_str)
+                ev_type = ev.get("type")
+                if ev_type == "message_start":
+                    usage = (ev.get("message") or {}).get("usage") or {}
+                    in_tok = int(usage.get("input_tokens", in_tok))
+                elif ev_type == "content_block_start":
+                    idx = int(ev.get("index", 0))
+                    cb = ev.get("content_block") or {}
+                    if cb.get("type") == "tool_use":
+                        tool_blocks[idx] = {
+                            "id": cb.get("id", ""),
+                            "name": cb.get("name", ""),
+                            "json_parts": [],
+                        }
+                elif ev_type == "content_block_delta":
+                    idx = int(ev.get("index", 0))
+                    delta = ev.get("delta") or {}
+                    if delta.get("type") == "text_delta":
+                        chunk = delta.get("text", "")
+                        if chunk:
+                            text_parts.append(chunk)
+                            on_token(chunk)
+                    elif delta.get("type") == "input_json_delta" and idx in tool_blocks:
+                        tool_blocks[idx]["json_parts"].append(delta.get("partial_json", ""))
+                elif ev_type == "message_delta":
+                    usage = ev.get("usage") or {}
+                    out_tok = int(usage.get("output_tokens", out_tok))
+                elif ev_type == "message_stop":
+                    break
+
+        tcalls = [
+            ToolCall(
+                id=entry["id"],
+                name=entry["name"],
+                arguments=self._parse_tool_args("".join(entry["json_parts"]), entry["name"]),
+            )
+            for _, entry in sorted(tool_blocks.items())
+        ]
+        return LLMResponse(
+            model_name=cfg.name,
+            provider=cfg.provider,
+            model=cfg.model,
+            content="".join(text_parts),
+            tool_calls=tcalls,
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            cost_usd=self._estimate_cost(cfg, in_tok, out_tok),
+        )
+
+    def _gemini_request(
+        self,
+        cfg: ModelConfig,
+        messages: List[LLMMessage],
+        tools: Optional[List[Dict[str, Any]]],
+        *,
+        stream: bool,
+    ) -> tuple[str, Dict[str, Any], Dict[str, str]]:
+        api_key = cfg.resolve_api_key()
+        if not api_key:
+            raise ValueError(f"Не задана переменная окружения {cfg.api_key_env}")
+
+        base = (cfg.base_url or "https://generativelanguage.googleapis.com/v1beta").rstrip('/')
+        model_path = cfg.model if cfg.model.startswith("models/") else f"models/{cfg.model}"
+        action = "streamGenerateContent?alt=sse" if stream else "generateContent"
+        url = f"{base}/{model_path}:{action}"
+
+        system_parts: List[str] = []
+        contents: List[Dict[str, Any]] = []
+        for m in messages:
+            if m.role == "system":
+                if m.content:
+                    system_parts.append(m.content)
+            elif m.role == "tool":
+                fr: Dict[str, Any] = {
+                    "name": m.name or "",
+                    "response": {"result": m.content},
+                }
+                if m.tool_call_id and not m.tool_call_id.startswith("gemini_"):
+                    fr["id"] = m.tool_call_id
+                part = {"functionResponse": fr}
+                # Параллельные functionResponse в одном шаге группируются в один user turn.
+                if (
+                    contents
+                    and contents[-1]["role"] == "user"
+                    and all("functionResponse" in p for p in contents[-1]["parts"])
+                ):
+                    contents[-1]["parts"].append(part)
+                else:
+                    contents.append({"role": "user", "parts": [part]})
+            elif m.role == "assistant":
+                parts: List[Dict[str, Any]] = []
+                if m.content:
+                    parts.append({"text": m.content})
+                for tc in m.tool_calls:
+                    fc_part: Dict[str, Any] = {
+                        "functionCall": {"name": tc.name, "args": tc.arguments},
+                    }
+                    if tc.thought_signature:
+                        fc_part["thoughtSignature"] = tc.thought_signature
+                    parts.append(fc_part)
+                if parts:
+                    contents.append({"role": "model", "parts": parts})
+            else:
+                contents.append({"role": "user", "parts": [{"text": m.content}]})
+
+        payload: Dict[str, Any] = {
+            "contents": contents,
+            "generationConfig": {
+                "temperature": cfg.temperature,
+                "maxOutputTokens": cfg.max_tokens,
+            },
+        }
+        if system_parts:
+            payload["systemInstruction"] = {"parts": [{"text": "\n\n".join(system_parts)}]}
+        if tools:
+            decls = [
+                {
+                    "name": t["function"]["name"],
+                    "description": t["function"].get("description", ""),
+                    "parameters": t["function"].get("parameters", {"type": "object", "properties": {}}),
+                }
+                for t in tools
+                if "function" in t
+            ]
+            if decls:
+                payload["tools"] = [{"functionDeclarations": decls}]
+
+        return url, payload, {"x-goog-api-key": api_key}
+
+    def _parse_gemini_parts(
+        self,
+        data: Dict[str, Any],
+        text_parts: List[str],
+        tcalls: List[ToolCall],
+        on_token: Optional[Callable[[str], None]] = None,
+    ) -> None:
+        candidates = data.get("candidates") or []
+        if not candidates:
+            return
+        parts = (candidates[0].get("content") or {}).get("parts") or []
+        for part in parts:
+            if "text" in part and not part.get("thought"):
+                chunk = str(part.get("text") or "")
+                if chunk:
+                    text_parts.append(chunk)
+                    if on_token is not None:
+                        on_token(chunk)
+            elif "functionCall" in part:
+                fc = part["functionCall"] or {}
+                fn_name = str(fc.get("name", ""))
+                raw_id = fc.get("id")
+                tc_id = str(raw_id) if raw_id else f"gemini_{len(tcalls)}"
+                args = self._parse_tool_args(fc.get("args") or {}, fn_name)
+                tcalls.append(ToolCall(
+                    id=tc_id,
+                    name=fn_name,
+                    arguments=args,
+                    thought_signature=part.get("thoughtSignature"),
+                ))
+
+    def _call_gemini(
+        self,
+        cfg: ModelConfig,
+        messages: List[LLMMessage],
+        tools: Optional[List[Dict[str, Any]]] = None,
+    ) -> LLMResponse:
+        url, payload, headers = self._gemini_request(cfg, messages, tools, stream=False)
+        data = self._post_json(url, payload, headers, cfg.timeout)
+
+        text_parts: List[str] = []
+        tcalls: List[ToolCall] = []
+        self._parse_gemini_parts(data, text_parts, tcalls)
+
+        usage = data.get("usageMetadata") or {}
+        in_tok = int(usage.get("promptTokenCount", 0))
+        out_tok = int(usage.get("candidatesTokenCount", 0)) + int(usage.get("thoughtsTokenCount", 0))
+        return LLMResponse(
+            model_name=cfg.name,
+            provider=cfg.provider,
+            model=cfg.model,
+            content="".join(text_parts),
+            tool_calls=tcalls,
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            cost_usd=self._estimate_cost(cfg, in_tok, out_tok),
+            raw=data,
+        )
+
+    def _call_gemini_stream(
+        self,
+        cfg: ModelConfig,
+        messages: List[LLMMessage],
+        tools: Optional[List[Dict[str, Any]]],
+        on_token: Callable[[str], None],
+    ) -> LLMResponse:
+        url, payload, headers = self._gemini_request(cfg, messages, tools, stream=True)
+        text_parts: List[str] = []
+        tcalls: List[ToolCall] = []
+        in_tok = 0
+        out_tok = 0
+
+        with self._open_stream(url, payload, headers, cfg.timeout) as resp:
+            for raw_line in resp:
+                line = raw_line.decode('utf-8', errors='replace').strip()
+                if not line.startswith("data:"):
+                    continue
+                data_str = line[5:].strip()
+                if not data_str or data_str == "[DONE]":
+                    continue
+                chunk = json.loads(data_str)
+                self._parse_gemini_parts(chunk, text_parts, tcalls, on_token=on_token)
+                if isinstance(chunk.get("usageMetadata"), dict):
+                    usage = chunk["usageMetadata"]
+                    in_tok = int(usage.get("promptTokenCount", in_tok))
+                    out_tok = (
+                        int(usage.get("candidatesTokenCount", 0))
+                        + int(usage.get("thoughtsTokenCount", 0))
+                    ) or out_tok
+
+        return LLMResponse(
+            model_name=cfg.name,
+            provider=cfg.provider,
+            model=cfg.model,
+            content="".join(text_parts),
+            tool_calls=tcalls,
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            cost_usd=self._estimate_cost(cfg, in_tok, out_tok),
+        )
+
+    def _ollama_request(
+        self,
+
+        cfg: ModelConfig,
+        messages: List[LLMMessage],
+        tools: Optional[List[Dict[str, Any]]],
+        *,
+        stream: bool,
+    ) -> tuple[str, Dict[str, Any]]:
+        base = (cfg.base_url or "http://localhost:11434").rstrip('/')
+        url = f"{base}/api/chat"
+        payload: Dict[str, Any] = {
+            "model": cfg.model,
+            "stream": stream,
+            "options": {
+                "temperature": cfg.temperature,
+                "num_predict": cfg.max_tokens,
+            },
+            "messages": [self._to_ollama_msg(m) for m in messages],
+        }
+        if tools:
+            payload["tools"] = tools
+        return url, payload
+
+    def _call_ollama(
+        self,
+        cfg: ModelConfig,
+        messages: List[LLMMessage],
+        tools: Optional[List[Dict[str, Any]]] = None,
+    ) -> LLMResponse:
+        url, payload = self._ollama_request(cfg, messages, tools, stream=False)
+        data = self._post_json(url, payload, {}, cfg.timeout)
+        msg = data.get("message", {})
+        tcalls: List[ToolCall] = []
+        for idx, tc in enumerate(msg.get("tool_calls") or []):
+            fn = tc.get("function", {})
+            fn_name = str(fn.get("name", ""))
+            args = self._parse_tool_args(fn.get("arguments") or {}, fn_name)
+            tcalls.append(ToolCall(id=f"ollama_{idx}", name=fn_name, arguments=args))
+
+        in_tok = int(data.get("prompt_eval_count", 0))
+        out_tok = int(data.get("eval_count", 0))
+        return LLMResponse(
+            model_name=cfg.name,
+            provider=cfg.provider,
+            model=cfg.model,
+            content=msg.get("content") or "",
+            tool_calls=tcalls,
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            cost_usd=0.0,
+            raw=data,
+        )
+
+    def _call_ollama_stream(
+        self,
+        cfg: ModelConfig,
+        messages: List[LLMMessage],
+        tools: Optional[List[Dict[str, Any]]],
+        on_token: Callable[[str], None],
+    ) -> LLMResponse:
+        url, payload = self._ollama_request(cfg, messages, tools, stream=True)
+        content_parts: List[str] = []
+        tcalls: List[ToolCall] = []
+        in_tok = 0
+        out_tok = 0
+
+        with self._open_stream(url, payload, {}, cfg.timeout) as resp:
+            for raw_line in resp:
+                line = raw_line.decode('utf-8', errors='replace').strip()
+                if not line:
+                    continue
+                obj = json.loads(line)
+                msg = obj.get("message") or {}
+                chunk = msg.get("content") or ""
+                if chunk:
+                    content_parts.append(chunk)
+                    on_token(chunk)
+                for idx, tc in enumerate(msg.get("tool_calls") or []):
+                    fn = tc.get("function", {})
+                    fn_name = str(fn.get("name", ""))
+                    args = self._parse_tool_args(fn.get("arguments") or {}, fn_name)
+                    tcalls.append(ToolCall(id=f"ollama_{len(tcalls) + idx}", name=fn_name, arguments=args))
+                if obj.get("done"):
+                    in_tok = int(obj.get("prompt_eval_count", in_tok))
+                    out_tok = int(obj.get("eval_count", out_tok))
+                    break
+
+        return LLMResponse(
+            model_name=cfg.name,
+            provider=cfg.provider,
+            model=cfg.model,
+            content="".join(content_parts),
+            tool_calls=tcalls,
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            cost_usd=0.0,
+        )
+
+    @staticmethod
+    def _to_openai_msg(m: LLMMessage) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {"role": m.role, "content": m.content}
+        if m.role == "tool" and m.tool_call_id:
+            payload["tool_call_id"] = m.tool_call_id
+        if m.name:
+            payload["name"] = m.name
+        if m.tool_calls:
+            payload["tool_calls"] = [
+                {
+                    "id": tc.id,
+                    "type": "function",
+                    "function": {
+                        "name": tc.name,
+                        "arguments": json.dumps(tc.arguments, ensure_ascii=False),
+                    },
+                }
+                for tc in m.tool_calls
+            ]
+        return payload
+
+    @staticmethod
+    def _to_ollama_msg(m: LLMMessage) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {"role": m.role, "content": m.content}
+        if m.role == "tool" and m.name:
+            payload["tool_name"] = m.name
+        if m.tool_calls:
+            payload["tool_calls"] = [
+                {"function": {"name": tc.name, "arguments": tc.arguments}}
+                for tc in m.tool_calls
+            ]
+        return payload

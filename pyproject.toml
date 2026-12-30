@@ -1,0 +1,56 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vazir"
+version = "0.1.0"
+description = "vazir CLI: context engine, atomic patching with checkpoints, LSP feedback, and ReAct agent loop."
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "vazir contributors" }]
+requires-python = ">=3.10"
+keywords = [
+    "ai",
+    "coding-agent",
+    "cli",
+    "llm",
+    "lsp",
+    "tui",
+    "developer-tools",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Code Generators",
+]
+dependencies = []
+
+[project.optional-dependencies]
+toml = ["tomli>=2.0; python_version < '3.11'"]
+tui = ["rich>=13.0"]
+dev = ["pytest>=7.0"]
+
+[project.urls]
+Homepage = "https://github.com/UmarArab1/vazir"
+Repository = "https://github.com/UmarArab1/vazir"
+Issues = "https://github.com/UmarArab1/vazir/issues"
+
+[project.scripts]
+vazir = "vazir.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["vazir*"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+addopts = "-q"
