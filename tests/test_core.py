@@ -3,9 +3,10 @@
 import json
 from pathlib import Path
 
-from vazir.core.config import load_config
+from vazir.core.config import ensure_user_configs, load_config, save_models_config, save_prompts_config
 from vazir.core.safety import SafetyManager
 from vazir.core.security import is_allowed, is_secret, resolve_inside
+from vazir.core.sessions import SessionManager
 
 
 def test_is_secret_and_templates():
@@ -131,6 +132,43 @@ def test_user_config_layering_and_invalid_config_warnings(tmp_path: Path, monkey
     (proj / ".vazir.json").write_text("{broken json", encoding="utf-8")
     bad_cfg = load_config(proj)
     assert bad_cfg.warnings
+
+
+def test_split_configs_auto_creation_and_session_manager(tmp_path: Path, monkeypatch):
+    fake_home = tmp_path / "home"
+    proj = tmp_path / "proj"
+    fake_home.mkdir()
+    proj.mkdir()
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+    monkeypatch.delenv("VAZIR_CONFIG_DIR", raising=False)
+
+    paths = ensure_user_configs()
+    assert paths["models"].is_file()
+    assert paths["cli"].is_file()
+    assert paths["prompts"].is_file()
+
+    cfg = load_config(proj)
+    cfg.selection_mode = "fast"
+    cfg.prompts.active_prompt = "custom"
+    cfg.prompts.custom_prompt = "Be ultra concise."
+    save_models_config(cfg)
+    save_prompts_config(cfg)
+
+    reloaded = load_config(proj)
+    assert reloaded.selection_mode == "fast"
+    assert reloaded.prompts.active_prompt == "custom"
+    assert reloaded.prompts.custom_prompt == "Be ultra concise."
+    assert set(reloaded.config_files.keys()) >= {"models", "cli", "prompts"}
+
+    mgr = SessionManager(proj)
+    rec = mgr.create_session("Тест сессия", selection_mode="fast", prompt_mode="custom")
+    rec.messages.append({"role": "user", "content": "hello"})
+    mgr.save(rec)
+    loaded = mgr.load(rec.id)
+    assert loaded is not None and loaded.title == "Тест сессия"
+    assert len(mgr.list_sessions()) == 1
+    assert mgr.delete(rec.id)
+    assert mgr.list_sessions() == []
 
 
 def test_safety_blocks_malicious_meta_paths(tmp_path: Path):

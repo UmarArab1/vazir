@@ -17,11 +17,21 @@ from vazir.context.mapper import (
     render_full_map,
 )
 from vazir.context.notes import add_note, load_notes
-from vazir.core.config import VazirConfig, load_config
+from vazir.core.config import (
+    MODEL_SELECTION_MODES,
+    PROMPT_MODES,
+    VazirConfig,
+    ensure_user_configs,
+    load_config,
+    save_models_config,
+    save_prompts_config,
+)
 from vazir.core.safety import SafetyManager
+from vazir.core.sessions import SessionManager
 from vazir.tools.fs import grep, read_file
 from vazir.tools.lsp import LSPManager
 from vazir.tools.runner import ExecutionRunner
+from vazir.tui import HAS_TEXTUAL, VazirTextualApp, session_to_state, state_to_session
 from vazir.ui import VazirUI
 
 INTERACTIVE_HELP = """Команды vazir:
@@ -39,6 +49,12 @@ INTERACTIVE_HELP = """Команды vazir:
   /exec <cmd>            — выполнить команду через ExecutionRunner
   /models                — статус каскада моделей
   /model [name|auto]     — выбрать активную модель или вернуть каскад
+  /mode [auto|primary|fast|manual] — режим автовыбора моделей
+  /prompt [default|custom|<text>]  — базовый CLI или CLI + пользовательский поверх
+  /config                — пути к раздельным конфигам (models.json, cli.json, prompts.json)
+  /sessions              — список сохранённых сессий проекта
+  /new [title]           — создать новую сессию
+  /load <id>             — загрузить сессию по ID
   /cost                  — статистика шагов, токенов и стоимости сессии
   /clear                 — очистить историю диалога (чекпоинты /undo сохраняются)
   /lsp                   — обнаруженные LSP-серверы
@@ -162,7 +178,90 @@ def _handle_slash_command(
                 ui.show_info(s)
         else:
             ok, msg = router.select_model(arg)
+            if ok:
+                cfg.selection_mode = router.selection_mode
+                cfg.active_model = router.active_model
             (ui.show_info if ok else ui.show_warning)(msg)
+    elif cmd == "/mode":
+        if not arg:
+            ui.show_info(f"Текущий режим моделей: {router.selection_mode} (доступны: {', '.join(MODEL_SELECTION_MODES)})")
+        else:
+            ok, msg = router.set_selection_mode(arg)
+            if ok:
+                cfg.selection_mode = router.selection_mode
+                cfg.active_model = router.active_model
+            (ui.show_info if ok else ui.show_warning)(msg)
+    elif cmd == "/prompt":
+        if not arg or arg == "show":
+            mode = (state.prompt_mode if state and state.prompt_mode else cfg.prompts.active_prompt)
+            ui.show_info(f"Активный системный промпт: {mode}")
+            ui.show_info(loop._build_system_prompt(state))
+        elif arg.lower() in PROMPT_MODES:
+            mode = arg.lower()
+            cfg.prompts.active_prompt = mode
+            if state is not None:
+                state.prompt_mode = mode
+                loop.refresh_system_prompt(state)
+            if mode == "custom" and not cfg.prompts.custom_prompt.strip():
+                ui.show_warning("Включён режим custom, но custom_prompt пуст (отправляется базовый CLI-промпт).")
+            else:
+                label = "базовый CLI + пользовательский" if mode == "custom" else "только базовый CLI"
+                ui.show_info(f"Системный промпт: {label}")
+        else:
+            cfg.prompts.custom_prompt = arg
+            cfg.prompts.active_prompt = "custom"
+            if state is not None:
+                state.prompt_mode = "custom"
+                loop.refresh_system_prompt(state)
+            ui.show_info("Пользовательский системный промпт обновлён и активирован.")
+    elif cmd == "/config":
+        ui.show_info("Конфигурационные файлы:")
+        for key, path in sorted(cfg.config_files.items()):
+            ui.show_info(f"  {key}: {path}")
+        if cfg.source_path:
+            ui.show_info(f"  project: {cfg.source_path}")
+        if not cfg.config_files and not cfg.source_path:
+            ui.show_info("  (используются встроенные настройки)")
+    elif cmd == "/sessions":
+        mgr = SessionManager(root)
+        items = mgr.list_sessions()
+        if not items:
+            ui.show_info("Сохранённых сессий нет.")
+        for rec in items:
+            ui.show_info(f"  {rec.id} — {rec.title} ({len(rec.messages)} msgs)")
+    elif cmd == "/new":
+        if state is not None:
+            state.messages = [LLMMessage(role="system", content=loop._build_system_prompt(state))]
+            state.steps.clear()
+            state.modified_files.clear()
+            state.read_cache.clear()
+            state.file_read_versions.clear()
+        rec = SessionManager(root).create_session(
+            title=arg or "Новая сессия",
+            selection_mode=router.selection_mode,
+            active_model=router.active_model,
+            prompt_mode=cfg.prompts.active_prompt,
+        )
+        ui.show_info(f"Создана новая сессия: {rec.id}")
+    elif cmd == "/load":
+        if not arg:
+            ui.show_warning("Использование: /load <session_id>")
+            return True
+        rec = SessionManager(root).load(arg)
+        if rec is None:
+            ui.show_warning(f"Сессия '{arg}' не найдена.")
+            return True
+        if state is not None:
+            loaded = session_to_state(rec, loop._build_system_prompt())
+            state.messages = loaded.messages
+            state.modified_files = loaded.modified_files
+            state.undo_stack = loaded.undo_stack
+            state.undo_files = loaded.undo_files
+            state.prompt_mode = loaded.prompt_mode
+            state.total_cost_usd = loaded.total_cost_usd
+            state.total_input_tokens = loaded.total_input_tokens
+            state.total_output_tokens = loaded.total_output_tokens
+        ui.show_info(f"Загружена сессия {rec.id}: {rec.title}")
     elif cmd == "/cost":
         if state is None or not state.steps:
             ui.show_info("Статистика сессии пока пуста (0 шагов, $0.0000).")
@@ -230,11 +329,19 @@ def _init_router(
     ui: VazirUI,
     *,
     model: Optional[str] = None,
-    allow_fallback: bool = True,
+    selection_mode: Optional[str] = None,
+    allow_fallback: Optional[bool] = None,
 ) -> ModelRouter:
     for warning in cfg.warnings:
         ui.show_warning(warning)
-    router = ModelRouter(cfg.models, allow_fallback=allow_fallback)
+    eff_mode = selection_mode or cfg.selection_mode
+    eff_fallback = cfg.allow_fallback if allow_fallback is None else allow_fallback
+    router = ModelRouter(
+        cfg.models,
+        active_model=cfg.active_model if not model else None,
+        selection_mode=eff_mode,
+        allow_fallback=eff_fallback,
+    )
     if model:
         ok, msg = router.select_model(model)
         if not ok:
@@ -250,11 +357,15 @@ def run_single_task(
     config_path: Optional[Path] = None,
     auto_confirm: bool = False,
     model: Optional[str] = None,
-    allow_fallback: bool = True,
+    selection_mode: Optional[str] = None,
+    prompt_mode: Optional[str] = None,
+    allow_fallback: Optional[bool] = None,
 ) -> int:
     """Выполняет одну задачу автономно из CLI и завершается с кодом возврата."""
     cfg = load_config(root, explicit_path=config_path)
-    router = _init_router(cfg, ui, model=model, allow_fallback=allow_fallback)
+    if prompt_mode in PROMPT_MODES:
+        cfg.prompts.active_prompt = prompt_mode
+    router = _init_router(cfg, ui, model=model, selection_mode=selection_mode, allow_fallback=allow_fallback)
     lsp = LSPManager(root)
     loop = _create_loop(root, cfg, router, lsp, ui, auto_confirm=auto_confirm)
     try:
@@ -279,18 +390,25 @@ def run_interactive_tui(
     config_path: Optional[Path] = None,
     auto_confirm: bool = False,
     model: Optional[str] = None,
-    allow_fallback: bool = True,
+    selection_mode: Optional[str] = None,
+    prompt_mode: Optional[str] = None,
+    allow_fallback: Optional[bool] = None,
 ) -> None:
-    """Интерактивная сессия vazir поверх автономного агентного цикла."""
+    """Интерактивная сессия vazir поверх автономного агентного цикла (классический REPL)."""
     cfg = load_config(root, explicit_path=config_path)
-    router = _init_router(cfg, ui, model=model, allow_fallback=allow_fallback)
+    if prompt_mode in PROMPT_MODES:
+        cfg.prompts.active_prompt = prompt_mode
+    router = _init_router(cfg, ui, model=model, selection_mode=selection_mode, allow_fallback=allow_fallback)
     lsp = LSPManager(root)
     loop = _create_loop(root, cfg, router, lsp, ui, auto_confirm=auto_confirm)
 
-    cfg_label = str(cfg.source_path or cfg.user_config_path) if (cfg.source_path or cfg.user_config_path) else None
+    cfg_label = str(cfg.source_path or cfg.user_config_path or cfg.config_files.get("cli", "")) or None
     ui.show_banner(__version__, root.name, cfg_label)
 
-    state = AgentState(messages=[LLMMessage(role="system", content=loop._build_system_prompt())])
+    state = AgentState(
+        messages=[LLMMessage(role="system", content=loop._build_system_prompt())],
+        prompt_mode=cfg.prompts.active_prompt,
+    )
     while True:
         try:
             line = ui.prompt_input("vazir> ")
@@ -334,9 +452,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--version", action="version", version=f"vazir {__version__}")
     p.add_argument("--config", type=str, help="Путь к файлу конфигурации (.json/.toml)")
     p.add_argument("--model", type=str, help="Имя, модель или провайдер из конфигурации")
+    p.add_argument("--mode", choices=MODEL_SELECTION_MODES, help="Режим автовыбора моделей (auto/primary/fast/manual)")
+    p.add_argument("--prompt-mode", choices=PROMPT_MODES, help="Системный промпт (default или custom)")
     p.add_argument("--no-fallback", action="store_true", help="Не переключаться на резервные модели каскада")
     p.add_argument("--yes", "-y", action="store_true", help="Автоматически подтверждать команды вне белого списка")
     p.add_argument("--plain", action="store_true", help="Отключить rich-оформление (чистый текст)")
+    p.add_argument("--classic", action="store_true", help="Использовать строчный REPL вместо полноэкранного TUI")
     return p
 
 
@@ -348,13 +469,18 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         except (AttributeError, ValueError):
             pass
 
+    try:
+        ensure_user_configs()
+    except OSError:
+        pass
+
     args = build_parser().parse_args(argv)
     root = Path.cwd().resolve()
     explicit = Path(args.config) if args.config else None
     ui = VazirUI(force_plain=args.plain)
 
     task_text = " ".join(args.task).strip()
-    allow_fallback = not args.no_fallback
+    allow_fallback: Optional[bool] = False if args.no_fallback else None
     if task_text:
         code = run_single_task(
             root,
@@ -363,9 +489,34 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             config_path=explicit,
             auto_confirm=args.yes,
             model=args.model,
+            selection_mode=args.mode,
+            prompt_mode=args.prompt_mode,
             allow_fallback=allow_fallback,
         )
         sys.exit(code)
+
+    cfg = load_config(root, explicit_path=explicit)
+    if args.prompt_mode in PROMPT_MODES:
+        cfg.prompts.active_prompt = args.prompt_mode
+    if HAS_TEXTUAL and not args.plain and not args.classic and cfg.ui.mode == "tui":
+        router = _init_router(
+            cfg,
+            ui,
+            model=args.model,
+            selection_mode=args.mode,
+            allow_fallback=allow_fallback,
+        )
+        lsp = LSPManager(root)
+        app = VazirTextualApp(
+            root,
+            cfg,
+            router,
+            lsp,
+            auto_confirm=args.yes,
+            slash_handler=_handle_slash_command,
+        )
+        app.run(mouse=cfg.ui.mouse_enabled)
+        return
 
     run_interactive_tui(
         root,
@@ -373,6 +524,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         config_path=explicit,
         auto_confirm=args.yes,
         model=args.model,
+        selection_mode=args.mode,
+        prompt_mode=args.prompt_mode,
         allow_fallback=allow_fallback,
     )
 

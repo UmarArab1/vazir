@@ -49,11 +49,22 @@ SHELL_META = re.compile(r'[;&|`$<>\r\n\x00]')
 
 BACKUP_DIR_NAME = ".ai_backups"
 AI_DIR_NAME = ".ai"
+PROJECT_CONFIG_DIR_NAME = ".vazir"
 CONFIG_FILE_CANDIDATES: Tuple[str, ...] = (
     ".vazir.json",
     ".ai/config.json",
     ".vazir.toml",
     ".ai/config.toml",
+)
+MODEL_SELECTION_MODES: Tuple[str, ...] = ("auto", "primary", "fast", "manual")
+PROMPT_MODES: Tuple[str, ...] = ("default", "custom")
+
+DEFAULT_CLI_SYSTEM_PROMPT = (
+    "You are vazir, an autonomous coding agent operating inside a local repository via CLI/TUI. "
+    "Explore first with get_map, find_files, get_skeleton (supports with_deps and returns line ranges), "
+    "grep, and read_file; prefer apply_patch (search/replace, edits array, or start_line/end_line) "
+    "and move_file for targeted changes; verify changes via LSP feedback and run_command (tests/linters) "
+    "before finishing; stay concise."
 )
 
 MAX_CHECKPOINTS = 20
@@ -101,8 +112,23 @@ class ProjectConfig:
     verification_commands: List[str] = field(default_factory=list)
     notes_enabled: bool = True
     auto_lsp_check: bool = True
+    auto_context_map: bool = True
     max_checkpoints: int = MAX_CHECKPOINTS
     command_timeout: int = COMMAND_TIMEOUT
+
+
+@dataclass
+class UIConfig:
+    mode: str = "tui"  # "tui" | "classic" | "plain"
+    mouse_enabled: bool = True
+    show_logo: bool = True
+    max_history: int = 500
+
+
+@dataclass
+class PromptsConfig:
+    active_prompt: str = "default"  # "default" (CLI) | "custom" (CLI + пользовательский)
+    custom_prompt: str = ""
 
 
 def default_models() -> List[ModelConfig]:
@@ -154,21 +180,134 @@ def default_models() -> List[ModelConfig]:
 @dataclass
 class VazirConfig:
     models: List[ModelConfig] = field(default_factory=default_models)
+    selection_mode: str = "auto"  # "auto" | "primary" | "fast" | "manual"
+    active_model: Optional[str] = None
+    allow_fallback: bool = True
     budget: BudgetConfig = field(default_factory=BudgetConfig)
     project: ProjectConfig = field(default_factory=ProjectConfig)
+    ui: UIConfig = field(default_factory=UIConfig)
+    prompts: PromptsConfig = field(default_factory=PromptsConfig)
     source_path: Optional[Path] = None
     user_config_path: Optional[Path] = None
+    config_files: Dict[str, Path] = field(default_factory=dict)
     warnings: List[str] = field(default_factory=list)
+
+
+def user_config_dir() -> Path:
+    env_dir = os.environ.get("VAZIR_CONFIG_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser()
+    return Path.home() / ".config" / "vazir"
 
 
 def user_config_candidates() -> Tuple[Path, ...]:
     home = Path.home()
     return (
-        home / ".config" / "vazir" / "config.toml",
-        home / ".config" / "vazir" / "config.json",
+        user_config_dir() / "config.toml",
+        user_config_dir() / "config.json",
         home / ".vazir.toml",
         home / ".vazir.json",
     )
+
+
+def _model_to_dict(m: ModelConfig) -> Dict[str, Any]:
+    data: Dict[str, Any] = {
+        "name": m.name,
+        "provider": m.provider,
+        "model": m.model,
+        "tier": m.tier,
+        "max_tokens": m.max_tokens,
+        "temperature": m.temperature,
+        "timeout": m.timeout,
+        "cost_per_1k_input": m.cost_per_1k_input,
+        "cost_per_1k_output": m.cost_per_1k_output,
+    }
+    if m.api_key_env is not None:
+        data["api_key_env"] = m.api_key_env
+    if m.base_url is not None:
+        data["base_url"] = m.base_url
+    return data
+
+
+def save_models_config(cfg: VazirConfig, target_dir: Optional[Path] = None) -> Path:
+    base = target_dir or user_config_dir()
+    base.mkdir(parents=True, exist_ok=True)
+    path = base / "models.json"
+    payload = {
+        "selection_mode": cfg.selection_mode,
+        "active_model": cfg.active_model,
+        "allow_fallback": cfg.allow_fallback,
+        "models": [_model_to_dict(m) for m in cfg.models],
+    }
+    path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding='utf-8')
+    cfg.config_files["models"] = path
+    return path
+
+
+def save_cli_config(cfg: VazirConfig, target_dir: Optional[Path] = None) -> Path:
+    base = target_dir or user_config_dir()
+    base.mkdir(parents=True, exist_ok=True)
+    path = base / "cli.json"
+    payload = {
+        "ui": {
+            "mode": cfg.ui.mode,
+            "mouse_enabled": cfg.ui.mouse_enabled,
+            "show_logo": cfg.ui.show_logo,
+            "max_history": cfg.ui.max_history,
+        },
+        "budget": {
+            "max_steps": cfg.budget.max_steps,
+            "max_cost_usd": cfg.budget.max_cost_usd,
+            "max_context_tokens": cfg.budget.max_context_tokens,
+            "max_tool_output_chars": cfg.budget.max_tool_output_chars,
+        },
+        "project": {
+            "auto_context_map": cfg.project.auto_context_map,
+            "auto_lsp_check": cfg.project.auto_lsp_check,
+            "notes_enabled": cfg.project.notes_enabled,
+            "max_checkpoints": cfg.project.max_checkpoints,
+            "command_timeout": cfg.project.command_timeout,
+            "verification_commands": list(cfg.project.verification_commands),
+            "ignore_dirs": sorted(cfg.project.ignore_dirs - DEFAULT_IGNORE_DIRS),
+            "ignore_files": sorted(cfg.project.ignore_files - DEFAULT_IGNORE_FILES),
+            "safe_command_prefixes": sorted(cfg.project.safe_command_prefixes - SAFE_COMMAND_PREFIXES),
+        },
+    }
+    path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding='utf-8')
+    cfg.config_files["cli"] = path
+    return path
+
+
+def save_prompts_config(cfg: VazirConfig, target_dir: Optional[Path] = None) -> Path:
+    base = target_dir or user_config_dir()
+    base.mkdir(parents=True, exist_ok=True)
+    path = base / "prompts.json"
+    payload = {
+        "active_prompt": cfg.prompts.active_prompt,
+        "custom_prompt": cfg.prompts.custom_prompt,
+    }
+    path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding='utf-8')
+    cfg.config_files["prompts"] = path
+    return path
+
+
+def ensure_user_configs(target_dir: Optional[Path] = None) -> Dict[str, Path]:
+    """Создаёт раздельные конфиги (models.json, cli.json, prompts.json) при первом запуске."""
+    base = target_dir or user_config_dir()
+    base.mkdir(parents=True, exist_ok=True)
+    defaults = VazirConfig()
+    paths = {
+        "models": base / "models.json",
+        "cli": base / "cli.json",
+        "prompts": base / "prompts.json",
+    }
+    if not paths["models"].is_file():
+        save_models_config(defaults, base)
+    if not paths["cli"].is_file():
+        save_cli_config(defaults, base)
+    if not paths["prompts"].is_file():
+        save_prompts_config(defaults, base)
+    return paths
 
 
 def _load_toml(path: Path) -> Dict[str, Any]:
@@ -195,7 +334,16 @@ def _load_raw_config(path: Path) -> Dict[str, Any]:
     return data
 
 
-def _apply_dict(cfg: VazirConfig, raw: Dict[str, Any]) -> None:
+def _apply_models_dict(cfg: VazirConfig, raw: Dict[str, Any]) -> None:
+    if "selection_mode" in raw:
+        mode = str(raw["selection_mode"]).lower()
+        if mode in MODEL_SELECTION_MODES:
+            cfg.selection_mode = mode
+    if "active_model" in raw:
+        val = raw["active_model"]
+        cfg.active_model = str(val) if val else None
+    if "allow_fallback" in raw:
+        cfg.allow_fallback = bool(raw["allow_fallback"])
     if isinstance(raw.get("models"), list):
         parsed: List[ModelConfig] = []
         for item in raw["models"]:
@@ -216,6 +364,20 @@ def _apply_dict(cfg: VazirConfig, raw: Dict[str, Any]) -> None:
             ))
         if parsed:
             cfg.models = parsed
+
+
+def _apply_cli_dict(cfg: VazirConfig, raw: Dict[str, Any]) -> None:
+    if isinstance(raw.get("ui"), dict):
+        u = raw["ui"]
+        mode = str(u.get("mode", cfg.ui.mode)).lower()
+        if mode in ("tui", "classic", "plain"):
+            cfg.ui.mode = mode
+        if "mouse_enabled" in u:
+            cfg.ui.mouse_enabled = bool(u["mouse_enabled"])
+        if "show_logo" in u:
+            cfg.ui.show_logo = bool(u["show_logo"])
+        if "max_history" in u:
+            cfg.ui.max_history = max(10, int(u["max_history"]))
 
     if isinstance(raw.get("budget"), dict):
         b = raw["budget"]
@@ -240,10 +402,46 @@ def _apply_dict(cfg: VazirConfig, raw: Dict[str, Any]) -> None:
             cfg.project.notes_enabled = bool(p["notes_enabled"])
         if "auto_lsp_check" in p:
             cfg.project.auto_lsp_check = bool(p["auto_lsp_check"])
+        if "auto_context_map" in p:
+            cfg.project.auto_context_map = bool(p["auto_context_map"])
         if "max_checkpoints" in p:
             cfg.project.max_checkpoints = max(1, int(p["max_checkpoints"]))
         if "command_timeout" in p:
             cfg.project.command_timeout = max(1, int(p["command_timeout"]))
+
+
+def _apply_prompts_dict(cfg: VazirConfig, raw: Dict[str, Any]) -> None:
+    if "active_prompt" in raw:
+        ap = str(raw["active_prompt"]).lower()
+        if ap in PROMPT_MODES:
+            cfg.prompts.active_prompt = ap
+    if "custom_prompt" in raw:
+        cfg.prompts.custom_prompt = str(raw["custom_prompt"])
+
+
+def _apply_dict(cfg: VazirConfig, raw: Dict[str, Any]) -> None:
+    _apply_models_dict(cfg, raw)
+    _apply_cli_dict(cfg, raw)
+    if isinstance(raw.get("prompts"), dict):
+        _apply_prompts_dict(cfg, raw["prompts"])
+    else:
+        _apply_prompts_dict(cfg, raw)
+
+
+def _load_split_dir(cfg: VazirConfig, directory: Path) -> None:
+    spec = (
+        ("models", "models.json", _apply_models_dict),
+        ("cli", "cli.json", _apply_cli_dict),
+        ("prompts", "prompts.json", _apply_prompts_dict),
+    )
+    for key, filename, applier in spec:
+        path = directory / filename
+        if path.is_file():
+            try:
+                applier(cfg, _load_raw_config(path))
+                cfg.config_files[key] = path
+            except (OSError, ValueError, TypeError) as e:
+                cfg.warnings.append(f"Ошибка в файле конфигурации {path}: {e}")
 
 
 def load_config(
@@ -251,10 +449,14 @@ def load_config(
     explicit_path: Optional[Path] = None,
     *,
     include_user_config: bool = True,
+    ensure_user_files: bool = False,
 ) -> VazirConfig:
     cfg = VazirConfig()
 
     if include_user_config:
+        if ensure_user_files:
+            ensure_user_configs()
+        _load_split_dir(cfg, user_config_dir())
         for user_path in user_config_candidates():
             if user_path.is_file():
                 try:
@@ -267,6 +469,11 @@ def load_config(
     if explicit_path is not None and not explicit_path.is_file():
         cfg.warnings.append(f"Указанный файл конфигурации не найден: {explicit_path}")
         return cfg
+
+    if explicit_path is None:
+        proj_split = root / PROJECT_CONFIG_DIR_NAME
+        if proj_split.is_dir():
+            _load_split_dir(cfg, proj_split)
 
     candidates = [explicit_path] if explicit_path else [root / rel for rel in CONFIG_FILE_CANDIDATES]
     for path in candidates:

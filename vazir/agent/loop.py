@@ -17,14 +17,15 @@ from vazir.context.mapper import (
     render_full_map,
 )
 from vazir.context.notes import add_note, notes_block
-from vazir.context.skeleton import UniversalSkeletonExtractor
-from vazir.core.config import VazirConfig
+from vazir.context.skeleton import UniversalImportTracer, UniversalSkeletonExtractor
+from vazir.core.config import DEFAULT_CLI_SYSTEM_PROMPT, VazirConfig
 from vazir.core.safety import SafetyManager
 from vazir.core.security import resolve_inside
 from vazir.tools.fs import (
     compute_diff,
     delete_file,
     grep,
+    move_file,
     patch_file,
     read_file,
     read_source,
@@ -54,10 +55,16 @@ TOOL_SCHEMAS: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "get_skeleton",
-            "description": "Read a compact signature skeleton of a source file before loading its full body.",
+            "description": (
+                "Read a compact signature skeleton with line ranges before loading full body. "
+                "Set with_deps=true to also include skeletons of local imported dependencies."
+            ),
             "parameters": {
                 "type": "object",
-                "properties": {"path": {"type": "string"}},
+                "properties": {
+                    "path": {"type": "string"},
+                    "with_deps": {"type": "boolean", "default": False},
+                },
                 "required": ["path"],
             },
         },
@@ -82,8 +89,7 @@ TOOL_SCHEMAS: List[Dict[str, Any]] = [
         "function": {
             "name": "apply_patch",
             "description": (
-                "Replace unique snippet(s) in a file using exact or indent-aware matching. "
-                "Pass either search+replace or an edits list for multiple patches in one file."
+                "Edit a file via search+replace, edits array (multiple patches), or start_line+end_line+replace."
             ),
             "parameters": {
                 "type": "object",
@@ -91,6 +97,8 @@ TOOL_SCHEMAS: List[Dict[str, Any]] = [
                     "path": {"type": "string"},
                     "search": {"type": "string"},
                     "replace": {"type": "string"},
+                    "start_line": {"type": "integer"},
+                    "end_line": {"type": "integer"},
                     "edits": {
                         "type": "array",
                         "items": {
@@ -104,6 +112,21 @@ TOOL_SCHEMAS: List[Dict[str, Any]] = [
                     },
                 },
                 "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "move_file",
+            "description": "Move or rename a file inside the project atomically with a single checkpoint.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "to": {"type": "string"},
+                },
+                "required": ["path", "to"],
             },
         },
     },
@@ -190,12 +213,7 @@ TOOL_SCHEMAS: List[Dict[str, Any]] = [
     },
 ]
 
-SYSTEM_PROMPT = (
-    "You are vazir, an autonomous coding agent operating inside a local repository. "
-    "Explore first with get_map, find_files, get_skeleton (returns line ranges), grep, and read_file; "
-    "prefer apply_patch (with edits array for multiple changes in one file) for targeted edits; "
-    "verify changes via LSP feedback and run_command (tests/linters) before finishing; stay concise."
-)
+SYSTEM_PROMPT = DEFAULT_CLI_SYSTEM_PROMPT
 
 
 @dataclass
@@ -229,6 +247,9 @@ class AgentState:
     modified_files: List[str] = field(default_factory=list)
     undo_stack: List[str] = field(default_factory=list)
     undo_files: Dict[str, List[str]] = field(default_factory=dict)
+    read_cache: Dict[Tuple[str, int, Optional[int]], Tuple[int, int, int]] = field(default_factory=dict)
+    file_read_versions: Dict[str, Tuple[int, int]] = field(default_factory=dict)
+    prompt_mode: str = ""
     total_cost_usd: float = 0.0
     total_input_tokens: int = 0
     total_output_tokens: int = 0
@@ -267,9 +288,39 @@ class AgentLoop:
         if self.on_event is not None:
             self.on_event(kind, message)
 
-    def _build_system_prompt(self) -> str:
-        notes = notes_block(self.root) if self.config.project.notes_enabled else ""
-        return f"{SYSTEM_PROMPT}\n\n{notes}".strip() if notes else SYSTEM_PROMPT
+    def _build_system_prompt(self, state: Optional[AgentState] = None) -> str:
+        parts: List[str] = [SYSTEM_PROMPT]
+        mode = (state.prompt_mode if state and state.prompt_mode else self.config.prompts.active_prompt).lower()
+        custom = self.config.prompts.custom_prompt.strip()
+        if mode == "custom" and custom:
+            parts.append(f"[USER INSTRUCTIONS]\n{custom}")
+        if self.config.project.notes_enabled:
+            notes = notes_block(self.root).strip()
+            if notes:
+                parts.append(notes)
+        return "\n\n".join(parts)
+
+    def refresh_system_prompt(self, state: AgentState) -> None:
+        """Обновляет system-сообщение в состоянии после смены режима промпта."""
+        prompt_text = self._build_system_prompt(state)
+        if state.messages and state.messages[0].role == "system":
+            state.messages[0].content = prompt_text
+        else:
+            state.messages.insert(0, LLMMessage(role="system", content=prompt_text))
+
+    def _build_auto_context(self) -> str:
+        entries, _ = collect_files(
+            self.root,
+            all_files=False,
+            ignore_dirs=self.config.project.ignore_dirs,
+            ignore_files=self.config.project.ignore_files,
+        )
+        if not entries:
+            return ""
+        tree_map = render_code_map(self.root, entries, depth=2)
+        if len(tree_map) > 3500:
+            tree_map = tree_map[:3500] + "\n... (карта сокращена)"
+        return f"[AUTO CONTEXT MAP (depth=2)]\n{tree_map}"
 
     def _truncate(self, text: str) -> str:
         limit = self.config.budget.max_tool_output_chars
@@ -287,7 +338,7 @@ class AgentLoop:
         return total
 
     def _trim_history(self, messages: List[LLMMessage]) -> None:
-        """Сжимает старые tool-выводы и целые ходы, не нарушая пары assistant(tool_calls) -> tool."""
+        """Сжимает старые tool-выводы и ходы (с суммаризацией через fast-модель при её наличии)."""
         budget = self.config.budget.max_context_tokens
         if budget <= 0 or self._messages_tokens(messages) <= budget:
             return
@@ -300,14 +351,15 @@ class AgentLoop:
                 if self._messages_tokens(messages) <= budget:
                     return
 
+        removed_chunks: List[str] = []
         while len(messages) > 3 and self._messages_tokens(messages) > budget:
             user_indices = [i for i, m in enumerate(messages[1:], 1) if m.role == "user"]
             if len(user_indices) >= 2:
-                # Удаляем самый старый пользовательский ход целиком вплоть до следующего user.
+                chunk = messages[user_indices[0]:user_indices[1]]
+                removed_chunks.extend(f"{m.role}: {m.content[:400]}" for m in chunk if m.content)
                 del messages[user_indices[0]:user_indices[1]]
                 continue
 
-            # Внутри одной длинной задачи оставляем user-запрос на индексе 1 и удаляем ранние шаги assistant+tool.
             step_start = 2 if len(messages) > 2 and messages[1].role == "user" else 1
             if step_start >= len(messages) - 1:
                 break
@@ -316,7 +368,18 @@ class AgentLoop:
                 step_end += 1
             if step_end >= len(messages):
                 break
+            chunk = messages[step_start:step_end]
+            removed_chunks.extend(f"{m.role}: {m.content[:400]}" for m in chunk if m.content)
             del messages[step_start:step_end]
+
+        if removed_chunks and self.router.fast_models():
+            summary = self.router.summarize_history("\n".join(removed_chunks))
+            if summary:
+                note = LLMMessage(role="user", content=f"[Сводка ранних шагов (fast model)]\n{summary}")
+                if len(messages) > 1 and messages[1].role == "user":
+                    messages[1].content = f"{note.content}\n\n{messages[1].content}"
+                else:
+                    messages.insert(1, note)
 
     def _norm_rel(self, rel: str) -> str:
         resolved = resolve_inside(self.root, rel)
@@ -333,11 +396,34 @@ class AgentLoop:
         except (OSError, ValueError):
             return None
 
-    def dispatch_tool(self, call: ToolCall) -> ToolResult:
+    @staticmethod
+    def _file_sig(target: Path) -> Optional[Tuple[int, int]]:
+        try:
+            st = target.stat()
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+
+    @staticmethod
+    def _invalidate_file_cache(state: Optional[AgentState], rel: str) -> None:
+        if state is None:
+            return
+        state.file_read_versions.pop(rel, None)
+        for key in [k for k in state.read_cache if k[0] == rel]:
+            state.read_cache.pop(key, None)
+
+    def dispatch_tool(
+        self,
+        call: ToolCall,
+        *,
+        state: Optional[AgentState] = None,
+        step_idx: int = 0,
+    ) -> ToolResult:
         """Исполняет один инструмент, строит diff и при изменении файла запускает LSP."""
         args = call.arguments if isinstance(call.arguments, dict) else {}
         name = call.name
         modified: Optional[str] = None
+        extra_modified: Optional[str] = None
         diff_text = ""
         max_cp = self.config.project.max_checkpoints
 
@@ -351,7 +437,22 @@ class AgentLoop:
                     ok=False,
                     output="Некорректные аргументы start_line/end_line (ожидаются целые числа).",
                 )
-            ok, out = read_file(self.root, str(args.get("path", "")), start_line, end_line)
+            rel = str(args.get("path", ""))
+            target = resolve_inside(self.root, rel)
+            norm = self._norm_rel(rel)
+            sig = self._file_sig(target) if target is not None and target.is_file() else None
+            cache_key = (norm, start_line, end_line)
+            if state is not None and sig is not None and state.read_cache.get(cache_key, (0, -1, -1))[1:] == sig:
+                prev_step = state.read_cache[cache_key][0]
+                return ToolResult(
+                    name=name,
+                    ok=True,
+                    output=f"[Файл {norm} (lines {start_line}-{end_line or 'EOF'}) не менялся со шага {prev_step}]",
+                )
+            ok, out = read_file(self.root, rel, start_line, end_line)
+            if ok and state is not None and sig is not None:
+                state.read_cache[cache_key] = (step_idx, sig[0], sig[1])
+                state.file_read_versions[norm] = sig
         elif name == "get_skeleton":
             rel = str(args.get("path", ""))
             target = resolve_inside(self.root, rel)
@@ -362,7 +463,22 @@ class AgentLoop:
             else:
                 try:
                     raw = read_source(target)
-                    ok, out = True, UniversalSkeletonExtractor.extract(raw, target)
+                    skel = UniversalSkeletonExtractor.extract(raw, target)
+                    if args.get("with_deps"):
+                        deps = sorted(UniversalImportTracer.trace(target, self.root))[:6]
+                        parts = [skel]
+                        for dep in deps:
+                            try:
+                                dep_raw = read_source(dep)
+                                dep_rel = dep.relative_to(self.root).as_posix()
+                                parts.append(
+                                    f"# --- DEPENDENCY SKELETON: {dep_rel} ---\n"
+                                    + UniversalSkeletonExtractor.extract(dep_raw, dep)
+                                )
+                            except (OSError, ValueError):
+                                continue
+                        skel = "\n\n".join(parts)
+                    ok, out = True, skel
                 except (OSError, ValueError) as e:
                     ok, out = False, f"Не удалось прочитать {rel}: {e}"
         elif name == "write_file":
@@ -373,8 +489,27 @@ class AgentLoop:
             if ok:
                 modified = self._norm_rel(rel)
                 diff_text = compute_diff(old_text, content.replace('\r\n', '\n'), modified)
+                self._invalidate_file_cache(state, modified)
+                target = resolve_inside(self.root, rel)
+                if state is not None and target is not None:
+                    sig = self._file_sig(target)
+                    if sig is not None:
+                        state.file_read_versions[modified] = sig
         elif name == "apply_patch":
             rel = str(args.get("path", ""))
+            norm = self._norm_rel(rel)
+            target = resolve_inside(self.root, rel)
+            if state is not None and target is not None and norm in state.file_read_versions:
+                cur_sig = self._file_sig(target)
+                if cur_sig is not None and cur_sig != state.file_read_versions[norm]:
+                    return ToolResult(
+                        name=name,
+                        ok=False,
+                        output=(
+                            f"Файл {norm} изменился после последнего чтения — "
+                            "перечитайте его через read_file перед apply_patch."
+                        ),
+                    )
             old_text = self._snapshot_text(rel)
             raw_edits = args.get("edits")
             edits: Optional[List[Tuple[str, str]]] = None
@@ -385,19 +520,53 @@ class AgentLoop:
                         return ToolResult(name=name, ok=False, output="Некорректный элемент в edits (ожидается объект).")
                     parsed_edits.append((str(item.get("search", "")), str(item.get("replace", ""))))
                 edits = parsed_edits
+
+            start_ln: Optional[int] = None
+            end_ln: Optional[int] = None
+            if args.get("start_line") is not None or args.get("end_line") is not None:
+                try:
+                    start_ln = int(args["start_line"])
+                    end_ln = int(args["end_line"])
+                except (KeyError, TypeError, ValueError):
+                    return ToolResult(
+                        name=name,
+                        ok=False,
+                        output="Некорректные аргументы start_line/end_line для правки по диапазону строк.",
+                    )
+
             ok, out = patch_file(
                 self.root,
                 rel,
                 str(args.get("search", "")),
                 str(args.get("replace", "")),
                 edits=edits,
+                start_line=start_ln,
+                end_line=end_ln,
                 max_checkpoints=max_cp,
             )
             if ok:
-                modified = self._norm_rel(rel)
+                modified = norm
                 if old_text is not None:
                     new_text = self._snapshot_text(rel) or ""
                     diff_text = compute_diff(old_text, new_text, modified)
+                self._invalidate_file_cache(state, modified)
+                if state is not None and target is not None:
+                    sig = self._file_sig(target)
+                    if sig is not None:
+                        state.file_read_versions[modified] = sig
+            elif state is not None and norm not in state.file_read_versions:
+                out += "\nПодсказка: сначала прочитайте актуальный текст файла через read_file."
+        elif name == "move_file":
+            src_rel = str(args.get("path", ""))
+            dst_rel = str(args.get("to", ""))
+            ok, out = move_file(self.root, src_rel, dst_rel, max_checkpoints=max_cp)
+            if ok:
+                src_norm = self._norm_rel(src_rel)
+                dst_norm = self._norm_rel(dst_rel)
+                self._invalidate_file_cache(state, src_norm)
+                self._invalidate_file_cache(state, dst_norm)
+                modified = dst_norm
+                extra_modified = src_norm
         elif name == "delete_file":
             rel = str(args.get("path", ""))
             old_text = self._snapshot_text(rel) or ""
@@ -405,6 +574,7 @@ class AgentLoop:
             if ok:
                 modified = self._norm_rel(rel)
                 diff_text = compute_diff(old_text, "", modified)
+                self._invalidate_file_cache(state, modified)
         elif name == "grep":
             ok, out = grep(
                 self.root,
@@ -520,7 +690,13 @@ class AgentLoop:
     ) -> Tuple[str, AgentState]:
         """Выполняет автономный ReAct-цикл до финального ответа, бюджета или лимита шагов."""
         st = state or AgentState(messages=[LLMMessage(role="system", content=self._build_system_prompt())])
-        st.messages.append(LLMMessage(role="user", content=task))
+        self.refresh_system_prompt(st)
+        user_content = task
+        if not st.steps and self.config.project.auto_context_map:
+            auto_ctx = self._build_auto_context()
+            if auto_ctx:
+                user_content = f"{auto_ctx}\n\n{task}"
+        st.messages.append(LLMMessage(role="user", content=user_content))
         token_cb = on_token if on_token is not None else self.on_token
 
         baseline_cps = {cp["id"] for cp in SafetyManager.list_checkpoints(self.root)}
@@ -588,12 +764,14 @@ class AgentLoop:
                 loop_stop_msg: Optional[str] = None
                 for tc in resp.tool_calls:
                     self._emit("tool_call", f"{tc.name}({tc.arguments})")
-                    if first_task_cp is not None and tc.name in ("write_file", "apply_patch", "delete_file"):
+                    if first_task_cp is not None and tc.name in ("write_file", "apply_patch", "delete_file", "move_file"):
                         args_dict = tc.arguments if isinstance(tc.arguments, dict) else {}
-                        target_pre = resolve_inside(self.root, str(args_dict.get("path", "")))
-                        if target_pre is not None:
-                            SafetyManager.add_file_to_checkpoint(self.root, first_task_cp, target_pre)
-                    result = self.dispatch_tool(tc)
+                        for pkey in ("path", "to"):
+                            if args_dict.get(pkey):
+                                target_pre = resolve_inside(self.root, str(args_dict.get(pkey, "")))
+                                if target_pre is not None:
+                                    SafetyManager.add_file_to_checkpoint(self.root, first_task_cp, target_pre)
+                    result = self.dispatch_tool(tc, state=st, step_idx=step_idx)
                     if first_task_cp is None:
                         for cp in SafetyManager.list_checkpoints(self.root):
                             if cp["id"] not in baseline_cps:
@@ -605,6 +783,12 @@ class AgentLoop:
                             task_modified_files.append(result.modified_path)
                         if result.modified_path not in st.modified_files:
                             st.modified_files.append(result.modified_path)
+                    if tc.name == "move_file" and result.ok:
+                        src_norm = self._norm_rel(str((tc.arguments or {}).get("path", "")))
+                        if src_norm and src_norm not in task_modified_files:
+                            task_modified_files.append(src_norm)
+                        if src_norm and src_norm not in st.modified_files:
+                            st.modified_files.append(src_norm)
                     step.tool_results.append(result)
                     self._emit("tool_result", f"{tc.name}: {'OK' if result.ok else 'FAIL'}")
 

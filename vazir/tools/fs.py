@@ -143,6 +143,42 @@ def delete_file(
     return True, f"Файл удален: {rel}"
 
 
+def move_file(
+    root: Path,
+    src_rel: str,
+    dst_rel: str,
+    *,
+    checkpoint: bool = True,
+    max_checkpoints: int = MAX_CHECKPOINTS,
+) -> Tuple[bool, str]:
+    """Перемещает или переименовывает файл внутри проекта с единым чекпоинтом."""
+    src = resolve_inside(root, src_rel)
+    if src is None:
+        return False, f"Заблокировано (вне проекта, секрет или пустой путь): {src_rel}"
+    dst = resolve_inside(root, dst_rel)
+    if dst is None:
+        return False, f"Заблокировано (вне проекта, секрет или пустой путь): {dst_rel}"
+    if not src.is_file():
+        return False, f"Файл не найден: {src_rel}"
+    if src == dst:
+        return False, "Исходный и целевой пути совпадают."
+    if dst.exists():
+        return False, f"Целевой путь уже существует: {dst_rel}"
+    try:
+        if checkpoint:
+            SafetyManager.create_checkpoint(
+                root,
+                [src, dst],
+                label=f"move {src_rel} -> {dst_rel}",
+                max_checkpoints=max_checkpoints,
+            )
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(src), str(dst))
+    except OSError as e:
+        return False, f"Ошибка перемещения {src_rel} -> {dst_rel}: {e}"
+    return True, f"Файл перемещён: {src_rel} -> {dst_rel}"
+
+
 def _indent_of(line: str) -> str:
     return line[:len(line) - len(line.lstrip())]
 
@@ -271,6 +307,31 @@ def apply_patches(target: Path, edits: List[Tuple[str, str]]) -> Tuple[bool, str
     return True, f"Применено правок: {len(edits)}\n" + "\n---\n".join(reports)
 
 
+def edit_lines(target: Path, start_line: int, end_line: int, replace: str) -> Tuple[bool, str]:
+    """Заменяет диапазон строк [start_line..end_line] (1-based inclusive) в файле."""
+    if not target.is_file():
+        return False, f"Файл не найден: {target.name}"
+    if target.stat().st_size > MAX_TEXT_BYTES:
+        return False, f"Файл больше {MAX_TEXT_BYTES // 1000} KB — правка пропущена."
+    try:
+        content, eol = read_text(target, strict=True)
+    except UnicodeDecodeError:
+        return False, "Файл не в UTF-8 — правка пропущена, чтобы не испортить кодировку."
+
+    lines = content.split('\n')
+    total = len(lines)
+    if start_line < 1 or end_line < start_line or end_line > total:
+        return False, f"Некорректный диапазон строк {start_line}-{end_line} (всего строк: {total})."
+
+    rep_norm = replace.replace('\r\n', '\n').strip('\n')
+    rep_lines = rep_norm.split('\n') if rep_norm != "" else []
+    new_lines = lines[:start_line - 1] + rep_lines + lines[end_line:]
+    new_content = '\n'.join(new_lines)
+    write_text(target, new_content, eol)
+    snippet = _snippet_around(new_content, start_line - 1, max(1, len(rep_lines)))
+    return True, f"Патч по строкам {start_line}-{end_line} применён (line range)\n{snippet}"
+
+
 def patch_file(
     root: Path,
     rel: str,
@@ -278,10 +339,12 @@ def patch_file(
     replace: str = "",
     *,
     edits: Optional[List[Tuple[str, str]]] = None,
+    start_line: Optional[int] = None,
+    end_line: Optional[int] = None,
     checkpoint: bool = True,
     max_checkpoints: int = MAX_CHECKPOINTS,
 ) -> Tuple[bool, str]:
-    """Безопасная обёртка над apply_patch/apply_patches для агентного режима."""
+    """Безопасная обёртка над apply_patch/apply_patches/edit_lines для агентного режима."""
     target = resolve_inside(root, rel)
     if target is None:
         return False, f"Заблокировано (вне проекта, секрет или пустой путь): {rel}"
@@ -291,6 +354,8 @@ def patch_file(
         )
     if edits is not None:
         return apply_patches(target, edits)
+    if start_line is not None and end_line is not None:
+        return edit_lines(target, start_line, end_line, replace)
     return apply_patch(target, search, replace)
 
 

@@ -10,7 +10,7 @@ import urllib.request
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from vazir.core.config import ModelConfig
+from vazir.core.config import MODEL_SELECTION_MODES, ModelConfig
 
 
 class RouterError(RuntimeError):
@@ -59,6 +59,7 @@ class LLMResponse:
     tool_calls: List[ToolCall] = field(default_factory=list)
     input_tokens: int = 0
     output_tokens: int = 0
+    cached_tokens: int = 0
     cost_usd: float = 0.0
     raw: Dict[str, Any] = field(default_factory=dict)
 
@@ -81,12 +82,14 @@ class ModelRouter:
         models: List[ModelConfig],
         *,
         active_model: Optional[str] = None,
+        selection_mode: str = "auto",
         allow_fallback: bool = True,
         max_retries: int = 2,
         retry_base_delay: float = 0.5,
     ) -> None:
         self.models = list(models)
         self.active_model: Optional[str] = None
+        self.selection_mode = selection_mode if selection_mode in MODEL_SELECTION_MODES else "auto"
         self.allow_fallback = allow_fallback
         self.max_retries = max(0, max_retries)
         self.retry_base_delay = max(0.0, retry_base_delay)
@@ -100,16 +103,28 @@ class ModelRouter:
                 return cfg
         return None
 
+    def set_selection_mode(self, mode: str) -> Tuple[bool, str]:
+        """Переключает режим автовыбора моделей (auto / primary / fast / manual)."""
+        norm = mode.strip().lower()
+        if norm not in MODEL_SELECTION_MODES:
+            return False, f"Неизвестный режим '{mode}'. Доступны: {', '.join(MODEL_SELECTION_MODES)}"
+        self.selection_mode = norm
+        if norm != "manual":
+            self.active_model = None
+        return True, f"Режим выбора моделей: {norm}"
+
     def select_model(self, target: Optional[str]) -> Tuple[bool, str]:
         """Выбирает активную модель по имени/идентификатору или возвращает каскадный режим."""
         if target is None or target.strip().lower() in ("", "auto", "cascade"):
             self.active_model = None
-            return True, "Включён каскадный режим выбора модели."
+            self.selection_mode = "auto"
+            return True, "Включён каскадный режим выбора модели (auto)."
         found = self._find_model(target)
         if found is None:
             known = ", ".join(m.name for m in self.models) or "(пусто)"
             return False, f"Модель '{target}' не найдена. Доступные: {known}"
         self.active_model = found.name
+        self.selection_mode = "manual"
         if found.provider != "ollama" and found.api_key_env and not found.resolve_api_key():
             return True, f"Выбрана модель {found.name}, но не задана переменная ${found.api_key_env}."
         return True, f"Активная модель: {found.name} ({found.provider}: {found.model})"
@@ -120,20 +135,62 @@ class ModelRouter:
         for cfg in self.models:
             if cfg.provider == "ollama" or not cfg.api_key_env or cfg.resolve_api_key():
                 ready.append(cfg)
-        if not self.active_model:
-            return ready
-        pinned = [cfg for cfg in ready if cfg.name == self.active_model]
-        if not pinned:
-            return [] if not self.allow_fallback else ready
-        if not self.allow_fallback:
-            return pinned
-        return pinned + [cfg for cfg in ready if cfg.name != self.active_model]
+
+        if self.active_model:
+            pinned = [cfg for cfg in ready if cfg.name == self.active_model]
+            if not pinned:
+                return [] if not self.allow_fallback else ready
+            if not self.allow_fallback:
+                return pinned
+            return pinned + [cfg for cfg in ready if cfg.name != self.active_model]
+
+        if self.selection_mode == "primary":
+            primary = [cfg for cfg in ready if cfg.tier == "primary"]
+            rest = [cfg for cfg in ready if cfg.tier != "primary"]
+            return primary if (primary and not self.allow_fallback) else (primary + rest)
+        if self.selection_mode == "fast":
+            fast = [cfg for cfg in ready if cfg.tier == "fast"]
+            rest = [cfg for cfg in ready if cfg.tier != "fast"]
+            return fast if (fast and not self.allow_fallback) else (fast + rest)
+        return ready
+
+    def fast_models(self) -> List[ModelConfig]:
+        """Возвращает доступные модели уровня fast (для фоновых задач и сжатия истории)."""
+        return [
+            cfg for cfg in self.models
+            if cfg.tier == "fast"
+            and (cfg.provider == "ollama" or not cfg.api_key_env or cfg.resolve_api_key())
+        ]
+
+    def summarize_history(self, transcript: str) -> Optional[str]:
+        """Сжимает старые шаги диалога с помощью fast-модели (возвращает None при недоступности)."""
+        candidates = self.fast_models()
+        if not candidates or not transcript.strip():
+            return None
+        prompt = (
+            "Summarize these earlier agent steps concisely in 5-8 bullet points, "
+            "keeping file paths, function names, edits made, and errors:\n\n"
+            + transcript[:12_000]
+        )
+        msgs = [
+            LLMMessage(role="system", content="You concisely summarize coding agent logs."),
+            LLMMessage(role="user", content=prompt),
+        ]
+        for cfg in candidates:
+            try:
+                resp = self._call_provider(cfg, msgs, None)
+                if resp.content.strip():
+                    return resp.content.strip()
+            except Exception:
+                continue
+        return None
 
     def status_lines(self) -> List[str]:
         """Форматирует список моделей каскада для вывода в TUI."""
-        ready_names = {c.name for c in self.available_models()}
-        first_ready = self.available_models()[0].name if self.available_models() else None
-        lines: List[str] = []
+        avail = self.available_models()
+        ready_names = {c.name for c in avail}
+        first_ready = avail[0].name if avail else None
+        lines: List[str] = [f"  Режим: {self.selection_mode} (fallback={'on' if self.allow_fallback else 'off'})"]
         for cfg in self.models:
             if cfg.provider == "ollama" or not cfg.api_key_env:
                 state = "local/ready"
@@ -393,6 +450,7 @@ class ModelRouter:
         usage = data.get("usage", {})
         in_tok = int(usage.get("prompt_tokens", 0))
         out_tok = int(usage.get("completion_tokens", 0))
+        cached = int((usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0))
         return LLMResponse(
             model_name=cfg.name,
             provider=cfg.provider,
@@ -401,6 +459,7 @@ class ModelRouter:
             tool_calls=tcalls,
             input_tokens=in_tok,
             output_tokens=out_tok,
+            cached_tokens=cached,
             cost_usd=self._estimate_cost(cfg, in_tok, out_tok),
             raw=data,
         )
@@ -417,6 +476,7 @@ class ModelRouter:
         tc_acc: Dict[int, Dict[str, Any]] = {}
         in_tok = 0
         out_tok = 0
+        cached = 0
 
         with self._open_stream(url, payload, headers, cfg.timeout) as resp:
             for raw_line in resp:
@@ -430,6 +490,7 @@ class ModelRouter:
                 if isinstance(chunk.get("usage"), dict):
                     in_tok = int(chunk["usage"].get("prompt_tokens", in_tok))
                     out_tok = int(chunk["usage"].get("completion_tokens", out_tok))
+                    cached = int((chunk["usage"].get("prompt_tokens_details") or {}).get("cached_tokens", cached))
                 choices = chunk.get("choices") or []
                 if not choices:
                     continue
@@ -465,6 +526,7 @@ class ModelRouter:
             tool_calls=tcalls,
             input_tokens=in_tok,
             output_tokens=out_tok,
+            cached_tokens=cached,
             cost_usd=self._estimate_cost(cfg, in_tok, out_tok),
         )
 
@@ -524,9 +586,15 @@ class ModelRouter:
             "stream": stream,
         }
         if system_parts:
-            payload["system"] = "\n\n".join(system_parts)
+            payload["system"] = [
+                {
+                    "type": "text",
+                    "text": "\n\n".join(system_parts),
+                    "cache_control": {"type": "ephemeral"},
+                }
+            ]
         if tools:
-            payload["tools"] = [
+            anthropic_tools = [
                 {
                     "name": t["function"]["name"],
                     "description": t["function"].get("description", ""),
@@ -535,6 +603,9 @@ class ModelRouter:
                 for t in tools
                 if "function" in t
             ]
+            if anthropic_tools:
+                anthropic_tools[-1]["cache_control"] = {"type": "ephemeral"}
+                payload["tools"] = anthropic_tools
         headers = {"x-api-key": api_key, "anthropic-version": "2023-06-01"}
         return url, payload, headers
 
@@ -562,6 +633,7 @@ class ModelRouter:
         usage = data.get("usage", {})
         in_tok = int(usage.get("input_tokens", 0))
         out_tok = int(usage.get("output_tokens", 0))
+        cached = int(usage.get("cache_read_input_tokens", 0))
         return LLMResponse(
             model_name=cfg.name,
             provider=cfg.provider,
@@ -570,6 +642,7 @@ class ModelRouter:
             tool_calls=tcalls,
             input_tokens=in_tok,
             output_tokens=out_tok,
+            cached_tokens=cached,
             cost_usd=self._estimate_cost(cfg, in_tok, out_tok),
             raw=data,
         )
@@ -586,6 +659,7 @@ class ModelRouter:
         tool_blocks: Dict[int, Dict[str, Any]] = {}
         in_tok = 0
         out_tok = 0
+        cached = 0
 
         with self._open_stream(url, payload, headers, cfg.timeout) as resp:
             for raw_line in resp:
@@ -600,6 +674,7 @@ class ModelRouter:
                 if ev_type == "message_start":
                     usage = (ev.get("message") or {}).get("usage") or {}
                     in_tok = int(usage.get("input_tokens", in_tok))
+                    cached = int(usage.get("cache_read_input_tokens", cached))
                 elif ev_type == "content_block_start":
                     idx = int(ev.get("index", 0))
                     cb = ev.get("content_block") or {}
@@ -641,6 +716,7 @@ class ModelRouter:
             tool_calls=tcalls,
             input_tokens=in_tok,
             output_tokens=out_tok,
+            cached_tokens=cached,
             cost_usd=self._estimate_cost(cfg, in_tok, out_tok),
         )
 

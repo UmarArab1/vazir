@@ -5,7 +5,17 @@ from pathlib import Path
 from vazir.context.mapper import build_changed_summary, collect_files, find_files, render_code_map, render_tree
 from vazir.context.notes import add_note, load_notes, notes_block
 from vazir.context.skeleton import UniversalImportTracer, UniversalSkeletonExtractor
-from vazir.tools.fs import apply_patch, apply_patches, compute_diff, delete_file, grep, read_file, write_file
+from vazir.tools.fs import (
+    apply_patch,
+    apply_patches,
+    compute_diff,
+    delete_file,
+    edit_lines,
+    grep,
+    move_file,
+    read_file,
+    write_file,
+)
 from vazir.tools.lsp import LSPClient, LSPManager
 from vazir.tools.runner import ExecutionRunner
 from vazir.ui import VazirUI
@@ -181,6 +191,28 @@ def test_skeleton_line_numbers_syntax_error_find_files_and_ui_logo(tmp_path: Pat
     out = capsys.readouterr().out
     assert "██╗   ██╗" in out
     assert "[2 steps | 1.5k in / 200 out | $0.0123 | gpt-4.1]" in out
+
+
+def test_move_file_and_edit_lines(tmp_path: Path):
+    from vazir.core.safety import SafetyManager
+
+    ok, _ = write_file(tmp_path, "old.py", "a = 1\nb = 2\nc = 3\nd = 4\n")
+    assert ok
+
+    ok_edit, msg_edit = edit_lines(tmp_path / "old.py", 2, 3, "b = 20\nc = 30")
+    assert ok_edit
+    assert "line range" in msg_edit
+    assert (tmp_path / "old.py").read_text(encoding="utf-8") == "a = 1\nb = 20\nc = 30\nd = 4\n"
+
+    ok_mv, msg_mv = move_file(tmp_path, "old.py", "pkg/new.py")
+    assert ok_mv
+    assert not (tmp_path / "old.py").exists()
+    assert (tmp_path / "pkg/new.py").is_file()
+
+    ok_rb, _ = SafetyManager.rollback(tmp_path)
+    assert ok_rb
+    assert (tmp_path / "old.py").is_file()
+    assert not (tmp_path / "pkg/new.py").exists()
 
 
 def test_runner_confirm_fn_lsp_and_ui(tmp_path: Path, capsys):

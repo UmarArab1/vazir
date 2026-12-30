@@ -8,8 +8,10 @@ from typing import Any, Dict, List, Optional
 from vazir.agent.loop import AgentLoop, AgentState
 from vazir.agent.router import LLMMessage, LLMResponse, ModelRouter, RouterError, ToolCall
 from vazir.cli import _handle_slash_command, build_parser, run_interactive_tui
-from vazir.core.config import BudgetConfig, ModelConfig, VazirConfig, default_models
+from vazir.core.config import DEFAULT_CLI_SYSTEM_PROMPT, BudgetConfig, ModelConfig, VazirConfig, default_models
+from vazir.core.sessions import SessionRecord
 from vazir.tools.lsp import LSPManager
+from vazir.tui import session_to_state, state_to_session
 from vazir.ui import VazirUI
 
 
@@ -394,6 +396,133 @@ def test_cli_slash_commands_and_ctrl_c_in_repl(tmp_path: Path, monkeypatch, caps
     run_interactive_tui(tmp_path, ui)
     out = capsys.readouterr().out
     assert "Задача прервана (Ctrl+C)" in out
+
+
+def test_agent_loop_deps_cache_stale_guard_move_and_auto_context(tmp_path: Path):
+    (tmp_path / "dep.py").write_text("def helper():\n    return 42\n", encoding="utf-8")
+    (tmp_path / "main_mod.py").write_text("from dep import helper\n\ndef run():\n    return helper()\n", encoding="utf-8")
+    cfg = VazirConfig(models=[ModelConfig(name="fake", provider="ollama", model="fake")])
+    cfg.project.auto_lsp_check = False
+
+    loop = AgentLoop(tmp_path, cfg, router=FakeRouter([]))
+    st = AgentState(messages=[LLMMessage(role="system", content="sys")])
+
+    # 1. get_skeleton с with_deps=True подтягивает локальный импорт
+    skel_res = loop.dispatch_tool(ToolCall(id="s1", name="get_skeleton", arguments={"path": "main_mod.py", "with_deps": True}), state=st, step_idx=1)
+    assert skel_res.ok
+    assert "DEPENDENCY SKELETON: dep.py" in skel_res.output
+    assert "def helper():" in skel_res.output
+
+    # 2. read_file кешируется на неизменившемся файле
+    r1 = loop.dispatch_tool(ToolCall(id="r1", name="read_file", arguments={"path": "dep.py"}), state=st, step_idx=1)
+    assert r1.ok and "def helper():" in r1.output
+    r2 = loop.dispatch_tool(ToolCall(id="r2", name="read_file", arguments={"path": "dep.py"}), state=st, step_idx=2)
+    assert r2.ok and "не менялся со шага 1" in r2.output
+
+    # 3. Stale-read guard блокирует apply_patch после внешнего изменения файла
+    (tmp_path / "dep.py").write_text("def helper():\n    return 99\n", encoding="utf-8")
+    stale = loop.dispatch_tool(ToolCall(id="p1", name="apply_patch", arguments={"path": "dep.py", "search": "return 99", "replace": "return 100"}), state=st, step_idx=3)
+    assert not stale.ok and "перечитайте" in stale.output
+
+    # 4. После перечитывания работает edit_lines и move_file + автоконтекст при run()
+    r3 = loop.dispatch_tool(ToolCall(id="r3", name="read_file", arguments={"path": "dep.py"}), state=st, step_idx=3)
+    assert r3.ok
+    lr = loop.dispatch_tool(ToolCall(id="p2", name="apply_patch", arguments={"path": "dep.py", "start_line": 2, "end_line": 2, "replace": "    return 100"}), state=st, step_idx=3)
+    assert lr.ok and "return 100" in (tmp_path / "dep.py").read_text(encoding="utf-8")
+
+    run_router = FakeRouter([
+        LLMResponse(model_name="fake", provider="ollama", model="fake", tool_calls=[
+            ToolCall(id="m1", name="move_file", arguments={"path": "dep.py", "to": "pkg/dep2.py"}),
+        ]),
+        LLMResponse(model_name="fake", provider="ollama", model="fake", content="Moved", tool_calls=[]),
+    ])
+    loop2 = AgentLoop(tmp_path, cfg, router=run_router)
+    ans, st2 = loop2.run("Move dep.py")
+    assert ans == "Moved"
+    assert "[AUTO CONTEXT MAP (depth=2)]" in st2.messages[1].content
+    assert not (tmp_path / "dep.py").exists() and (tmp_path / "pkg/dep2.py").is_file()
+    ok_u, _ = loop2.undo_last_task(st2)
+    assert ok_u and (tmp_path / "dep.py").is_file() and not (tmp_path / "pkg/dep2.py").exists()
+
+
+def test_router_tiers_anthropic_caching_and_fast_summarization(monkeypatch, tmp_path: Path):
+    captured: List[Dict[str, Any]] = []
+
+    def fake_post(url: str, payload: Dict[str, Any], headers: Dict[str, str], timeout: int) -> Dict[str, Any]:
+        captured.append(payload)
+        if "messages" in url:
+            return {
+                "content": [{"type": "text", "text": "ok"}],
+                "usage": {"input_tokens": 10, "output_tokens": 5, "cache_read_input_tokens": 8},
+            }
+        return {"message": {"content": "- summarized step 1"}, "prompt_eval_count": 5, "eval_count": 3}
+
+    monkeypatch.setattr(ModelRouter, "_post_json", staticmethod(fake_post))
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "ak")
+
+    models = [
+        ModelConfig(name="main", provider="anthropic", model="claude", api_key_env="ANTHROPIC_API_KEY", tier="primary"),
+        ModelConfig(name="fast-local", provider="ollama", model="qwen-small", tier="fast"),
+    ]
+    router = ModelRouter(models, selection_mode="fast")
+    assert [m.name for m in router.available_models()] == ["fast-local", "main"]
+    router.set_selection_mode("primary")
+    assert [m.name for m in router.available_models()] == ["main", "fast-local"]
+
+    tools = [{"type": "function", "function": {"name": "read_file", "description": "R", "parameters": {"type": "object"}}}]
+    resp = router.chat([LLMMessage(role="system", content="sys"), LLMMessage(role="user", content="hi")], tools=tools)
+    assert resp.cached_tokens == 8
+    assert captured[0]["system"][0]["cache_control"] == {"type": "ephemeral"}
+    assert captured[0]["tools"][-1]["cache_control"] == {"type": "ephemeral"}
+
+    cfg = VazirConfig(models=models, budget=BudgetConfig(max_context_tokens=90))
+    loop = AgentLoop(tmp_path, cfg, router=router)
+    msgs = [
+        LLMMessage(role="system", content="sys"),
+        LLMMessage(role="user", content="u1"),
+        LLMMessage(role="assistant", content="a1 " + "X" * 400),
+        LLMMessage(role="user", content="u2"),
+        LLMMessage(role="assistant", content="a2"),
+    ]
+    loop._trim_history(msgs)
+    assert any("summarized step 1" in m.content for m in msgs)
+
+
+def test_cli_modes_prompts_sessions_and_parser(tmp_path: Path, monkeypatch):
+    parser = build_parser()
+    parsed = parser.parse_args(["--mode", "fast", "--prompt-mode", "custom", "--classic"])
+    assert parsed.mode == "fast"
+    assert parsed.prompt_mode == "custom"
+    assert parsed.classic is True
+
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+    monkeypatch.delenv("VAZIR_CONFIG_DIR", raising=False)
+
+    cfg = VazirConfig(models=[ModelConfig(name="local", provider="ollama", model="qwen")])
+    router = ModelRouter(cfg.models)
+    lsp = LSPManager(tmp_path)
+    loop = AgentLoop(tmp_path, cfg, router=router)
+    ui = VazirUI(force_plain=True, enable_history=False)
+    state = AgentState(messages=[LLMMessage(role="system", content="sys")])
+
+    assert _handle_slash_command("/mode fast", tmp_path, cfg, router, lsp, loop, state, ui)
+    assert router.selection_mode == "fast"
+    assert _handle_slash_command("/prompt Custom sys prompt", tmp_path, cfg, router, lsp, loop, state, ui)
+    assert state.prompt_mode == "custom"
+    assert DEFAULT_CLI_SYSTEM_PROMPT in state.messages[0].content
+    assert "Custom sys prompt" in state.messages[0].content
+    assert _handle_slash_command("/config", tmp_path, cfg, router, lsp, loop, state, ui)
+    assert _handle_slash_command("/new First", tmp_path, cfg, router, lsp, loop, state, ui)
+    assert _handle_slash_command("/sessions", tmp_path, cfg, router, lsp, loop, state, ui)
+
+    rec = SessionRecord(id="s1", title="S1", selection_mode="fast", prompt_mode="custom")
+    state.messages.append(LLMMessage(role="user", content="test msg"))
+    state_to_session(rec, state, router, cfg)
+    restored = session_to_state(rec, "sys")
+    assert restored.messages[-1].content == "test msg"
+    assert restored.prompt_mode == "custom"
 
 
 def test_router_gemini_function_calling_thought_signature_and_stream(monkeypatch):
