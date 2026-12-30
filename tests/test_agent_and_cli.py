@@ -668,13 +668,17 @@ def test_textual_tui_model_select_visible_and_mentions_autocomplete(tmp_path: Pa
             assert app.query_one("#prompt-mode-btn").region.height >= 1
 
             inp = app.query_one("#prompt-input")
-            inp.value = "check @rec"
-            inp.cursor_position = len(inp.value)
+            inp.focus()
             await pilot.pause()
+            await pilot.press(*"check @rec")
+            await pilot.pause(0.1)
             ol = app.query_one("#mention-list")
-            assert ol.display is True
+            assert ol.display is True, (
+                f"value={inp.value!r} cur={inp.cursor_position} "
+                f"files={app._project_files!r} opts={ol.option_count} busy={app._busy}"
+            )
             await pilot.press("tab")
-            await pilot.pause()
+            await pilot.pause(0.1)
             assert "@receipt.py " in inp.value
             assert ol.display is False
 
