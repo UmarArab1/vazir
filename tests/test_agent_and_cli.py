@@ -915,6 +915,105 @@ def test_session_title_ignores_auto_context_map_and_session_alias(tmp_path: Path
     assert _handle_slash_command("/history all", tmp_path, cfg, router, lsp, loop, st, ui)
 
 
+def test_plan_mode_think_levels_compact_context_window_and_parallel_tools(tmp_path: Path, monkeypatch):
+    # 1. Проверка thinkingConfig / thinking / reasoning_effort / think в запросах провайдеров
+    captured: List[Dict[str, Any]] = []
+
+    def fake_post(url: str, payload: Dict[str, Any], headers: Dict[str, str], timeout: int) -> Dict[str, Any]:
+        captured.append(payload)
+        if "generateContent" in url:
+            return {"candidates": [{"content": {"parts": [{"text": "ok"}]}}]}
+        if "messages" in url:
+            return {"content": [{"type": "text", "text": "ok"}], "usage": {"input_tokens": 1, "output_tokens": 1}}
+        if "/api/chat" in url:
+            return {"message": {"content": "ok"}, "prompt_eval_count": 1, "eval_count": 1}
+        return {"choices": [{"message": {"content": "ok"}}], "usage": {"prompt_tokens": 1, "completion_tokens": 1}}
+
+    monkeypatch.setattr(ModelRouter, "_post_json", staticmethod(fake_post))
+    monkeypatch.setenv("GEMINI_API_KEY", "gk")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "ak")
+    monkeypatch.setenv("OPENAI_API_KEY", "ok")
+
+    r_gem = ModelRouter([ModelConfig(name="g", provider="gemini", model="gemini-3.8-flash", api_key_env="GEMINI_API_KEY")], thinking_level="medium")
+    r_gem.chat([LLMMessage(role="user", content="hi")])
+    assert captured[-1]["generationConfig"]["thinkingConfig"] == {"thinkingBudget": 4096, "includeThoughts": True}
+    r_gem.set_thinking_level("off")
+    r_gem.chat([LLMMessage(role="user", content="hi")])
+    assert captured[-1]["generationConfig"]["thinkingConfig"] == {"thinkingBudget": 0}
+
+    r_anth = ModelRouter([ModelConfig(name="a", provider="anthropic", model="claude", api_key_env="ANTHROPIC_API_KEY", max_tokens=2048)], thinking_level="high")
+    r_anth.chat([LLMMessage(role="user", content="hi")])
+    assert captured[-1]["thinking"] == {"type": "enabled", "budget_tokens": 12288}
+    assert captured[-1]["temperature"] == 1
+    assert captured[-1]["max_tokens"] > 12288
+
+    r_oa = ModelRouter([ModelConfig(name="o", provider="openai", model="o3", api_key_env="OPENAI_API_KEY")], thinking_level="high")
+    r_oa.chat([LLMMessage(role="user", content="hi")])
+    assert captured[-1]["reasoning_effort"] == "high"
+    r_oa.set_thinking_level("off")
+    r_oa.chat([LLMMessage(role="user", content="hi")])
+    assert "reasoning_effort" not in captured[-1]
+
+    r_oll = ModelRouter([ModelConfig(name="ol", provider="ollama", model="qwen", context_window=8192)], thinking_level="low")
+    assert r_oll.active_context_window() == 8192
+    r_oll.chat([LLMMessage(role="user", content="hi")])
+    assert captured[-1]["think"] is True
+
+    # 2. /plan (read-only), AGENTS.md, update_plan, ask_user, read_files и параллельные read-only вызовы
+    (tmp_path / "AGENTS.md").write_text("Repo rule: stay minimal\n", encoding="utf-8")
+    (tmp_path / "x.py").write_text("def alpha():\n    return 1\n", encoding="utf-8")
+    (tmp_path / "y.py").write_text("def beta():\n    return 2\n", encoding="utf-8")
+
+    cfg = VazirConfig(models=[ModelConfig(name="fake", provider="ollama", model="fake", context_window=10_000)])
+    cfg.project.auto_lsp_check = False
+    cfg.project.auto_context_map = False
+    loop = AgentLoop(
+        tmp_path,
+        cfg,
+        router=FakeRouter([
+            LLMResponse(
+                model_name="fake",
+                provider="ollama",
+                model="fake",
+                tool_calls=[
+                    ToolCall(id="r1", name="read_file", arguments={"path": "x.py"}),
+                    ToolCall(id="r2", name="read_file", arguments={"path": "y.py"}),
+                    ToolCall(id="w1", name="write_file", arguments={"path": "x.py", "content": "nope"}),
+                    ToolCall(id="p1", name="update_plan", arguments={"items": [{"text": "Analyze", "status": "done"}]}),
+                    ToolCall(id="q1", name="ask_user", arguments={"question": "Proceed?", "options": ["Yes", "No"]}),
+                ],
+            ),
+            LLMResponse(model_name="fake", provider="ollama", model="fake", content="Plan ready", tool_calls=[]),
+        ]),
+        ask_fn=lambda q, opts: opts[0],
+        plan_mode=True,
+    )
+    budget_loop = AgentLoop(tmp_path, cfg, router=ModelRouter(cfg.models))
+    assert budget_loop._effective_context_budget() == 10_000
+    ans, st = loop.run("Make a plan")
+    assert ans == "Plan ready"
+    assert "REPOSITORY RULES (AGENTS.md, read-only):" in st.messages[0].content
+    assert "PLAN MODE" in st.messages[0].content
+    assert (tmp_path / "x.py").read_text(encoding="utf-8") == "def alpha():\n    return 1\n"
+    tool_by_id = {m.tool_call_id: m.content for m in st.messages if m.role == "tool"}
+    assert "alpha" in tool_by_id["r1"] and "beta" in tool_by_id["r2"]
+    assert "read-only" in tool_by_id["w1"]
+    assert tool_by_id["q1"] == "Yes"
+    assert st.plan_items == [{"text": "Analyze", "status": "done"}]
+
+    # /plan, /think, /compact и --plan флаг
+    assert build_parser().parse_args(["--plan"]).plan is True
+    ui = VazirUI(force_plain=True, enable_history=False)
+    lsp = LSPManager(tmp_path)
+    assert _handle_slash_command("/plan off", tmp_path, cfg, loop.router, lsp, loop, st, ui)
+    assert not loop.plan_mode
+    assert _handle_slash_command("/think low", tmp_path, cfg, loop.router, lsp, loop, st, ui)
+    assert loop.router.thinking_level == "low"
+    st.messages.append(LLMMessage(role="tool", tool_call_id="big", name="read_file", content="Z" * 1000))
+    assert _handle_slash_command("/compact", tmp_path, cfg, loop.router, lsp, loop, st, ui)
+    assert any("compacted" in m.content for m in st.messages if m.role == "tool")
+
+
 def test_router_gemini_function_calling_thought_signature_and_stream(monkeypatch):
     captured: List[Dict[str, Any]] = []
     captured_urls: List[str] = []

@@ -15,6 +15,7 @@ from vazir.context.mapper import collect_files, fmt_tokens
 from vazir.tools.runner import ExecutionRunner
 from vazir.core.config import (
     MODEL_SELECTION_MODES,
+    THINKING_LEVELS,
     VazirConfig,
     discover_ollama_models,
     merge_ollama_models,
@@ -127,6 +128,9 @@ def state_to_session(rec: SessionRecord, state: AgentState, router: ModelRouter,
     rec.selection_mode = router.selection_mode
     rec.active_model = router.active_model
     rec.prompt_mode = state.prompt_mode or cfg.prompts.active_prompt
+    rec.thinking_level = state.thinking_level or router.thinking_level
+    rec.plan_mode = state.plan_mode
+    rec.plan_items = list(state.plan_items)
     return rec
 
 
@@ -157,6 +161,9 @@ def session_to_state(rec: SessionRecord, system_prompt: str) -> AgentState:
         undo_stack=list(rec.undo_stack),
         undo_files=dict(rec.undo_files),
         prompt_mode=rec.prompt_mode or "default",
+        thinking_level=rec.thinking_level or "auto",
+        plan_mode=bool(rec.plan_mode),
+        plan_items=list(rec.plan_items),
         total_cost_usd=rec.total_cost_usd,
         total_input_tokens=rec.total_input_tokens,
         total_output_tokens=rec.total_output_tokens,
@@ -261,6 +268,75 @@ if HAS_TEXTUAL:
 
         def on_button_pressed(self, event: Button.Pressed) -> None:
             self.dismiss(event.button.id == "allow")
+
+    class AskUserModal(ModalScreen[str]):
+        """Модальное окно для уточняющего вопроса от агента (ask_user)."""
+
+        CSS = """
+        AskUserModal {
+            align: center middle;
+            background: $background 75%;
+        }
+        #ask-box {
+            width: 74;
+            max-width: 92%;
+            height: auto;
+            border: round $accent;
+            background: $surface;
+            padding: 1 2;
+        }
+        #ask-title {
+            text-style: bold;
+            color: $accent;
+        }
+        #ask-question {
+            margin-top: 1;
+            color: $text;
+        }
+        #ask-options {
+            margin-top: 1;
+            height: auto;
+        }
+        #ask-options Button {
+            margin-bottom: 0;
+            width: 100%;
+        }
+        #ask-input {
+            margin-top: 1;
+        }
+        """
+        BINDINGS = [Binding("escape", "cancel", "Отмена")]
+
+        def __init__(self, question: str, options: List[str]) -> None:
+            super().__init__()
+            self.question = question
+            self.options = options
+
+        def compose(self) -> ComposeResult:
+            with Vertical(id="ask-box"):
+                yield Label("?  Вопрос от агента", id="ask-title")
+                yield Static(Text(self.question), id="ask-question")
+                if self.options:
+                    with Vertical(id="ask-options"):
+                        for idx, opt in enumerate(self.options):
+                            yield Button(f"{idx + 1}. {opt}", id=f"opt-{idx}")
+                yield Input(placeholder="Или введите свой ответ и нажмите Enter", id="ask-input")
+
+        def on_mount(self) -> None:
+            self.query_one("#ask-input", Input).focus()
+
+        def on_button_pressed(self, event: Button.Pressed) -> None:
+            bid = event.button.id or ""
+            if bid.startswith("opt-"):
+                idx = int(bid.split("-", 1)[1])
+                if 0 <= idx < len(self.options):
+                    self.dismiss(self.options[idx])
+
+        def on_input_submitted(self, event: Input.Submitted) -> None:
+            self.dismiss(event.value.strip())
+
+        def action_cancel(self) -> None:
+            self.dismiss("")
 
     class ConfirmEditModal(ModalScreen[str]):
         """Модальное окно подтверждения правки файла с diff (--confirm-edits)."""
@@ -761,6 +837,7 @@ if HAS_TEXTUAL:
             *,
             auto_confirm: bool = False,
             confirm_edits: Optional[bool] = None,
+            plan_mode: bool = False,
             slash_handler: Optional[Callable[..., bool]] = None,
         ) -> None:
             super().__init__()
@@ -797,8 +874,10 @@ if HAS_TEXTUAL:
                 on_thinking=self._thread_on_thinking,
                 confirm_fn=self._thread_confirm,
                 edit_confirm_fn=self._thread_confirm_edit,
+                ask_fn=self._thread_ask_user,
                 auto_confirm=self.auto_confirm,
                 confirm_edits=confirm_edits,
+                plan_mode=plan_mode,
                 close_lsp_on_finish=False,
             )
             self.state = session_to_state(self.current_session, self.loop._build_system_prompt())
@@ -978,7 +1057,11 @@ if HAS_TEXTUAL:
                 left.append("  ·  готов", style="dim")
 
             right = Text(no_wrap=True, overflow="ellipsis")
+            if self.loop.plan_mode or self.state.plan_mode:
+                right.append("[PLAN]  ", style="bold yellow")
             right.append(model, style="bold cyan")
+            if self.router.thinking_level != "auto":
+                right.append(f"  ·  think:{self.router.thinking_level}", style="magenta")
             right.append("  ·  ", style="dim")
             right.append("CLI+свой" if prompt == "custom" else "CLI", style="magenta" if prompt == "custom" else "dim")
             right.append(
@@ -1283,6 +1366,8 @@ if HAS_TEXTUAL:
                 return
             inp = self.query_one("#prompt-input", HistoryInput)
             cur = inp.cursor_position
+            if cur == 0 and len(event.value) > 0:
+                cur = len(event.value)
             before = event.value[:cur]
             m = re.search(r'(?:^|\s)(@([^\s@]*))$', before)
             if not m:
@@ -1360,6 +1445,42 @@ if HAS_TEXTUAL:
                 if ok:
                     self._persist_model_choice()
                 self._log(msg, "green" if ok else "yellow")
+            elif cmd == "/plan":
+                if not arg:
+                    cur = bool(self.loop.plan_mode or self.state.plan_mode)
+                    self._log(f"Режим /plan (read-only): {'on' if cur else 'off'}", "cyan")
+                elif arg.lower() in ("on", "1", "true", "да"):
+                    self.loop.plan_mode = True
+                    self.state.plan_mode = True
+                    self.loop.refresh_system_prompt(self.state)
+                    self._refresh_status()
+                    self._log("Режим /plan включён (read-only).", "yellow")
+                elif arg.lower() in ("off", "0", "false", "нет"):
+                    self.loop.plan_mode = False
+                    self.state.plan_mode = False
+                    self.loop.refresh_system_prompt(self.state)
+                    self._refresh_status()
+                    self._log("Режим /plan выключен.", "green")
+                else:
+                    self._log("! Использование: /plan [on|off]", "yellow")
+            elif cmd == "/think":
+                if not arg:
+                    self._log(
+                        f"Глубина рассуждений: {self.router.thinking_level} ({', '.join(THINKING_LEVELS)})",
+                        "cyan",
+                    )
+                else:
+                    ok, msg = self.router.set_thinking_level(arg)
+                    if ok:
+                        self.cfg.thinking_level = self.router.thinking_level
+                        self.state.thinking_level = self.router.thinking_level
+                        save_models_config(self.cfg)
+                        self._refresh_status()
+                    self._log(msg, "green" if ok else "yellow")
+            elif cmd == "/compact":
+                self._start_busy_state()
+                self._active_activity = "сжатие контекста…"
+                self._run_compact_async()
             elif cmd == "/prompt":
                 if not arg:
                     self.action_edit_custom_prompt()
@@ -1401,6 +1522,18 @@ if HAS_TEXTUAL:
         def _finish_exec(self, ok: bool, out: str) -> None:
             self._stop_busy_state()
             self._log(out, "" if ok else "red")
+            self.call_after_refresh(lambda: self.query_one("#prompt-input", HistoryInput).focus())
+
+        @work(thread=True)
+        def _run_compact_async(self) -> None:
+            ok, msg = self.loop.compact_history(self.state)
+            if self.is_running:
+                self.call_from_thread(self._finish_compact, ok, msg)
+
+        def _finish_compact(self, ok: bool, msg: str) -> None:
+            self._stop_busy_state()
+            self._save_current_session()
+            self._log(msg, "green" if ok else "yellow")
             self.call_after_refresh(lambda: self.query_one("#prompt-input", HistoryInput).focus())
 
         def _run_external_slash(self, line: str) -> None:
@@ -1534,6 +1667,18 @@ if HAS_TEXTUAL:
                     )
                 )
                 return
+            if kind == "plan" and message.strip():
+                log.write(
+                    Panel(
+                        Text(message),
+                        title="План задачи",
+                        title_align="left",
+                        border_style="cyan",
+                        box=box.ROUNDED,
+                        padding=(0, 1),
+                    )
+                )
+                return
             if kind == "cmd_line":
                 self._log(f"  │ {message}", "dim")
                 return
@@ -1578,6 +1723,24 @@ if HAS_TEXTUAL:
                 if not self.is_running:
                     return False
             return result["allow"]
+
+        def _thread_ask_user(self, question: str, options: List[str]) -> str:
+            if not self.is_running:
+                return ""
+            ev = threading.Event()
+            result = {"answer": ""}
+
+            def _ask() -> None:
+                def _done(ans: Optional[str]) -> None:
+                    result["answer"] = ans or ""
+                    ev.set()
+                self.push_screen(AskUserModal(question, options), _done)
+
+            self.call_from_thread(_ask)
+            while not ev.wait(0.2):
+                if not self.is_running:
+                    return ""
+            return result["answer"]
 
         def _thread_confirm_edit(self, summary: str, diff_text: str) -> str:
             if not self.is_running:

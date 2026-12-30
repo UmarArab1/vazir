@@ -20,6 +20,7 @@ from vazir.context.notes import add_note, load_notes
 from vazir.core.config import (
     MODEL_SELECTION_MODES,
     PROMPT_MODES,
+    THINKING_LEVELS,
     VazirConfig,
     discover_ollama_models,
     ensure_user_configs,
@@ -69,6 +70,8 @@ _HELP_SECTIONS: List[Tuple[str, List[Tuple[str, str]]]] = [
     (
         "Агент и откат",
         [
+            ("/plan [on|off]", "режим планирования (read-only без правок)"),
+            ("/compact", "сжать историю диалога через fast-модель"),
             ("/undo", "откатить изменения последней задачи агента"),
             ("/checkpoints", "список чекпоинтов для /rewind"),
             ("/rewind [id]", "откат последнего или указанного чекпоинта"),
@@ -81,6 +84,7 @@ _HELP_SECTIONS: List[Tuple[str, List[Tuple[str, str]]]] = [
             ("/models", "статус каскада моделей"),
             ("/model [name|auto]", "выбрать активную модель или вернуть каскад"),
             ("/mode [auto|primary|fast|manual]", "режим автовыбора моделей"),
+            ("/think [auto|off|low|medium|high]", "глубина рассуждений модели"),
             ("/prompt [default|custom|<text>]", "базовый CLI или CLI + пользовательский поверх"),
         ],
     ),
@@ -363,6 +367,43 @@ def _handle_slash_command(
             router.models = list(cfg.models)
         checks = run_doctor(root, cfg, router, lsp)
         ui.show_info(format_doctor_report(checks))
+    elif cmd == "/plan":
+        if not arg:
+            cur = bool(loop.plan_mode or (state is not None and state.plan_mode))
+            ui.show_info(f"Режим /plan (read-only): {'on' if cur else 'off'}")
+        elif arg.lower() in ("on", "1", "true", "да"):
+            loop.plan_mode = True
+            if state is not None:
+                state.plan_mode = True
+                loop.refresh_system_prompt(state)
+            ui.show_info("Режим /plan включён (изменение файлов и опасные команды отключены).")
+        elif arg.lower() in ("off", "0", "false", "нет"):
+            loop.plan_mode = False
+            if state is not None:
+                state.plan_mode = False
+                loop.refresh_system_prompt(state)
+            ui.show_info("Режим /plan выключен (правки снова разрешены).")
+        else:
+            ui.show_warning("Использование: /plan [on|off]")
+    elif cmd == "/think":
+        if not arg:
+            ui.show_info(
+                f"Глубина рассуждений (/think): {router.thinking_level} "
+                f"(доступны: {', '.join(THINKING_LEVELS)})"
+            )
+        else:
+            ok, msg = router.set_thinking_level(arg)
+            if ok:
+                cfg.thinking_level = router.thinking_level
+                if state is not None:
+                    state.thinking_level = router.thinking_level
+            (ui.show_info if ok else ui.show_warning)(msg)
+    elif cmd == "/compact":
+        if state is None:
+            ui.show_warning("Нет активной сессии для сжатия.")
+        else:
+            ok, msg = loop.compact_history(state)
+            (ui.show_info if ok else ui.show_warning)(msg)
     elif cmd == "/confirm-edits":
         if not arg:
             ui.show_info(f"Подтверждение правок (--confirm-edits): {'on' if loop.confirm_edits else 'off'}")
@@ -504,6 +545,7 @@ def _handle_slash_command(
             state.undo_files.clear()
             state.read_cache.clear()
             state.file_read_versions.clear()
+            state.plan_items.clear()
             state.total_cost_usd = 0.0
             state.total_input_tokens = 0
             state.total_output_tokens = 0
@@ -585,10 +627,17 @@ def _handle_slash_command(
             state.undo_stack = loaded.undo_stack
             state.undo_files = loaded.undo_files
             state.prompt_mode = loaded.prompt_mode
+            state.thinking_level = loaded.thinking_level
+            state.plan_mode = loaded.plan_mode
+            state.plan_items = loaded.plan_items
             state.total_cost_usd = loaded.total_cost_usd
             state.total_input_tokens = loaded.total_input_tokens
             state.total_output_tokens = loaded.total_output_tokens
             state.total_steps = loaded.total_steps
+            loop.plan_mode = loaded.plan_mode
+            if loaded.thinking_level in THINKING_LEVELS:
+                router.set_thinking_level(loaded.thinking_level)
+                cfg.thinking_level = loaded.thinking_level
             loop.refresh_system_prompt(state)
         if rec.title.endswith("/") and state is not None:
             first_u = next((m.content for m in state.messages if m.role == "user" and m.content.strip()), "")
@@ -630,6 +679,7 @@ def _handle_slash_command(
             state.modified_files.clear()
             state.read_cache.clear()
             state.file_read_versions.clear()
+            state.plan_items.clear()
             state.total_cost_usd = 0.0
             state.total_input_tokens = 0
             state.total_output_tokens = 0
@@ -661,6 +711,7 @@ def _create_loop(
     *,
     auto_confirm: bool,
     confirm_edits: Optional[bool] = None,
+    plan_mode: bool = False,
     close_lsp_on_finish: bool = True,
 ) -> AgentLoop:
     def _on_event(kind: str, msg: str) -> None:
@@ -688,8 +739,10 @@ def _create_loop(
         on_thinking=ui.stream_thinking,
         confirm_fn=ui.confirm_command,
         edit_confirm_fn=ui.confirm_edit,
+        ask_fn=ui.ask_user,
         auto_confirm=auto_confirm,
         confirm_edits=confirm_edits,
+        plan_mode=plan_mode,
         close_lsp_on_finish=close_lsp_on_finish,
     )
 
@@ -711,6 +764,7 @@ def _init_router(
         active_model=cfg.active_model if not model else None,
         selection_mode=eff_mode,
         allow_fallback=eff_fallback,
+        thinking_level=cfg.thinking_level,
     )
     if model:
         ok, msg = router.select_model(model)
@@ -727,6 +781,7 @@ def run_single_task(
     config_path: Optional[Path] = None,
     auto_confirm: bool = False,
     confirm_edits: Optional[bool] = None,
+    plan_mode: bool = False,
     model: Optional[str] = None,
     selection_mode: Optional[str] = None,
     prompt_mode: Optional[str] = None,
@@ -740,7 +795,16 @@ def run_single_task(
     merge_ollama_models(cfg, discover_ollama_models(ollama_cfg.base_url if ollama_cfg else None, timeout=0.4))
     router = _init_router(cfg, ui, model=model, selection_mode=selection_mode, allow_fallback=allow_fallback)
     lsp = LSPManager(root)
-    loop = _create_loop(root, cfg, router, lsp, ui, auto_confirm=auto_confirm, confirm_edits=confirm_edits)
+    loop = _create_loop(
+        root,
+        cfg,
+        router,
+        lsp,
+        ui,
+        auto_confirm=auto_confirm,
+        confirm_edits=confirm_edits,
+        plan_mode=plan_mode,
+    )
     try:
         answer, st = loop.run(task)
         ui.show_answer(answer, already_streamed=True)
@@ -763,6 +827,7 @@ def run_interactive_tui(
     config_path: Optional[Path] = None,
     auto_confirm: bool = False,
     confirm_edits: Optional[bool] = None,
+    plan_mode: bool = False,
     model: Optional[str] = None,
     selection_mode: Optional[str] = None,
     prompt_mode: Optional[str] = None,
@@ -784,6 +849,7 @@ def run_interactive_tui(
         ui,
         auto_confirm=auto_confirm,
         confirm_edits=confirm_edits,
+        plan_mode=plan_mode,
         close_lsp_on_finish=False,
     )
 
@@ -839,6 +905,8 @@ def run_interactive_tui(
                 model_name=active_model,
                 selection_mode=router.selection_mode,
                 confirm_edits=loop.confirm_edits,
+                plan_mode=bool(loop.plan_mode or state.plan_mode),
+                thinking_level=router.thinking_level,
                 prompt_mode=state.prompt_mode or cfg.prompts.active_prompt,
                 session_count=len(sess_mgr.list_sessions()),
                 root=root,
@@ -917,6 +985,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-fallback", action="store_true", help="Не переключаться на резервные модели каскада")
     p.add_argument("--yes", "-y", action="store_true", help="Автоматически подтверждать команды вне белого списка")
     p.add_argument("--confirm-edits", action="store_true", help="Запрашивать подтверждение перед каждой правкой файла")
+    p.add_argument("--plan", action="store_true", help="Режим планирования / только чтение (без правок файлов)")
     p.add_argument("--plain", action="store_true", help="Отключить rich-оформление (чистый текст)")
     p.add_argument("--classic", action="store_true", help="Использовать минималистичный inline CLI (режим по умолчанию)")
     p.add_argument("--tui", action="store_true", help="Запустить полноэкранный TUI с левой панелью сессий")
@@ -963,6 +1032,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             config_path=explicit,
             auto_confirm=args.yes,
             confirm_edits=confirm_edits,
+            plan_mode=args.plan,
             model=args.model,
             selection_mode=args.mode,
             prompt_mode=args.prompt_mode,
@@ -989,6 +1059,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             lsp,
             auto_confirm=args.yes,
             confirm_edits=confirm_edits,
+            plan_mode=args.plan,
             slash_handler=_handle_slash_command,
         )
         app.run(mouse=bool(args.mouse))
@@ -1000,6 +1071,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         config_path=explicit,
         auto_confirm=args.yes,
         confirm_edits=confirm_edits,
+        plan_mode=args.plan,
         model=args.model,
         selection_mode=args.mode,
         prompt_mode=args.prompt_mode,

@@ -254,6 +254,41 @@ def test_core_lazy_doctor_export_budget_bounds_and_discovered_models(tmp_path: P
     assert "ollama-deepseek-r1:32b" not in saved_names
 
 
+def test_model_context_window_thinking_level_and_session_fields(tmp_path: Path):
+    from vazir.core.config import ModelConfig, default_models
+
+    defaults = {m.name: m for m in default_models()}
+    assert defaults["ollama-local"].context_window == 32_000
+
+    cfg = VazirConfig(
+        models=[ModelConfig(
+            name="custom-m",
+            provider="openai",
+            model="o3-mini",
+            context_window=64_000,
+            thinking_level="medium",
+        )],
+        thinking_level="high",
+    )
+    saved_path = save_models_config(cfg, target_dir=tmp_path)
+    raw = json.loads(saved_path.read_text(encoding="utf-8"))
+    assert raw["thinking_level"] == "high"
+    assert raw["models"][0]["context_window"] == 64_000
+    assert raw["models"][0]["thinking_level"] == "medium"
+
+    mgr = SessionManager(tmp_path, base_dir=tmp_path / "sess")
+    rec = mgr.create_session("Plan session")
+    rec.thinking_level = "high"
+    rec.plan_mode = True
+    rec.plan_items = [{"text": "Inspect code", "status": "done"}]
+    mgr.save(rec)
+    loaded = mgr.load(rec.id)
+    assert loaded is not None
+    assert loaded.thinking_level == "high"
+    assert loaded.plan_mode is True
+    assert loaded.plan_items == [{"text": "Inspect code", "status": "done"}]
+
+
 def test_safety_blocks_malicious_meta_paths(tmp_path: Path):
     cp_id = SafetyManager.create_checkpoint(tmp_path, [])
     meta_path = tmp_path / ".ai_backups" / cp_id / "meta.json"

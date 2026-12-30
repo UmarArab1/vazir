@@ -12,7 +12,19 @@ import urllib.request
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from vazir.core.config import MODEL_SELECTION_MODES, ModelConfig
+from vazir.core.config import MODEL_SELECTION_MODES, THINKING_LEVELS, ModelConfig
+
+_GEMINI_THINKING_BUDGETS: Dict[str, int] = {
+    "off": 0,
+    "low": 1024,
+    "medium": 4096,
+    "high": 16384,
+}
+_ANTHROPIC_THINKING_BUDGETS: Dict[str, int] = {
+    "low": 1024,
+    "medium": 4096,
+    "high": 12288,
+}
 
 
 class RouterError(RuntimeError):
@@ -92,6 +104,7 @@ class ModelRouter:
         active_model: Optional[str] = None,
         selection_mode: str = "auto",
         allow_fallback: bool = True,
+        thinking_level: str = "auto",
         max_retries: int = 2,
         retry_base_delay: float = 0.5,
     ) -> None:
@@ -100,10 +113,31 @@ class ModelRouter:
         self.active_provider: Optional[str] = None
         self.selection_mode = selection_mode if selection_mode in MODEL_SELECTION_MODES else "auto"
         self.allow_fallback = allow_fallback
+        self.thinking_level = thinking_level if thinking_level in THINKING_LEVELS else "auto"
         self.max_retries = max(0, max_retries)
         self.retry_base_delay = max(0.0, retry_base_delay)
         if active_model:
             self.select_model(active_model)
+
+    def set_thinking_level(self, level: str) -> Tuple[bool, str]:
+        norm = level.strip().lower()
+        if norm not in THINKING_LEVELS:
+            return False, f"Неизвестный уровень '{level}'. Доступны: {', '.join(THINKING_LEVELS)}"
+        self.thinking_level = norm
+        return True, f"Глубина рассуждений (/think): {norm}"
+
+    def _effective_thinking_level(self, cfg: ModelConfig) -> str:
+        if self.thinking_level != "auto":
+            return self.thinking_level
+        if cfg.thinking_level in THINKING_LEVELS:
+            return cfg.thinking_level
+        return "auto"
+
+    def active_context_window(self) -> Optional[int]:
+        avail = self.available_models()
+        if avail and avail[0].context_window is not None:
+            return avail[0].context_window
+        return None
 
     def _find_model(self, query: str) -> Optional[ModelConfig]:
         q = query.strip().lower()
@@ -603,6 +637,9 @@ class ModelRouter:
         }
         if stream and cfg.provider in ("openai", "openrouter"):
             payload["stream_options"] = {"include_usage": True}
+        tl = self._effective_thinking_level(cfg)
+        if tl in ("low", "medium", "high"):
+            payload["reasoning_effort"] = tl
         if tools:
             payload["tools"] = tools
         headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
@@ -792,6 +829,14 @@ class ModelRouter:
             "messages": anthropic_msgs,
             "stream": stream,
         }
+        tl = self._effective_thinking_level(cfg)
+        if tl in _ANTHROPIC_THINKING_BUDGETS:
+            budget = _ANTHROPIC_THINKING_BUDGETS[tl]
+            payload["thinking"] = {"type": "enabled", "budget_tokens": budget}
+            # Anthropic требует temperature=1 и max_tokens > budget_tokens при включённом thinking.
+            payload["temperature"] = 1
+            if payload["max_tokens"] <= budget:
+                payload["max_tokens"] = budget + 2048
         if system_parts:
             payload["system"] = [
                 {
@@ -1005,12 +1050,20 @@ class ModelRouter:
             else:
                 contents.append({"role": "user", "parts": [{"text": m.content}]})
 
+        gen_cfg: Dict[str, Any] = {
+            "temperature": cfg.temperature,
+            "maxOutputTokens": cfg.max_tokens,
+        }
+        tl = self._effective_thinking_level(cfg)
+        if tl in _GEMINI_THINKING_BUDGETS:
+            budget = _GEMINI_THINKING_BUDGETS[tl]
+            thinking_cfg: Dict[str, Any] = {"thinkingBudget": budget}
+            if budget > 0:
+                thinking_cfg["includeThoughts"] = True
+            gen_cfg["thinkingConfig"] = thinking_cfg
         payload: Dict[str, Any] = {
             "contents": contents,
-            "generationConfig": {
-                "temperature": cfg.temperature,
-                "maxOutputTokens": cfg.max_tokens,
-            },
+            "generationConfig": gen_cfg,
         }
         if system_parts:
             payload["systemInstruction"] = {"parts": [{"text": "\n\n".join(system_parts)}]}
@@ -1207,6 +1260,11 @@ class ModelRouter:
             },
             "messages": [self._to_ollama_msg(m) for m in messages],
         }
+        tl = self._effective_thinking_level(cfg)
+        if tl == "off":
+            payload["think"] = False
+        elif tl in ("low", "medium", "high"):
+            payload["think"] = True
         if tools:
             payload["tools"] = tools
         return url, payload

@@ -46,7 +46,24 @@ def count_lines(path: Path, size: int) -> Optional[int]:
 
 
 class GitDetector:
-    """Обнаружение отслеживаемых и изменённых файлов через git."""
+    """Обнаружение отслеживаемых, изменённых файлов и read-only сводок через git."""
+
+    @staticmethod
+    def _git_text(root: Path, *args: str) -> Tuple[bool, str]:
+        try:
+            res = subprocess.run(
+                ['git', *args],
+                cwd=root,
+                capture_output=True,
+                encoding='utf-8',
+                errors='replace',
+            )
+        except OSError as e:
+            return False, f"git недоступен: {e}"
+        if res.returncode != 0:
+            err = (res.stderr or res.stdout or "").strip()
+            return False, err or f"git exited with code {res.returncode}"
+        return True, res.stdout
 
     @staticmethod
     def _git(root: Path, *args: str) -> Optional[List[str]]:
@@ -89,6 +106,46 @@ class GitDetector:
         if changed is None or untracked is None:
             return None
         return list(dict.fromkeys(changed + untracked))
+
+    @classmethod
+    def get_status_summary(cls, root: Path) -> Tuple[bool, str]:
+        ok, out = cls._git_text(root, 'status', '--short', '--branch')
+        if not ok:
+            return False, f"Не удалось получить git status: {out}"
+        return True, out.strip() or "Рабочее дерево чистое."
+
+    @classmethod
+    def get_diff(cls, root: Path, *, path: str = "", staged: bool = False) -> Tuple[bool, str]:
+        args = ['diff']
+        if staged:
+            args.append('--cached')
+        clean = path.strip()
+        if clean:
+            target = resolve_inside(root, clean)
+            if target is None:
+                return False, f"Заблокировано (вне проекта или секрет): {path}"
+            rel = target.relative_to(root.resolve()).as_posix()
+            args.extend(['--', rel])
+        ok, out = cls._git_text(root, *args)
+        if not ok:
+            return False, f"Не удалось получить git diff: {out}"
+        return True, out.strip() or "Изменений (diff) нет."
+
+    @classmethod
+    def get_log(cls, root: Path, *, count: int = 10, path: str = "") -> Tuple[bool, str]:
+        n = max(1, min(100, int(count)))
+        args = ['log', f'-n{n}', '--oneline', '--decorate']
+        clean = path.strip()
+        if clean:
+            target = resolve_inside(root, clean)
+            if target is None:
+                return False, f"Заблокировано (вне проекта или секрет): {path}"
+            rel = target.relative_to(root.resolve()).as_posix()
+            args.extend(['--', rel])
+        ok, out = cls._git_text(root, *args)
+        if not ok:
+            return False, f"Не удалось получить git log: {out}"
+        return True, out.strip() or "История коммитов пуста."
 
 
 class FileEntry(NamedTuple):

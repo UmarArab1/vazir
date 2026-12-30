@@ -5,12 +5,14 @@ from __future__ import annotations
 import json
 import re
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from vazir.agent.router import LLMMessage, ModelRouter, TaskCancelled, ToolCall
 from vazir.context.mapper import (
+    GitDetector,
     collect_files,
     estimate_tokens,
     filter_entries,
@@ -18,9 +20,9 @@ from vazir.context.mapper import (
     render_code_map,
     render_full_map,
 )
-from vazir.context.notes import add_note, notes_block
+from vazir.context.notes import add_note, notes_block, repo_rules_block
 from vazir.context.skeleton import UniversalImportTracer, UniversalSkeletonExtractor
-from vazir.core.config import DEFAULT_CLI_SYSTEM_PROMPT, VazirConfig
+from vazir.core.config import DEFAULT_CLI_SYSTEM_PROMPT, SHELL_META, VazirConfig
 from vazir.core.safety import SafetyManager
 from vazir.core.security import resolve_inside
 from vazir.tools.fs import (
@@ -31,7 +33,9 @@ from vazir.tools.fs import (
     patch_file,
     preview_patch,
     read_file,
+    read_files,
     read_source,
+    replace_symbol,
     write_file,
 )
 from vazir.tools.lsp import LSPManager
@@ -214,7 +218,193 @@ TOOL_SCHEMAS: List[Dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_files",
+            "description": "Read multiple project files or line ranges in a single call to save steps.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "files": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "path": {"type": "string"},
+                                "start_line": {"type": "integer"},
+                                "end_line": {"type": "integer"},
+                            },
+                            "required": ["path"],
+                        },
+                    }
+                },
+                "required": ["files"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "replace_symbol",
+            "description": "Replace a Python function, async function, class, or Class.method by name using AST.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "symbol": {"type": "string"},
+                    "replacement": {"type": "string"},
+                },
+                "required": ["path", "symbol", "replacement"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "git_status",
+            "description": "Return concise read-only git status (--short --branch).",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "git_diff",
+            "description": "Return read-only git diff (optional path and staged=true).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "default": ""},
+                    "staged": {"type": "boolean", "default": False},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "git_log",
+            "description": "Return read-only git commit history (--oneline --decorate).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "count": {"type": "integer", "default": 10},
+                    "path": {"type": "string", "default": ""},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_symbols",
+            "description": "List classes, functions, and methods with line ranges in a file (LSP with Python AST fallback).",
+            "parameters": {
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "find_definition",
+            "description": "Find symbol definition location via LSP (1-based line and column).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "line": {"type": "integer"},
+                    "column": {"type": "integer", "default": 1},
+                },
+                "required": ["path", "line"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "find_references",
+            "description": "Find all references to a symbol via LSP (1-based line and column).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "line": {"type": "integer"},
+                    "column": {"type": "integer", "default": 1},
+                },
+                "required": ["path", "line"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "check_file",
+            "description": "Run LSP diagnostics on a file without editing it.",
+            "parameters": {
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "update_plan",
+            "description": "Update the task checklist stored in session state to track progress across steps.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "items": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "text": {"type": "string"},
+                                "status": {
+                                    "type": "string",
+                                    "enum": ["pending", "in_progress", "done"],
+                                },
+                            },
+                            "required": ["text", "status"],
+                        },
+                    }
+                },
+                "required": ["items"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "ask_user",
+            "description": "Ask the user a concise clarifying question with optional choices before making risky assumptions.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "question": {"type": "string"},
+                    "options": {"type": "array", "items": {"type": "string"}},
+                },
+                "required": ["question"],
+            },
+        },
+    },
 ]
+
+_WRITE_TOOLS = frozenset({"write_file", "apply_patch", "replace_symbol", "move_file", "delete_file"})
+_READ_ONLY_TOOLS = frozenset({
+    "read_file", "read_files", "get_skeleton", "grep", "find_files", "get_map",
+    "git_status", "git_diff", "git_log", "get_symbols", "find_definition",
+    "find_references", "check_file",
+})
+_PLAN_SAFE_COMMANDS = (
+    "git status", "git diff", "git log", "pytest", "python -m unittest",
+    "ruff", "black --check", "go vet", "flutter analyze", "tsc",
+)
 
 SYSTEM_PROMPT = DEFAULT_CLI_SYSTEM_PROMPT
 
@@ -253,6 +443,9 @@ class AgentState:
     read_cache: Dict[Tuple[str, int, Optional[int]], Tuple[int, int, int]] = field(default_factory=dict)
     file_read_versions: Dict[str, Tuple[int, int]] = field(default_factory=dict)
     prompt_mode: str = ""
+    thinking_level: str = ""
+    plan_mode: bool = False
+    plan_items: List[Dict[str, str]] = field(default_factory=list)
     total_cost_usd: float = 0.0
     total_input_tokens: int = 0
     total_output_tokens: int = 0
@@ -279,23 +472,28 @@ class AgentLoop:
         on_thinking: Optional[Callable[[str], None]] = None,
         confirm_fn: Optional[Callable[[str], bool]] = None,
         edit_confirm_fn: Optional[Callable[[str, str], str]] = None,
+        ask_fn: Optional[Callable[[str, List[str]], str]] = None,
         auto_confirm: bool = False,
         confirm_edits: Optional[bool] = None,
+        plan_mode: bool = False,
         close_lsp_on_finish: bool = True,
     ) -> None:
         self.root = root.resolve()
         self.config = config
-        self.router = router or ModelRouter(config.models)
+        self.router = router or ModelRouter(config.models, thinking_level=config.thinking_level)
         self.lsp = lsp or LSPManager(self.root)
         self.on_event = on_event
         self.on_token = on_token
         self.on_thinking = on_thinking
         self.confirm_fn = confirm_fn
         self.edit_confirm_fn = edit_confirm_fn
+        self.ask_fn = ask_fn
         self.auto_confirm = auto_confirm
         self.confirm_edits = config.project.confirm_edits if confirm_edits is None else confirm_edits
+        self.plan_mode = plan_mode
         self.close_lsp_on_finish = close_lsp_on_finish
         self._active_cancel_event: Optional[threading.Event] = None
+        self._state_lock = threading.Lock()
 
     def _emit(self, kind: str, message: str) -> None:
         if self.on_event is not None:
@@ -336,6 +534,30 @@ class AgentLoop:
             return f"Поиск файлов {pat}" + (f" в {sub}" if sub else "")
         if name == "add_note":
             return "Заметка в .ai/NOTES.md"
+        if name == "read_files":
+            items = args.get("files") or []
+            return f"Пакетное чтение ({len(items)} файлов)"
+        if name == "replace_symbol":
+            return f"Замена символа {args.get('symbol', '')} в {args.get('path', '')}"
+        if name == "git_status":
+            return "git status"
+        if name == "git_diff":
+            p = args.get("path") or ""
+            return "git diff" + (f" ({p})" if p else "")
+        if name == "git_log":
+            return f"git log (n={args.get('count', 10)})"
+        if name == "get_symbols":
+            return f"Символы {args.get('path', '')}"
+        if name == "find_definition":
+            return f"Определение {args.get('path', '')}:{args.get('line', '')}"
+        if name == "find_references":
+            return f"Ссылки {args.get('path', '')}:{args.get('line', '')}"
+        if name == "check_file":
+            return f"LSP-проверка {args.get('path', '')}"
+        if name == "update_plan":
+            return f"Обновление плана ({len(args.get('items') or [])} шагов)"
+        if name == "ask_user":
+            return f"Вопрос: {str(args.get('question', ''))[:60]}"
         return f"{name}({args})"
 
     @staticmethod
@@ -359,12 +581,37 @@ class AgentLoop:
             return f"Прочитано: {args.get('path', '')}"
         if tc.name == "get_skeleton":
             return f"Скелет готов: {args.get('path', '')}"
-        if tc.name in ("write_file", "apply_patch", "move_file", "delete_file"):
+        if tc.name in ("write_file", "apply_patch", "replace_symbol", "move_file", "delete_file"):
             extra = f" · {result.lsp_summary}" if result.lsp_summary else ""
             return f"Готово: {result.modified_path or args.get('path', '')}{extra}"
         if tc.name == "run_command":
             return "Команда выполнена"
+        if tc.name == "read_files":
+            return "Файлы прочитаны"
+        if tc.name == "update_plan":
+            return "План обновлён"
+        if tc.name == "ask_user":
+            return "Ответ получен"
         return f"{tc.name}: OK"
+
+    def _is_plan_mode(self, state: Optional[AgentState] = None) -> bool:
+        return bool(self.plan_mode or (state is not None and state.plan_mode))
+
+    def _active_tool_schemas(self, state: Optional[AgentState] = None) -> List[Dict[str, Any]]:
+        if not self._is_plan_mode(state):
+            return TOOL_SCHEMAS
+        return [
+            t for t in TOOL_SCHEMAS
+            if (t.get("function") or {}).get("name") not in _WRITE_TOOLS
+        ]
+
+    @staticmethod
+    def _format_plan_items(items: List[Dict[str, str]]) -> str:
+        icons = {"done": "[x]", "in_progress": "[~]", "pending": "[ ]"}
+        return "\n".join(
+            f"{icons.get(str(it.get('status', 'pending')), '[ ]')} {it.get('text', '')}"
+            for it in items
+        )
 
     def _build_system_prompt(self, state: Optional[AgentState] = None) -> str:
         parts: List[str] = [SYSTEM_PROMPT]
@@ -372,10 +619,22 @@ class AgentLoop:
         custom = self.config.prompts.custom_prompt.strip()
         if mode == "custom" and custom:
             parts.append(f"[USER INSTRUCTIONS]\n{custom}")
+        repo_rules = repo_rules_block(self.root).strip()
+        if repo_rules:
+            parts.append(repo_rules)
         if self.config.project.notes_enabled:
             notes = notes_block(self.root).strip()
             if notes:
                 parts.append(notes)
+        if self._is_plan_mode(state):
+            parts.append(
+                "[PLAN MODE — READ ONLY]\n"
+                "File modifications (write_file, apply_patch, replace_symbol, move_file, delete_file) "
+                "and mutating shell commands are disabled. Inspect the repository thoroughly and produce "
+                "a clear, actionable plan without attempting edits."
+            )
+        if state is not None and state.plan_items:
+            parts.append("[CURRENT PLAN]\n" + self._format_plan_items(state.plan_items))
         return "\n\n".join(parts)
 
     def refresh_system_prompt(self, state: AgentState) -> None:
@@ -503,9 +762,46 @@ class AgentLoop:
                 lines.append(f"{m.role}: {' '.join(parts)}")
         return lines
 
+    def _effective_context_budget(self) -> int:
+        global_budget = self.config.budget.max_context_tokens
+        model_win = self.router.active_context_window()
+        if model_win is not None and model_win > 0:
+            return min(global_budget, model_win) if global_budget > 0 else model_win
+        return global_budget
+
+    def compact_history(self, state: AgentState) -> Tuple[bool, str]:
+        """Ручное сжатие истории сессии (/compact) через fast-модель или усечение tool-выводов."""
+        msgs = state.messages
+        if len(msgs) <= 3:
+            return True, "История и так компактна — сжимать нечего."
+        before_tok = self._messages_tokens(msgs)
+        compacted_tools = 0
+        for idx in range(1, len(msgs)):
+            if msgs[idx].role == "tool" and len(msgs[idx].content) > 200:
+                msgs[idx].content = "[previous tool output compacted]"
+                compacted_tools += 1
+
+        summary_used = False
+        if len(msgs) > 6:
+            to_summarize = msgs[1:max(2, len(msgs) - 2)]
+            chunks = self._format_chunk_for_summary(to_summarize)
+            if chunks and self.router.fast_models():
+                summary = self.router.summarize_history("\n".join(chunks))
+                if summary:
+                    note = LLMMessage(role="user", content=f"[Сводка ранних шагов (/compact)]\n{summary}")
+                    del msgs[1:max(2, len(msgs) - 2)]
+                    while len(msgs) > 1 and msgs[1].role == "tool":
+                        msgs.pop(1)
+                    msgs.insert(1, note)
+                    summary_used = True
+        after_tok = self._messages_tokens(msgs)
+        state.read_cache.clear()
+        mode = "суммаризация fast-моделью" if summary_used else f"усечено tool-выводов: {compacted_tools}"
+        return True, f"Контекст сжат ({mode}): ~{before_tok} -> ~{after_tok} токенов."
+
     def _trim_history(self, messages: List[LLMMessage]) -> None:
         """Сжимает старые tool-выводы и ходы (с суммаризацией через fast-модель при её наличии)."""
-        budget = self.config.budget.max_context_tokens
+        budget = self._effective_context_budget()
         if budget <= 0 or self._messages_tokens(messages) <= budget:
             return
 
@@ -594,9 +890,15 @@ class AgentLoop:
         args = call.arguments if isinstance(call.arguments, dict) else {}
         name = call.name
         modified: Optional[str] = None
-        extra_modified: Optional[str] = None
         diff_text = ""
         max_cp = self.config.project.max_checkpoints
+
+        if self._is_plan_mode(state) and name in _WRITE_TOOLS:
+            return ToolResult(
+                name=name,
+                ok=False,
+                output="Режим /plan (read-only): изменение файлов отключено. Выключите /plan off для правок.",
+            )
 
         if name == "read_file":
             try:
@@ -613,17 +915,65 @@ class AgentLoop:
             norm = self._norm_rel(rel)
             sig = self._file_sig(target) if target is not None and target.is_file() else None
             cache_key = (norm, start_line, end_line)
-            if state is not None and sig is not None and state.read_cache.get(cache_key, (0, -1, -1))[1:] == sig:
-                prev_step = state.read_cache[cache_key][0]
-                return ToolResult(
-                    name=name,
-                    ok=True,
-                    output=f"[Файл {norm} (lines {start_line}-{end_line or 'EOF'}) не менялся со шага {prev_step}]",
-                )
+            if state is not None and sig is not None:
+                with self._state_lock:
+                    cached_entry = state.read_cache.get(cache_key, (0, -1, -1))
+                if cached_entry[1:] == sig:
+                    return ToolResult(
+                        name=name,
+                        ok=True,
+                        output=f"[Файл {norm} (lines {start_line}-{end_line or 'EOF'}) не менялся со шага {cached_entry[0]}]",
+                    )
             ok, out = read_file(self.root, rel, start_line, end_line, max_lines=400)
             if ok and state is not None and sig is not None:
-                state.read_cache[cache_key] = (step_idx, sig[0], sig[1])
-                state.file_read_versions[norm] = sig
+                with self._state_lock:
+                    state.read_cache[cache_key] = (step_idx, sig[0], sig[1])
+                    state.file_read_versions[norm] = sig
+        elif name == "read_files":
+            raw_files = args.get("files")
+            if not isinstance(raw_files, list):
+                ok, out = False, "Ожидается массив files."
+            else:
+                ok, out = read_files(self.root, raw_files, max_lines_each=400)
+                if ok and state is not None:
+                    with self._state_lock:
+                        for entry in raw_files[:20]:
+                            if isinstance(entry, dict) and entry.get("path"):
+                                p_rel = str(entry["path"])
+                                t = resolve_inside(self.root, p_rel)
+                                if t is not None and t.is_file():
+                                    s = self._file_sig(t)
+                                    if s is not None:
+                                        state.file_read_versions[self._norm_rel(p_rel)] = s
+        elif name == "replace_symbol":
+            rel = str(args.get("path", ""))
+            symbol = str(args.get("symbol", ""))
+            replacement = str(args.get("replacement", ""))
+            norm = self._norm_rel(rel)
+            target = resolve_inside(self.root, rel)
+            if state is not None and target is not None and norm in state.file_read_versions:
+                cur_sig = self._file_sig(target)
+                if cur_sig is not None and cur_sig != state.file_read_versions[norm]:
+                    return ToolResult(
+                        name=name,
+                        ok=False,
+                        output=(
+                            f"Файл {norm} изменился после последнего чтения — "
+                            "перечитайте его через read_file перед replace_symbol."
+                        ),
+                    )
+            old_text = self._snapshot_text(rel)
+            ok, out = replace_symbol(self.root, rel, symbol, replacement, max_checkpoints=max_cp)
+            if ok:
+                modified = norm
+                if old_text is not None:
+                    new_text = self._snapshot_text(rel) or ""
+                    diff_text = compute_diff(old_text, new_text, modified)
+                self._invalidate_file_cache(state, modified)
+                if state is not None and target is not None:
+                    sig = self._file_sig(target)
+                    if sig is not None:
+                        state.file_read_versions[modified] = sig
         elif name == "get_skeleton":
             rel = str(args.get("path", ""))
             target = resolve_inside(self.root, rel)
@@ -765,10 +1115,90 @@ class AgentLoop:
                 file_glob=args.get("file_glob"),
                 ignore_case=bool(args.get("ignore_case", False)),
                 ignore_dirs=self.config.project.ignore_dirs,
+                ignore_files=self.config.project.ignore_files,
             )
+        elif name == "git_status":
+            ok, out = GitDetector.get_status_summary(self.root)
+        elif name == "git_diff":
+            ok, out = GitDetector.get_diff(
+                self.root,
+                path=str(args.get("path", "") or ""),
+                staged=bool(args.get("staged", False)),
+            )
+        elif name == "git_log":
+            try:
+                cnt = int(args.get("count", 10))
+            except (TypeError, ValueError):
+                cnt = 10
+            ok, out = GitDetector.get_log(self.root, count=cnt, path=str(args.get("path", "") or ""))
+        elif name == "get_symbols":
+            ok, out = self.lsp.get_symbols(str(args.get("path", "")))
+        elif name == "find_definition":
+            try:
+                ln = int(args.get("line", 1))
+                col = int(args.get("column", 1))
+            except (TypeError, ValueError):
+                ok, out = False, "Некорректные аргументы line/column."
+            else:
+                ok, out = self.lsp.find_definition(str(args.get("path", "")), ln, col)
+        elif name == "find_references":
+            try:
+                ln = int(args.get("line", 1))
+                col = int(args.get("column", 1))
+            except (TypeError, ValueError):
+                ok, out = False, "Некорректные аргументы line/column."
+            else:
+                ok, out = self.lsp.find_references(str(args.get("path", "")), ln, col)
+        elif name == "check_file":
+            lsp_ok, diags, status = self.lsp.check_file(str(args.get("path", "")))
+            if diags:
+                diag_text = "\n".join(d.format() for d in diags[:30])
+                out = f"{status}\n{diag_text}"
+            else:
+                out = status
+            ok = lsp_ok
+        elif name == "update_plan":
+            raw_items = args.get("items")
+            if not isinstance(raw_items, list):
+                ok, out = False, "Ожидается массив items."
+            else:
+                cleaned: List[Dict[str, str]] = []
+                for it in raw_items[:30]:
+                    if isinstance(it, dict) and str(it.get("text", "")).strip():
+                        st_val = str(it.get("status", "pending")).lower()
+                        if st_val not in ("pending", "in_progress", "done"):
+                            st_val = "pending"
+                        cleaned.append({"text": str(it["text"]).strip(), "status": st_val})
+                if state is not None:
+                    state.plan_items = cleaned
+                formatted = self._format_plan_items(cleaned) or "(план пуст)"
+                self._emit("plan", formatted)
+                ok, out = True, f"План обновлён ({len(cleaned)} шагов):\n{formatted}"
+        elif name == "ask_user":
+            question = str(args.get("question", "")).strip()
+            raw_opts = args.get("options") or []
+            options = [str(o) for o in raw_opts if str(o).strip()] if isinstance(raw_opts, list) else []
+            if not question:
+                ok, out = False, "Пустой вопрос."
+            elif self.ask_fn is None:
+                ok, out = False, "Интерактивный ввод ask_user недоступен в этом режиме."
+            else:
+                answer = self.ask_fn(question, options)
+                ok, out = True, answer or "(пользователь оставил ответ пустым)"
         elif name == "run_command":
+            cmd_str = str(args.get("command", "")).strip()
+            if self._is_plan_mode(state):
+                allowed_plan = not SHELL_META.search(cmd_str) and any(
+                    cmd_str == p or cmd_str.startswith(p + " ") for p in _PLAN_SAFE_COMMANDS
+                )
+                if not allowed_plan:
+                    return ToolResult(
+                        name=name,
+                        ok=False,
+                        output=f"Режим /plan (read-only): команда '{cmd_str}' недоступна.",
+                    )
             ok, out = ExecutionRunner.run_streaming(
-                str(args.get("command", "")),
+                cmd_str,
                 self.root,
                 on_line=lambda line: self._emit("cmd_line", line),
                 timeout=self.config.project.command_timeout,
@@ -931,7 +1361,7 @@ class AgentLoop:
                 try:
                     resp = self.router.chat_stream(
                         st.messages,
-                        tools=TOOL_SCHEMAS,
+                        tools=self._active_tool_schemas(st),
                         on_token=_token_hook if token_cb is not None else None,
                         on_thinking=_thinking_hook if thinking_cb is not None else None,
                         cancel_event=cancel_event,
@@ -975,41 +1405,9 @@ class AgentLoop:
                 loop_stop_msg: Optional[str] = None
                 pending_tcs = list(resp.tool_calls)
                 completed_tcs = 0
-                for tc in resp.tool_calls:
-                    if cancel_event is not None and cancel_event.is_set():
-                        raise TaskCancelled("Задача остановлена пользователем.")
-                    self._emit("tool_call", self._format_tool_call(tc))
 
-                    skipped_by_user = False
-                    if (
-                        self.confirm_edits
-                        and not task_allow_all_edits
-                        and tc.name in ("write_file", "apply_patch", "delete_file", "move_file")
-                        and self.edit_confirm_fn is not None
-                    ):
-                        need_ask, summary, diff_preview = self._preview_edit(tc)
-                        if need_ask:
-                            choice = self.edit_confirm_fn(summary, diff_preview)
-                            if choice == "allow_all":
-                                task_allow_all_edits = True
-                            elif choice == "skip":
-                                skipped_by_user = True
-
-                    if skipped_by_user:
-                        result = ToolResult(
-                            name=tc.name,
-                            ok=False,
-                            output="Правка пропущена пользователем (--confirm-edits).",
-                        )
-                    else:
-                        if first_task_cp is not None and tc.name in ("write_file", "apply_patch", "delete_file", "move_file"):
-                            args_dict = tc.arguments if isinstance(tc.arguments, dict) else {}
-                            for pkey in ("path", "to"):
-                                if args_dict.get(pkey):
-                                    target_pre = resolve_inside(self.root, str(args_dict.get(pkey, "")))
-                                    if target_pre is not None:
-                                        SafetyManager.add_file_to_checkpoint(self.root, first_task_cp, target_pre)
-                        result = self.dispatch_tool(tc, state=st, step_idx=step_idx)
+                def _record_tool_result(tc: ToolCall, result: ToolResult) -> None:
+                    nonlocal first_task_cp, completed_tcs, loop_stop_msg
                     if first_task_cp is None:
                         for cp in SafetyManager.list_checkpoints(self.root):
                             if cp["id"] not in baseline_cps:
@@ -1040,7 +1438,7 @@ class AgentLoop:
                         else:
                             break
 
-                    if tc.name == "apply_patch":
+                    if tc.name in ("apply_patch", "replace_symbol"):
                         p_key = str((tc.arguments or {}).get("path", ""))
                         if not result.ok:
                             patch_fail_streak[p_key] = patch_fail_streak.get(p_key, 0) + 1
@@ -1069,6 +1467,77 @@ class AgentLoop:
                         content=tool_out,
                     ))
                     completed_tcs += 1
+
+                idx_tc = 0
+                while idx_tc < len(resp.tool_calls):
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise TaskCancelled("Задача остановлена пользователем.")
+                    tc = resp.tool_calls[idx_tc]
+                    if tc.name in _READ_ONLY_TOOLS:
+                        batch_end = idx_tc + 1
+                        while batch_end < len(resp.tool_calls) and resp.tool_calls[batch_end].name in _READ_ONLY_TOOLS:
+                            batch_end += 1
+                        batch = resp.tool_calls[idx_tc:batch_end]
+                        for btc in batch:
+                            self._emit("tool_call", self._format_tool_call(btc))
+                        if len(batch) > 1 and (cancel_event is None or not cancel_event.is_set()):
+                            with ThreadPoolExecutor(max_workers=min(6, len(batch))) as pool:
+                                futures = []
+                                for btc in batch:
+                                    if cancel_event is not None and cancel_event.is_set():
+                                        break
+                                    futures.append((btc, pool.submit(self.dispatch_tool, btc, state=st, step_idx=step_idx)))
+                                for btc, f in futures:
+                                    res = f.result()
+                                    _record_tool_result(btc, res)
+                                    idx_tc += 1
+                                    if cancel_event is not None and cancel_event.is_set():
+                                        break
+                        else:
+                            res = self.dispatch_tool(batch[0], state=st, step_idx=step_idx)
+                            _record_tool_result(batch[0], res)
+                            idx_tc += 1
+                    else:
+                        self._emit("tool_call", self._format_tool_call(tc))
+                        skipped_by_user = False
+                        if (
+                            self.confirm_edits
+                            and not task_allow_all_edits
+                            and not self._is_plan_mode(st)
+                            and tc.name in _WRITE_TOOLS
+                            and self.edit_confirm_fn is not None
+                        ):
+                            need_ask, summary, diff_preview = self._preview_edit(tc)
+                            if need_ask:
+                                choice = self.edit_confirm_fn(summary, diff_preview)
+                                if choice == "allow_all":
+                                    task_allow_all_edits = True
+                                elif choice == "skip":
+                                    skipped_by_user = True
+                        if skipped_by_user:
+                            result = ToolResult(
+                                name=tc.name,
+                                ok=False,
+                                output="Правка пропущена пользователем (--confirm-edits).",
+                            )
+                        else:
+                            if (
+                                first_task_cp is not None
+                                and not self._is_plan_mode(st)
+                                and tc.name in _WRITE_TOOLS
+                            ):
+                                args_dict = tc.arguments if isinstance(tc.arguments, dict) else {}
+                                for pkey in ("path", "to"):
+                                    if args_dict.get(pkey):
+                                        target_pre = resolve_inside(self.root, str(args_dict.get(pkey, "")))
+                                        if target_pre is not None:
+                                            SafetyManager.add_file_to_checkpoint(self.root, first_task_cp, target_pre)
+                            result = self.dispatch_tool(tc, state=st, step_idx=step_idx)
+                        _record_tool_result(tc, result)
+                        idx_tc += 1
+
+                if loop_stop_msg is None and st.plan_items:
+                    self.refresh_system_prompt(st)
 
                 pending_tcs = []
                 completed_tcs = 0

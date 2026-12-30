@@ -62,6 +62,8 @@ CONFIG_FILE_CANDIDATES: Tuple[str, ...] = (
 )
 MODEL_SELECTION_MODES: Tuple[str, ...] = ("auto", "primary", "fast", "manual")
 PROMPT_MODES: Tuple[str, ...] = ("default", "custom")
+THINKING_LEVELS: Tuple[str, ...] = ("auto", "off", "low", "medium", "high")
+REPO_RULE_FILES: Tuple[str, ...] = ("VAZIR.md", "AGENTS.md")
 
 DEFAULT_CLI_SYSTEM_PROMPT = (
     "You are vazir, an autonomous coding agent operating inside a local repository via CLI/TUI. "
@@ -94,6 +96,8 @@ class ModelConfig:
     enabled: bool = True
     priority: int = 100
     discovered: bool = False
+    context_window: Optional[int] = None
+    thinking_level: Optional[str] = None
 
     def resolve_api_key(self) -> Optional[str]:
         if not self.api_key_env:
@@ -276,6 +280,7 @@ def default_models() -> List[ModelConfig]:
             base_url=ollama_url,
             tier="fast",
             priority=90,
+            context_window=32_000,
         ),
     ]
 
@@ -325,6 +330,7 @@ def merge_ollama_models(cfg: VazirConfig, discovered: List[str], *, base_url: Op
             tier=tier,
             priority=85,
             discovered=True,
+            context_window=32_000,
         ))
         existing_ollama.add(tag)
         existing_names.add(cand_name)
@@ -338,6 +344,7 @@ class VazirConfig:
     selection_mode: str = "auto"  # "auto" | "primary" | "fast" | "manual"
     active_model: Optional[str] = None
     allow_fallback: bool = True
+    thinking_level: str = "auto"  # "auto" | "off" | "low" | "medium" | "high"
     budget: BudgetConfig = field(default_factory=BudgetConfig)
     project: ProjectConfig = field(default_factory=ProjectConfig)
     ui: UIConfig = field(default_factory=UIConfig)
@@ -383,6 +390,10 @@ def _model_to_dict(m: ModelConfig) -> Dict[str, Any]:
         data["api_key_env"] = m.api_key_env
     if m.base_url is not None:
         data["base_url"] = m.base_url
+    if m.context_window is not None:
+        data["context_window"] = m.context_window
+    if m.thinking_level is not None:
+        data["thinking_level"] = m.thinking_level
     return data
 
 
@@ -394,6 +405,7 @@ def save_models_config(cfg: VazirConfig, target_dir: Optional[Path] = None) -> P
         "selection_mode": cfg.selection_mode,
         "active_model": cfg.active_model,
         "allow_fallback": cfg.allow_fallback,
+        "thinking_level": cfg.thinking_level,
         "models": [
             _model_to_dict(m)
             for m in cfg.models
@@ -506,11 +518,19 @@ def _apply_models_dict(cfg: VazirConfig, raw: Dict[str, Any]) -> None:
         cfg.active_model = str(val) if val else None
     if "allow_fallback" in raw:
         cfg.allow_fallback = bool(raw["allow_fallback"])
+    if "thinking_level" in raw:
+        tl = str(raw["thinking_level"]).lower()
+        if tl in THINKING_LEVELS:
+            cfg.thinking_level = tl
     if isinstance(raw.get("models"), list):
         parsed: List[ModelConfig] = []
         for item in raw["models"]:
             if not isinstance(item, dict) or not {"name", "provider", "model"} <= item.keys():
                 continue
+            ctx_raw = item.get("context_window")
+            ctx_val = max(1024, int(ctx_raw)) if ctx_raw is not None else None
+            tl_raw = item.get("thinking_level")
+            tl_val = str(tl_raw).lower() if (tl_raw is not None and str(tl_raw).lower() in THINKING_LEVELS) else None
             parsed.append(ModelConfig(
                 name=str(item["name"]),
                 provider=str(item["provider"]).lower(),
@@ -525,6 +545,8 @@ def _apply_models_dict(cfg: VazirConfig, raw: Dict[str, Any]) -> None:
                 tier=str(item.get("tier", "primary")).lower(),
                 enabled=bool(item.get("enabled", True)),
                 priority=int(item.get("priority", 100)),
+                context_window=ctx_val,
+                thinking_level=tl_val,
             ))
         if parsed:
             cfg.models = parsed

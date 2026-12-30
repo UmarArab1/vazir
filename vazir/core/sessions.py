@@ -31,6 +31,9 @@ class SessionRecord:
     selection_mode: str = "auto"
     active_model: Optional[str] = None
     prompt_mode: str = "default"
+    thinking_level: str = "auto"
+    plan_mode: bool = False
+    plan_items: List[Dict[str, str]] = field(default_factory=list)
 
 
 class SessionManager:
@@ -90,6 +93,9 @@ class SessionManager:
             "selection_mode": rec.selection_mode,
             "active_model": rec.active_model,
             "prompt_mode": rec.prompt_mode,
+            "thinking_level": rec.thinking_level,
+            "plan_mode": rec.plan_mode,
+            "plan_items": rec.plan_items,
         }
         path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding='utf-8')
         return path
@@ -120,6 +126,9 @@ class SessionManager:
             selection_mode=str(raw.get("selection_mode", "auto")),
             active_model=raw.get("active_model"),
             prompt_mode=str(raw.get("prompt_mode", "default")),
+            thinking_level=str(raw.get("thinking_level", "auto")),
+            plan_mode=bool(raw.get("plan_mode", False)),
+            plan_items=list(raw.get("plan_items") or []),
         )
 
     def list_sessions(self) -> List[SessionRecord]:

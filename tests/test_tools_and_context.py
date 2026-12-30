@@ -304,6 +304,84 @@ def test_patch_no_checkpoint_on_fail_read_pagination_rust_lifetimes_and_cancel(t
     assert "тайм-аут" in status_lsp
 
 
+def test_new_tools_repo_rules_fuzzy_patch_replace_symbol_and_lsp_semantic(tmp_path: Path):
+    from vazir.context.mapper import GitDetector
+    from vazir.context.notes import repo_rules_block
+    from vazir.tools.fs import read_files, replace_symbol
+
+    # Read-only правила репозитория AGENTS.md / VAZIR.md
+    (tmp_path / "AGENTS.md").write_text("Always keep diffs minimal.\n", encoding="utf-8")
+    (tmp_path / "VAZIR.md").write_text("Use pytest.\n", encoding="utf-8")
+    rules = repo_rules_block(tmp_path)
+    assert "REPOSITORY RULES (VAZIR.md, read-only):" in rules
+    assert "REPOSITORY RULES (AGENTS.md, read-only):" in rules
+    assert "Always keep diffs minimal." in rules
+
+    # Пакетное чтение read_files
+    (tmp_path / "a.py").write_text("line1\nline2\n", encoding="utf-8")
+    (tmp_path / "b.py").write_text("def foo():\n    return 1\n", encoding="utf-8")
+    ok_rf, out_rf = read_files(tmp_path, [{"path": "a.py", "start_line": 2, "end_line": 2}, {"path": "b.py"}])
+    assert ok_rf and "line2" in out_rf and "def foo():" in out_rf
+
+    # grep игнорирует ignore_files (lock-файлы)
+    (tmp_path / "package-lock.json").write_text("UNIQUE_NEEDLE_123\n", encoding="utf-8")
+    ok_gr, hits_gr = grep(tmp_path, "UNIQUE_NEEDLE_123", ignore_files={"package-lock.json"})
+    assert ok_gr and "не найдено" in hits_gr
+
+    # difflib подсказка при неудачном apply_patch
+    target = tmp_path / "sample.py"
+    target.write_text("def calculate_total(price, tax):\n    return price + tax\n", encoding="utf-8")
+    ok_bad, msg_bad = apply_patch(target, "def calculate_totl(price, tax):\n    return price - tax", "pass")
+    assert not ok_bad
+    assert "Ближайшие похожие фрагменты" in msg_bad
+    assert "calculate_total" in msg_bad
+
+    # replace_symbol по имени функции и метода класса (с валидацией синтаксиса)
+    mod = tmp_path / "svc.py"
+    mod.write_text(
+        "class Calc:\n"
+        "    def add(self, a, b):\n"
+        "        return a + b\n"
+        "\n"
+        "def ping():\n"
+        "    return 'pong'\n",
+        encoding="utf-8",
+    )
+    ok_sym_bad, msg_sym_bad = replace_symbol(tmp_path, "svc.py", "ping", "def ping(:\n    pass")
+    assert not ok_sym_bad and "SyntaxError" in msg_sym_bad
+    ok_sym, _ = replace_symbol(tmp_path, "svc.py", "Calc.add", "def add(self, a, b):\n    return a + b + 1")
+    assert ok_sym and "a + b + 1" in mod.read_text(encoding="utf-8")
+
+    # GitDetector блокирует выход за пределы проекта
+    ok_gd, msg_gd = GitDetector.get_diff(tmp_path, path="../outside.txt")
+    assert not ok_gd and "Заблокировано" in msg_gd
+
+    # LSPManager.get_symbols fallback через Python AST + definition/references с мок-клиентом
+    lsp = LSPManager(tmp_path)
+    lsp.resolve_server = lambda p: None  # type: ignore[method-assign]
+    ok_gs, syms = lsp.get_symbols("svc.py")
+    assert ok_gs and "class Calc" in syms and "def add" in syms and "def ping" in syms
+
+    class _FakeSemanticClient:
+        command = ["pyright-langserver", "--stdio"]
+
+        def find_definition(self, file_path, language_id, line, column):
+            return [{"uri": (tmp_path / "svc.py").resolve().as_uri(), "range": {"start": {"line": 1, "character": 4}}}]
+
+        def find_references(self, file_path, language_id, line, column):
+            return [{"uri": (tmp_path / "a.py").resolve().as_uri(), "range": {"start": {"line": 0, "character": 0}}}]
+
+        def stop(self):
+            pass
+
+    lsp.resolve_server = lambda p: ("python", ["pyright-langserver", "--stdio"])  # type: ignore[method-assign]
+    lsp._clients["python"] = _FakeSemanticClient()  # type: ignore[assignment]
+    ok_def, out_def = lsp.find_definition("svc.py", 2, 5)
+    ok_ref, out_ref = lsp.find_references("svc.py", 2, 5)
+    assert ok_def and "svc.py:2:5" in out_def
+    assert ok_ref and "a.py:1:1" in out_ref
+
+
 def test_runner_confirm_fn_lsp_and_ui(tmp_path: Path, capsys):
     assert ExecutionRunner.is_trusted("pytest -q")
     assert not ExecutionRunner.is_trusted("pytest; rm -rf /")

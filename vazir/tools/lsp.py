@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import queue
 import shutil
 import subprocess
 import threading
 import time
+import urllib.parse
+import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -205,9 +208,7 @@ class LSPClient:
                 return msg
         return None
 
-    def check_file(self, file_path: Path, language_id: str, max_messages: int = 200) -> List[LSPDiagnostic]:
-        """Открывает или обновляет файл в LSP-сервере и ждёт publishDiagnostics."""
-        self._last_timed_out = False
+    def _ensure_document_open(self, file_path: Path, language_id: str) -> str:
         self.start()
         uri = file_path.resolve().as_uri()
         text = file_path.read_text(encoding='utf-8', errors='replace')
@@ -228,6 +229,12 @@ class LSPClient:
                 "textDocument": {"uri": uri, "version": ver},
                 "contentChanges": [{"text": text}],
             })
+        return uri
+
+    def check_file(self, file_path: Path, language_id: str, max_messages: int = 200) -> List[LSPDiagnostic]:
+        """Открывает или обновляет файл в LSP-сервере и ждёт publishDiagnostics."""
+        self._last_timed_out = False
+        uri = self._ensure_document_open(file_path, language_id)
 
         rel = file_path.resolve().relative_to(self.root).as_posix()
         deadline = time.monotonic() + max(0.05, self.timeout)
@@ -253,7 +260,72 @@ class LSPClient:
                     )
                     for d in params.get("diagnostics", [])
                 ]
+        self._last_timed_out = True
         return []
+
+    def get_symbols(self, file_path: Path, language_id: str) -> List[Dict[str, Any]]:
+        uri = self._ensure_document_open(file_path, language_id)
+        resp = self._request("textDocument/documentSymbol", {"textDocument": {"uri": uri}})
+        result = resp.get("result") if isinstance(resp, dict) else None
+        return result if isinstance(result, list) else []
+
+    def find_definition(self, file_path: Path, language_id: str, line: int, column: int) -> List[Dict[str, Any]]:
+        uri = self._ensure_document_open(file_path, language_id)
+        resp = self._request("textDocument/definition", {
+            "textDocument": {"uri": uri},
+            "position": {"line": max(0, line - 1), "character": max(0, column - 1)},
+        })
+        result = resp.get("result") if isinstance(resp, dict) else None
+        if isinstance(result, dict):
+            return [result]
+        return result if isinstance(result, list) else []
+
+    def find_references(
+        self,
+        file_path: Path,
+        language_id: str,
+        line: int,
+        column: int,
+        *,
+        include_declaration: bool = True,
+    ) -> List[Dict[str, Any]]:
+        uri = self._ensure_document_open(file_path, language_id)
+        resp = self._request("textDocument/references", {
+            "textDocument": {"uri": uri},
+            "position": {"line": max(0, line - 1), "character": max(0, column - 1)},
+            "context": {"includeDeclaration": include_declaration},
+        })
+        result = resp.get("result") if isinstance(resp, dict) else None
+        return result if isinstance(result, list) else []
+
+
+_SYMBOL_KINDS: Dict[int, str] = {
+    2: "module", 5: "class", 6: "method", 12: "function", 13: "var", 14: "const", 23: "struct",
+}
+
+
+def _format_python_symbols_ast(file_path: Path) -> Tuple[bool, str]:
+    try:
+        src = file_path.read_text(encoding='utf-8', errors='replace')
+        tree = ast.parse(src)
+    except (OSError, SyntaxError) as e:
+        return False, f"Ошибка разбора {file_path.name}: {e}"
+    lines: List[str] = []
+
+    def _walk(nodes: List[ast.stmt], indent: int = 0) -> None:
+        pad = "  " * indent
+        for node in nodes:
+            if isinstance(node, ast.ClassDef):
+                end = getattr(node, "end_lineno", node.lineno) or node.lineno
+                lines.append(f"{pad}class {node.name}  [L{node.lineno}-{end}]")
+                _walk(node.body, indent + 1)
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                end = getattr(node, "end_lineno", node.lineno) or node.lineno
+                kind = "async def" if isinstance(node, ast.AsyncFunctionDef) else "def"
+                lines.append(f"{pad}{kind} {node.name}  [L{node.lineno}-{end}]")
+
+    _walk(tree.body)
+    return True, "\n".join(lines) if lines else "Символов не найдено."
 
 
 class LSPManager:
@@ -268,6 +340,110 @@ class LSPManager:
         for client in self._clients.values():
             client.stop()
         self._clients.clear()
+
+    def _uri_to_rel(self, uri: str) -> str:
+        parsed = urllib.parse.urlparse(uri)
+        if parsed.scheme != "file":
+            return uri
+        raw_path = urllib.request.url2pathname(urllib.parse.unquote(parsed.path))
+        try:
+            p = Path(raw_path).resolve()
+            return p.relative_to(self.root).as_posix()
+        except (OSError, ValueError):
+            return raw_path
+
+    def _get_client_for(self, rel: str) -> Tuple[Optional[Path], Optional[str], Optional[LSPClient], str]:
+        target = resolve_inside(self.root, rel)
+        if target is None or not target.is_file():
+            return None, None, None, f"Файл недоступен: {rel}"
+        resolved = self.resolve_server(target)
+        if resolved is None:
+            return target, None, None, f"LSP-сервер для {target.suffix or 'файла'} не установлен."
+        language_id, cmd = resolved
+        client = self._clients.get(language_id)
+        if client is None or client.command != cmd:
+            if client is not None:
+                client.stop()
+            client = LSPClient(cmd, self.root, timeout=self.timeout)
+            self._clients[language_id] = client
+        return target, language_id, client, ""
+
+    def _format_locations(self, locs: List[Dict[str, Any]]) -> str:
+        if not locs:
+            return "Совпадений не найдено."
+        lines: List[str] = []
+        for item in locs[:100]:
+            uri = str(item.get("uri") or item.get("targetUri") or "")
+            rng = item.get("range") or item.get("targetSelectionRange") or item.get("targetRange") or {}
+            start = rng.get("start") or {}
+            ln = int(start.get("line", 0)) + 1
+            col = int(start.get("character", 0)) + 1
+            lines.append(f"{self._uri_to_rel(uri)}:{ln}:{col}")
+        if len(locs) > 100:
+            lines.append(f"... (показаны первые 100 из {len(locs)})")
+        return "\n".join(lines)
+
+    def get_symbols(self, rel: str) -> Tuple[bool, str]:
+        target, language_id, client, err = self._get_client_for(rel)
+        if target is None:
+            return False, err
+        if client is None or language_id is None:
+            if target.suffix.lower() == ".py":
+                return _format_python_symbols_ast(target)
+            return False, err
+        try:
+            raw_syms = client.get_symbols(target, language_id)
+        except (OSError, ValueError, json.JSONDecodeError) as e:
+            client.stop()
+            self._clients.pop(language_id, None)
+            if target.suffix.lower() == ".py":
+                return _format_python_symbols_ast(target)
+            return False, f"Ошибка LSP get_symbols: {e}"
+        if not raw_syms and target.suffix.lower() == ".py":
+            return _format_python_symbols_ast(target)
+        if not raw_syms:
+            return True, "Символов не найдено."
+        lines: List[str] = []
+
+        def _fmt(items: List[Dict[str, Any]], indent: int = 0) -> None:
+            pad = "  " * indent
+            for sym in items:
+                name = str(sym.get("name", ""))
+                kind = _SYMBOL_KINDS.get(int(sym.get("kind", 0)), "sym")
+                rng = sym.get("range") or (sym.get("location") or {}).get("range") or {}
+                s_ln = int((rng.get("start") or {}).get("line", 0)) + 1
+                e_ln = int((rng.get("end") or {}).get("line", 0)) + 1
+                lines.append(f"{pad}{kind} {name}  [L{s_ln}-{e_ln}]")
+                children = sym.get("children")
+                if isinstance(children, list) and children:
+                    _fmt(children, indent + 1)
+
+        _fmt(raw_syms)
+        return True, "\n".join(lines)
+
+    def find_definition(self, rel: str, line: int, column: int = 1) -> Tuple[bool, str]:
+        target, language_id, client, err = self._get_client_for(rel)
+        if target is None or client is None or language_id is None:
+            return False, err
+        try:
+            locs = client.find_definition(target, language_id, line, column)
+        except (OSError, ValueError, json.JSONDecodeError) as e:
+            client.stop()
+            self._clients.pop(language_id, None)
+            return False, f"Ошибка LSP find_definition: {e}"
+        return True, self._format_locations(locs)
+
+    def find_references(self, rel: str, line: int, column: int = 1) -> Tuple[bool, str]:
+        target, language_id, client, err = self._get_client_for(rel)
+        if target is None or client is None or language_id is None:
+            return False, err
+        try:
+            locs = client.find_references(target, language_id, line, column)
+        except (OSError, ValueError, json.JSONDecodeError) as e:
+            client.stop()
+            self._clients.pop(language_id, None)
+            return False, f"Ошибка LSP find_references: {e}"
+        return True, self._format_locations(locs)
 
     @staticmethod
     def available_servers() -> Dict[str, List[str]]:

@@ -62,6 +62,9 @@ VAZIR_MINI_LOGO = (
 
 _REPL_COMMAND_ITEMS: Tuple[Tuple[str, str], ...] = (
     ("/help", "Список всех доступных команд"),
+    ("/plan", "Режим только чтения / планирования (on/off)"),
+    ("/think", "Глубина рассуждений (auto/off/low/medium/high)"),
+    ("/compact", "Сжать историю диалога через fast-модель"),
     ("/map", "Карта кодовых файлов проекта"),
     ("/tree", "Дерево всех файлов проекта"),
     ("/changed", "Список изменённых файлов в git"),
@@ -132,6 +135,8 @@ class VazirUI:
         model_name: str = "",
         selection_mode: str = "auto",
         confirm_edits: bool = False,
+        plan_mode: bool = False,
+        thinking_level: str = "auto",
         prompt_mode: str = "default",
         session_count: int = 0,
         root: Optional[Path] = None,
@@ -145,6 +150,8 @@ class VazirUI:
             "model_name": model_name,
             "selection_mode": selection_mode,
             "confirm_edits": confirm_edits,
+            "plan_mode": plan_mode,
+            "thinking_level": thinking_level,
             "prompt_mode": prompt_mode,
             "session_count": session_count,
         }
@@ -351,6 +358,8 @@ class VazirUI:
             model_name = str(ctx.get("model_name", "")) or "auto"
             selection_mode = str(ctx.get("selection_mode", "auto"))
             confirm_edits = bool(ctx.get("confirm_edits", False))
+            plan_mode = bool(ctx.get("plan_mode", False))
+            thinking_level = str(ctx.get("thinking_level", "auto"))
             prompt_mode = str(ctx.get("prompt_mode", "default"))
             session_count = int(ctx.get("session_count", 0))
 
@@ -358,9 +367,13 @@ class VazirUI:
             sess_label = f"{session_title[:24]} ({session_id[-6:]})" if session_id else f"новая · всего {session_count}"
             status = Text()
             status.append("─ ", style="bright_black")
+            if plan_mode:
+                status.append("[PLAN] ", style="bold yellow")
             status.append(project_name, style="bold")
             status.append(" · ", style="dim")
             status.append(f"{model_name} ({selection_mode})", style="cyan")
+            if thinking_level != "auto":
+                status.append(f" · think:{thinking_level}", style="magenta")
             status.append(" · ", style="dim")
             status.append(sess_label, style="dim")
             status.append(f" · промпт: {p_label}", style="dim")
@@ -406,6 +419,46 @@ class VazirUI:
         except (EOFError, KeyboardInterrupt):
             return False
         return choice.strip().lower() in ("y", "yes", "д", "да")
+
+    def ask_user(self, question: str, options: List[str]) -> str:
+        """Задаёт пользователю уточняющий вопрос с опциональным списком вариантов."""
+        self.stop_thinking()
+        self.end_thinking_stream()
+        if self._streaming:
+            self.end_stream()
+        if self.console is not None:
+            body = Text(question, style="bold")
+            if options:
+                body.append("\n")
+                for idx, opt in enumerate(options, 1):
+                    body.append(f"\n  {idx}. {opt}", style="cyan")
+            self.console.print()
+            self.console.print(
+                Panel(
+                    body,
+                    title="? Вопрос от агента",
+                    title_align="left",
+                    border_style="cyan",
+                    box=box.ROUNDED,
+                    padding=(0, 1),
+                )
+            )
+        else:
+            print(f"\n? {question}")
+            for idx, opt in enumerate(options, 1):
+                print(f"  {idx}. {opt}")
+        try:
+            if self.console is not None:
+                ans = self.console.input("[bold cyan]Ответ: [/bold cyan]").strip()
+            else:
+                ans = input("Ответ: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            return ""
+        if options and ans.isdigit():
+            num = int(ans)
+            if 1 <= num <= len(options):
+                return options[num - 1]
+        return ans
 
     def confirm_edit(self, summary: str, diff_text: str) -> str:
         """Запрашивает подтверждение правки файла: 'allow' | 'skip' | 'allow_all'."""
@@ -643,6 +696,21 @@ class VazirUI:
             self.end_stream()
         if kind == "diff":
             self.show_diff(message)
+            return
+        if kind == "plan" and message.strip():
+            if self.console is not None:
+                self.console.print(
+                    Panel(
+                        Text(message),
+                        title="План задачи",
+                        title_align="left",
+                        border_style="cyan",
+                        box=box.ROUNDED,
+                        padding=(0, 1),
+                    )
+                )
+            else:
+                print(f"[План]\n{message}")
             return
         if kind == "cmd_line":
             if self.console is not None:

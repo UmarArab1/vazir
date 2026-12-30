@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import ast
 import difflib
 import os
 import re
 import shutil
 from pathlib import Path
-from typing import Callable, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from vazir.context.mapper import collect_files, match_glob
 from vazir.core.config import DEFAULT_IGNORE_DIRS, MAX_CHECKPOINTS, MAX_TEXT_BYTES
@@ -223,6 +224,52 @@ def _snippet_around(text: str, start_line_0: int, span_lines: int, pad: int = 3)
     return "\n".join(f"{idx + 1:>{width}} | {lines[idx]}" for idx in range(lo, hi))
 
 
+def _closest_snippet_hint(content: str, search: str, *, max_hits: int = 2) -> str:
+    """Находит наиболее похожие фрагменты файла через difflib, чтобы агент поправил search за 1 шаг."""
+    lines = content.split('\n')
+    search_lines = [l.strip() for l in search.split('\n') if l.strip()]
+    if not lines or not search_lines:
+        return ""
+    needle = "\n".join(search_lines)
+    win = max(1, len(search.split('\n')))
+    if len(lines) > 2500:
+        # На очень больших файлах сужаем поиск по первой непустой строке.
+        first = search_lines[0]
+        scored_starts = sorted(
+            (
+                (difflib.SequenceMatcher(None, first, l.strip()).ratio(), i)
+                for i, l in enumerate(lines)
+                if l.strip()
+            ),
+            reverse=True,
+        )[:12]
+        candidates = [i for _, i in scored_starts]
+    else:
+        candidates = list(range(max(1, len(lines) - win + 1)))
+
+    scored: List[Tuple[float, int]] = []
+    for i in candidates:
+        chunk = "\n".join(l.strip() for l in lines[i:i + win])
+        if not chunk:
+            continue
+        ratio = difflib.SequenceMatcher(None, needle, chunk).ratio()
+        if ratio >= 0.42:
+            scored.append((ratio, i))
+    if not scored:
+        return ""
+    scored.sort(reverse=True)
+    picked: List[Tuple[float, int]] = []
+    for ratio, start in scored:
+        if all(abs(start - prev) >= win for _, prev in picked):
+            picked.append((ratio, start))
+        if len(picked) >= max_hits:
+            break
+    parts = ["Ближайшие похожие фрагменты в файле:"]
+    for ratio, start in picked:
+        parts.append(f"(схожесть {ratio:.0%})\n{_snippet_around(content, start, win, pad=1)}")
+    return "\n".join(parts)
+
+
 def _patch_in_memory(content: str, search: str, replace: str) -> Tuple[bool, str, str, int, int]:
     raw_search = search.replace('\r\n', '\n')
     raw_replace = replace.replace('\r\n', '\n')
@@ -262,13 +309,9 @@ def _patch_in_memory(content: str, search: str, replace: str) -> Tuple[bool, str
     if len(hits) > 1:
         return False, f"Неоднозначное совпадение: найдено {len(hits)} подходящих мест.", content, 0, 0
     if not hits:
-        return (
-            False,
-            "Блок search не найден в файле. Возможно, реальный код отличается от предположений модели.",
-            content,
-            0,
-            0,
-        )
+        hint = _closest_snippet_hint(content, search)
+        base_msg = "Блок search не найден в файле. Возможно, реальный код отличается от предположений модели."
+        return False, (f"{base_msg}\n\n{hint}" if hint else base_msg), content, 0, 0
 
     start = hits[0]
     anchor = next(i for i, l in enumerate(search_lines) if l.strip())
@@ -460,6 +503,122 @@ def patch_file(
     return apply_patch(target, search, replace, _before_write=_make_cp)
 
 
+def read_files(
+    root: Path,
+    items: List[Dict[str, Any]],
+    *,
+    max_lines_each: int = 400,
+) -> Tuple[bool, str]:
+    """Пакетно читает несколько файлов/диапазонов за один вызов."""
+    if not items:
+        return False, "Список files пуст."
+    blocks: List[str] = []
+    any_ok = False
+    for entry in items[:20]:
+        if not isinstance(entry, dict):
+            blocks.append("[Ошибка: ожидается объект {path, start_line?, end_line?}]")
+            continue
+        rel = str(entry.get("path", ""))
+        try:
+            s = int(entry["start_line"]) if entry.get("start_line") is not None else 1
+            e = int(entry["end_line"]) if entry.get("end_line") is not None else None
+        except (TypeError, ValueError):
+            blocks.append(f"[{rel}: некорректные start_line/end_line]")
+            continue
+        ok, out = read_file(root, rel, s, e, max_lines=max_lines_each)
+        if ok:
+            any_ok = True
+        blocks.append(out if ok else f"[Ошибка чтения {rel}]: {out}")
+    if len(items) > 20:
+        blocks.append(f"... (обработаны первые 20 из {len(items)} файлов)")
+    return any_ok, "\n\n".join(blocks)
+
+
+def _find_python_symbol(tree: ast.Module, symbol: str) -> Optional[ast.AST]:
+    parts = [p.strip() for p in symbol.split(".") if p.strip()]
+    if not parts:
+        return None
+    scope: List[ast.stmt] = tree.body
+    node: Optional[ast.AST] = None
+    for idx, name in enumerate(parts):
+        found: Optional[ast.AST] = None
+        for stmt in scope:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and stmt.name == name:
+                found = stmt
+                break
+        if found is None:
+            return None
+        node = found
+        if idx < len(parts) - 1:
+            if not isinstance(found, ast.ClassDef):
+                return None
+            scope = found.body
+    return node
+
+
+def replace_symbol(
+    root: Path,
+    rel: str,
+    symbol: str,
+    replacement: str,
+    *,
+    checkpoint: bool = True,
+    max_checkpoints: int = MAX_CHECKPOINTS,
+) -> Tuple[bool, str]:
+    """Заменяет Python-функцию, метод (Class.method) или класс по имени через AST."""
+    target = resolve_inside(root, rel)
+    if target is None:
+        return False, f"Заблокировано (вне проекта, секрет или пустой путь): {rel}"
+    if not target.is_file():
+        return False, f"Файл не найден: {rel}"
+    if target.suffix.lower() != ".py":
+        return False, "replace_symbol поддерживает только Python-файлы (.py); для остальных используйте apply_patch."
+    if target.stat().st_size > MAX_TEXT_BYTES:
+        return False, f"Файл больше {MAX_TEXT_BYTES // 1000} KB — правка пропущена."
+    try:
+        content, eol = read_text(target, strict=True)
+    except UnicodeDecodeError:
+        return False, "Файл не в UTF-8 — правка пропущена."
+    try:
+        tree = ast.parse(content)
+    except SyntaxError as e:
+        return False, f"Не удалось распарсить {rel}: SyntaxError на строке {e.lineno}: {e.msg}"
+
+    node = _find_python_symbol(tree, symbol)
+    if node is None:
+        return False, f"Символ '{symbol}' не найден в {rel}."
+    decs = getattr(node, "decorator_list", None) or []
+    start_ln = decs[0].lineno if decs else node.lineno  # type: ignore[attr-defined]
+    end_ln = getattr(node, "end_lineno", start_ln) or start_ln
+    col = getattr(node, "col_offset", 0) or 0
+    lines = content.split("\n")
+
+    rep_norm = replacement.replace("\r\n", "\n")
+    if rep_norm.endswith("\n"):
+        rep_norm = rep_norm[:-1]
+    rep_lines = rep_norm.split("\n")
+    non_empty = [l for l in rep_lines if l.strip()]
+    if col > 0 and non_empty:
+        first_indent = len(_indent_of(non_empty[0]))
+        if first_indent < col:
+            pad = " " * (col - first_indent)
+            rep_lines = [f"{pad}{l}" if l.strip() else "" for l in rep_lines]
+
+    new_content = "\n".join(lines[:start_ln - 1] + rep_lines + lines[end_ln:])
+    try:
+        ast.parse(new_content)
+    except SyntaxError as e:
+        return False, f"После замены '{symbol}' возникает SyntaxError на строке {e.lineno}: {e.msg} — файл не изменён."
+
+    if checkpoint:
+        SafetyManager.create_checkpoint(
+            root, [target], label=f"replace_symbol {rel}:{symbol}", max_checkpoints=max_checkpoints
+        )
+    write_text(target, new_content, eol)
+    snippet = _snippet_around(new_content, start_ln - 1, len(rep_lines))
+    return True, f"Символ '{symbol}' заменён (lines {start_ln}-{end_ln})\n{snippet}"
+
+
 def grep(
     root: Path,
     pattern: str,
@@ -468,6 +627,7 @@ def grep(
     max_matches: int = 100,
     ignore_case: bool = False,
     ignore_dirs: Optional[Set[str]] = None,
+    ignore_files: Optional[Set[str]] = None,
 ) -> Tuple[bool, str]:
     """Ищет регулярное выражение по текстовым файлам проекта с учётом фильтров безопасности."""
     flags = re.IGNORECASE if ignore_case else 0
@@ -483,7 +643,9 @@ def grep(
         if clean_glob.startswith("/") or ".." in clean_glob.split("/"):
             return False, f"Некорректная маска {file_glob}"
 
-    entries, _ = collect_files(root, all_files=True, ignore_dirs=ignored)
+    entries, _ = collect_files(root, all_files=True, ignore_dirs=ignored, ignore_files=ignore_files)
+    if ignore_files:
+        entries = [e for e in entries if e.path.name not in ignore_files]
     if file_glob:
         entries = [e for e in entries if match_glob(e.rel, file_glob)]
 
