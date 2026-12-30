@@ -68,6 +68,28 @@ except ImportError:
 _SPINNER_FRAMES = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
 
 
+def extract_user_prompt_text(raw: str) -> str:
+    """Извлекает исходный запрос пользователя без служебных блоков автоконтекста и @файлов."""
+    text = raw.split("\n\n[ATTACHED FILE:", 1)[0]
+    if "[USER TASK]\n" in text:
+        text = text.split("[USER TASK]\n", 1)[1]
+    elif text.startswith("[AUTO CONTEXT MAP"):
+        lines_after = text.splitlines()
+        idx = 1
+        while idx < len(lines_after):
+            ln = lines_after[idx].strip()
+            if (
+                not ln
+                or ln.startswith(("PROJECT CODE MAP:", "├──", "└──", "│", "..."))
+                or ln.endswith("/")
+            ):
+                idx += 1
+                continue
+            break
+        text = "\n".join(lines_after[idx:])
+    return text.strip()
+
+
 def state_to_session(rec: SessionRecord, state: AgentState, router: ModelRouter, cfg: VazirConfig) -> SessionRecord:
     serialized: List[Dict[str, Any]] = []
     for m in state.messages:
@@ -90,25 +112,9 @@ def state_to_session(rec: SessionRecord, state: AgentState, router: ModelRouter,
 
     first_user = next((m.content for m in state.messages if m.role == "user" and m.content.strip()), "")
     if first_user:
-        title_src = first_user.split("\n\n[ATTACHED FILE:", 1)[0]
-        if "[USER TASK]\n" in title_src:
-            title_src = title_src.split("[USER TASK]\n", 1)[1]
-        elif title_src.startswith("[AUTO CONTEXT MAP"):
-            lines_after = title_src.splitlines()
-            idx = 1
-            while idx < len(lines_after):
-                ln = lines_after[idx].strip()
-                if (
-                    not ln
-                    or ln.startswith(("PROJECT CODE MAP:", "├──", "└──", "│", "..."))
-                    or ln.endswith("/")
-                ):
-                    idx += 1
-                    continue
-                break
-            title_src = "\n".join(lines_after[idx:])
+        title_src = extract_user_prompt_text(first_user)
         first_line = next((ln.strip() for ln in title_src.splitlines() if ln.strip()), "")
-        clean = first_line or title_src.strip()
+        clean = first_line or title_src
         rec.title = (clean[:32] + "...") if len(clean) > 32 else clean
     rec.messages = serialized
     rec.modified_files = list(state.modified_files)
@@ -1000,7 +1006,7 @@ if HAS_TEXTUAL:
                 log.write(Text.assemble(("vazir ", "bold cyan"), (f"v{__version__}", "dim")))
             for m in visible:
                 if m.role == "user":
-                    self._write_user_message(m.content)
+                    self._write_user_message(extract_user_prompt_text(m.content) or m.content)
                 else:
                     self._write_assistant_message(m.content)
 

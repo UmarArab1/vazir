@@ -32,7 +32,13 @@ from vazir.core.sessions import SessionManager, SessionRecord
 from vazir.tools.fs import grep, read_file
 from vazir.tools.lsp import LSPManager
 from vazir.tools.runner import ExecutionRunner
-from vazir.tui import HAS_TEXTUAL, VazirTextualApp, session_to_state, state_to_session
+from vazir.tui import (
+    HAS_TEXTUAL,
+    VazirTextualApp,
+    extract_user_prompt_text,
+    session_to_state,
+    state_to_session,
+)
 from vazir.ui import VazirUI
 
 try:
@@ -84,6 +90,7 @@ _HELP_SECTIONS: List[Tuple[str, List[Tuple[str, str]]]] = [
             ("/sessions", "список сохранённых сессий проекта"),
             ("/new [title]", "создать новую сессию"),
             ("/load [id|№]", "загрузить сессию по ID или номеру (алиас: /session)"),
+            ("/history [all|N]", "показать историю сообщений текущей сессии"),
             ("/confirm-edits [on|off]", "подтверждение каждой правки перед записью"),
             ("/doctor", "диагностика конфигов, ключей, Ollama и LSP"),
             ("/cost", "статистика шагов, токенов и стоимости сессии"),
@@ -167,6 +174,43 @@ def _show_help(ui: VazirUI) -> None:
         )
     else:
         ui.show_info(INTERACTIVE_HELP)
+
+
+def _show_session_history(ui: VazirUI, state: Optional[AgentState], *, limit: Optional[int] = None) -> None:
+    if state is None:
+        ui.show_info("История сессии пуста.")
+        return
+    turns: List[Tuple[str, str]] = []
+    for m in state.messages:
+        if m.role == "user":
+            txt = extract_user_prompt_text(m.content)
+            if not txt or txt.startswith("Verification failed."):
+                continue
+            turns.append(("user", txt))
+        elif m.role == "assistant":
+            if m.content.strip():
+                turns.append(("assistant", m.content.strip()))
+            elif m.tool_calls:
+                calls = ", ".join(tc.name for tc in m.tool_calls)
+                turns.append(("tools", f"[вызов инструментов: {calls}]"))
+    if not turns:
+        ui.show_info("История сообщений сессии пуста.")
+        return
+    total = len(turns)
+    shown = turns[-limit:] if (limit is not None and total > limit) else turns
+    if limit is not None and total > limit:
+        ui.show_info(f"... показаны последние {len(shown)} из {total} сообщений (/history all — показать все)")
+    for kind, text in shown:
+        if kind == "user":
+            if _HAS_RICH and ui.console is not None:
+                ui.console.print()
+                ui.console.print(Text(f"▸ Вы: {text}", style="bold cyan"))
+            else:
+                ui.show_info(f"\n▸ Вы: {text}")
+        elif kind == "tools":
+            ui.show_info(f"  {text}")
+        else:
+            ui.show_answer(text, already_streamed=False)
 
 
 def _show_models_status(ui: VazirUI, router: ModelRouter) -> List[dict]:
@@ -546,9 +590,17 @@ def _handle_slash_command(
             state.total_output_tokens = loaded.total_output_tokens
             state.total_steps = loaded.total_steps
             loop.refresh_system_prompt(state)
+        if rec.title.endswith("/") and state is not None:
+            first_u = next((m.content for m in state.messages if m.role == "user" and m.content.strip()), "")
+            cleaned = extract_user_prompt_text(first_u)
+            first_ln = next((ln.strip() for ln in cleaned.splitlines() if ln.strip()), "")
+            if first_ln:
+                rec.title = (first_ln[:32] + "...") if len(first_ln) > 32 else first_ln
+                mgr.save(rec)
         if session_ref is not None:
             session_ref["record"] = rec
         ui.show_info(f"Загружена сессия {rec.id}: {rec.title}")
+        _show_session_history(ui, state, limit=8)
     elif cmd == "/cost":
         steps_count = state.total_steps or len(state.steps) if state is not None else 0
         if state is None or (

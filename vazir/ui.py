@@ -59,8 +59,8 @@ VAZIR_MINI_LOGO = (
 _REPL_COMMANDS: tuple[str, ...] = (
     "/help", "/map", "/tree", "/changed", "/read", "/grep", "/notes", "/note",
     "/lsp", "/undo", "/checkpoints", "/rewind", "/exec", "/models", "/model",
-    "/mode", "/prompt", "/sessions", "/new", "/load", "/confirm-edits",
-    "/doctor", "/cost", "/clear", "/config", "/exit", "/quit",
+    "/mode", "/prompt", "/sessions", "/session", "/new", "/load", "/history",
+    "/confirm-edits", "/doctor", "/cost", "/clear", "/config", "/exit", "/quit",
 )
 
 

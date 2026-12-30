@@ -893,13 +893,18 @@ def test_session_title_ignores_auto_context_map_and_session_alias(tmp_path: Path
 
     from vazir.core.sessions import SessionManager
     mgr = SessionManager(tmp_path)
-    saved = mgr.create_session("Alpha")
-    saved.messages = [{"role": "user", "content": "hi"}]
+    saved = mgr.create_session("vazir/")
+    saved.messages = [
+        {"role": "user", "content": "[AUTO CONTEXT MAP (depth=2)]\n\nvazir/\n\nПочини баг"},
+        {"role": "assistant", "content": "Готово, поправил."},
+    ]
     mgr.save(saved)
     st = AgentState(messages=[LLMMessage(role="system", content="sys")])
     assert _handle_slash_command("/session", tmp_path, cfg, router, lsp, loop, st, ui)
     assert _handle_slash_command("/session 1", tmp_path, cfg, router, lsp, loop, st, ui)
-    assert st.messages[-1].content == "hi"
+    assert st.messages[-1].content == "Готово, поправил."
+    assert mgr.load(saved.id).title == "Почини баг"
+    assert _handle_slash_command("/history all", tmp_path, cfg, router, lsp, loop, st, ui)
 
 
 def test_router_gemini_function_calling_thought_signature_and_stream(monkeypatch):
