@@ -66,9 +66,10 @@ PROMPT_MODES: Tuple[str, ...] = ("default", "custom")
 DEFAULT_CLI_SYSTEM_PROMPT = (
     "You are vazir, an autonomous coding agent operating inside a local repository via CLI/TUI. "
     "Explore first with get_map, find_files, get_skeleton (supports with_deps and returns line ranges), "
-    "grep, and read_file; prefer apply_patch (search/replace, edits array, or start_line/end_line) "
-    "and move_file for targeted changes; verify changes via LSP feedback and run_command (tests/linters) "
-    "before finishing; stay concise."
+    "grep, and read_file; for code analysis, review, or explanation questions without edits, read the relevant "
+    "source files before answering and do not run tests unless asked or after making edits; "
+    "prefer apply_patch (search/replace, edits array, or start_line/end_line) and move_file for targeted changes; "
+    "verify edits via LSP feedback and run_command (tests/linters) before finishing; stay concise."
 )
 
 MAX_CHECKPOINTS = 20
@@ -92,6 +93,7 @@ class ModelConfig:
     tier: str = "primary"
     enabled: bool = True
     priority: int = 100
+    discovered: bool = False
 
     def resolve_api_key(self) -> Optional[str]:
         if not self.api_key_env:
@@ -322,6 +324,7 @@ def merge_ollama_models(cfg: VazirConfig, discovered: List[str], *, base_url: Op
             base_url=url,
             tier=tier,
             priority=85,
+            discovered=True,
         ))
         existing_ollama.add(tag)
         existing_names.add(cand_name)
@@ -391,7 +394,11 @@ def save_models_config(cfg: VazirConfig, target_dir: Optional[Path] = None) -> P
         "selection_mode": cfg.selection_mode,
         "active_model": cfg.active_model,
         "allow_fallback": cfg.allow_fallback,
-        "models": [_model_to_dict(m) for m in cfg.models],
+        "models": [
+            _model_to_dict(m)
+            for m in cfg.models
+            if not m.discovered or m.name == cfg.active_model
+        ],
     }
     path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding='utf-8')
     cfg.config_files["models"] = path
@@ -539,10 +546,10 @@ def _apply_cli_dict(cfg: VazirConfig, raw: Dict[str, Any]) -> None:
     if isinstance(raw.get("budget"), dict):
         b = raw["budget"]
         cfg.budget = BudgetConfig(
-            max_steps=int(b.get("max_steps", cfg.budget.max_steps)),
-            max_cost_usd=float(b.get("max_cost_usd", cfg.budget.max_cost_usd)),
-            max_context_tokens=int(b.get("max_context_tokens", cfg.budget.max_context_tokens)),
-            max_tool_output_chars=int(b.get("max_tool_output_chars", cfg.budget.max_tool_output_chars)),
+            max_steps=max(1, int(b.get("max_steps", cfg.budget.max_steps))),
+            max_cost_usd=max(0.0, float(b.get("max_cost_usd", cfg.budget.max_cost_usd))),
+            max_context_tokens=max(1, int(b.get("max_context_tokens", cfg.budget.max_context_tokens))),
+            max_tool_output_chars=max(1, int(b.get("max_tool_output_chars", cfg.budget.max_tool_output_chars))),
         )
 
     if isinstance(raw.get("project"), dict):

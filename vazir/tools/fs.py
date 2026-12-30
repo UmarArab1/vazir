@@ -7,12 +7,12 @@ import os
 import re
 import shutil
 from pathlib import Path
-from typing import List, Optional, Set, Tuple
+from typing import Callable, List, Optional, Set, Tuple
 
-from vazir.context.mapper import match_glob
+from vazir.context.mapper import collect_files, match_glob
 from vazir.core.config import DEFAULT_IGNORE_DIRS, MAX_CHECKPOINTS, MAX_TEXT_BYTES
 from vazir.core.safety import SafetyManager
-from vazir.core.security import is_allowed, is_secret, resolve_inside
+from vazir.core.security import resolve_inside
 
 
 def read_text(path: Path, strict: bool = False) -> Tuple[str, str]:
@@ -65,6 +65,8 @@ def read_file(
     rel: str,
     start_line: int = 1,
     end_line: Optional[int] = None,
+    *,
+    max_lines: Optional[int] = None,
 ) -> Tuple[bool, str]:
     """Читает файл внутри проекта и возвращает содержимое с номерами строк."""
     target = resolve_inside(root, rel)
@@ -82,6 +84,10 @@ def read_file(
     total = len(lines)
     start = max(1, int(start_line))
     end = total if end_line is None else min(total, int(end_line))
+    paged = False
+    if end_line is None and max_lines is not None and max_lines > 0 and (end - start + 1) > max_lines:
+        end = start + max_lines - 1
+        paged = True
     if start > total:
         return False, f"start_line={start} выходит за пределы файла ({total} строк)."
     if end < start:
@@ -90,7 +96,12 @@ def read_file(
     width = len(str(end))
     numbered = [f"{idx:>{width}} | {lines[idx - 1]}" for idx in range(start, end + 1)]
     header = f"# {target.relative_to(root).as_posix()} (lines {start}-{end} of {total})"
-    return True, "\n".join([header, *numbered])
+    out_lines = [header, *numbered]
+    if paged:
+        out_lines.append(
+            f"# ... (показаны строки {start}-{end} из {total}; укажите start_line/end_line для продолжения)"
+        )
+    return True, "\n".join(out_lines)
 
 
 def write_file(
@@ -213,10 +224,23 @@ def _snippet_around(text: str, start_line_0: int, span_lines: int, pad: int = 3)
 
 
 def _patch_in_memory(content: str, search: str, replace: str) -> Tuple[bool, str, str, int, int]:
-    search = search.replace('\r\n', '\n').strip('\n')
-    replace = replace.replace('\r\n', '\n').strip('\n')
-    if not search.strip():
+    raw_search = search.replace('\r\n', '\n')
+    raw_replace = replace.replace('\r\n', '\n')
+    if not raw_search.strip():
         return False, "Блок search пуст.", content, 0, 0
+
+    raw_count = content.count(raw_search)
+    if raw_count > 1:
+        return False, f"Блок search неоднозначен ({raw_count} точных совпадений). Добавьте контекста.", content, 0, 0
+    if raw_count == 1:
+        idx = content.index(raw_search)
+        start_line = content[:idx].count('\n')
+        new_content = content.replace(raw_search, raw_replace, 1)
+        span = raw_replace.count('\n') + 1 if raw_replace else 0
+        return True, "Патч успешно применен (exact match)", new_content, start_line, span
+
+    search = raw_search.strip('\n')
+    replace = raw_replace.strip('\n')
 
     count = content.count(search)
     if count > 1:
@@ -263,7 +287,13 @@ def _patch_in_memory(content: str, search: str, replace: str) -> Tuple[bool, str
     return True, "Патч успешно применен (smart tabs/indent match)", new_content, start, len(adapted)
 
 
-def apply_patch(target: Path, search: str, replace: str) -> Tuple[bool, str]:
+def apply_patch(
+    target: Path,
+    search: str,
+    replace: str,
+    *,
+    _before_write: Optional[Callable[[], None]] = None,
+) -> Tuple[bool, str]:
     """Применяет патч: сначала точное совпадение, затем умное сопоставление отступов."""
     if not target.is_file():
         return False, f"Файл не найден: {target.name}"
@@ -277,12 +307,19 @@ def apply_patch(target: Path, search: str, replace: str) -> Tuple[bool, str]:
     ok, msg, new_content, start_line, span = _patch_in_memory(content, search, replace)
     if not ok:
         return False, msg
+    if _before_write is not None:
+        _before_write()
     write_text(target, new_content, eol)
     snippet = _snippet_around(new_content, start_line, span)
     return True, f"{msg}\n{snippet}"
 
 
-def apply_patches(target: Path, edits: List[Tuple[str, str]]) -> Tuple[bool, str]:
+def apply_patches(
+    target: Path,
+    edits: List[Tuple[str, str]],
+    *,
+    _before_write: Optional[Callable[[], None]] = None,
+) -> Tuple[bool, str]:
     """Атомарно применяет несколько последовательных правок к одному файлу."""
     if not edits:
         return False, "Список правок edits пуст."
@@ -303,6 +340,8 @@ def apply_patches(target: Path, edits: List[Tuple[str, str]]) -> Tuple[bool, str
             return False, f"Правка #{idx}: {msg}"
         reports.append(f"[{idx}] {msg}\n{_snippet_around(cur, start_line, span)}")
 
+    if _before_write is not None:
+        _before_write()
     write_text(target, cur, eol)
     return True, f"Применено правок: {len(edits)}\n" + "\n---\n".join(reports)
 
@@ -312,13 +351,25 @@ def _edit_lines_in_memory(content: str, start_line: int, end_line: int, replace:
     total = len(lines)
     if start_line < 1 or end_line < start_line or end_line > total:
         return False, f"Некорректный диапазон строк {start_line}-{end_line} (всего строк: {total}).", content, 0
-    rep_norm = replace.replace('\r\n', '\n').strip('\n')
-    rep_lines = rep_norm.split('\n') if rep_norm != "" else []
+    rep_norm = replace.replace('\r\n', '\n')
+    if rep_norm == "":
+        rep_lines: List[str] = []
+    else:
+        if rep_norm.endswith('\n'):
+            rep_norm = rep_norm[:-1]
+        rep_lines = rep_norm.split('\n')
     new_lines = lines[:start_line - 1] + rep_lines + lines[end_line:]
     return True, f"Патч по строкам {start_line}-{end_line} применён (line range)", '\n'.join(new_lines), max(1, len(rep_lines))
 
 
-def edit_lines(target: Path, start_line: int, end_line: int, replace: str) -> Tuple[bool, str]:
+def edit_lines(
+    target: Path,
+    start_line: int,
+    end_line: int,
+    replace: str,
+    *,
+    _before_write: Optional[Callable[[], None]] = None,
+) -> Tuple[bool, str]:
     """Заменяет диапазон строк [start_line..end_line] (1-based inclusive) в файле."""
     if not target.is_file():
         return False, f"Файл не найден: {target.name}"
@@ -332,6 +383,8 @@ def edit_lines(target: Path, start_line: int, end_line: int, replace: str) -> Tu
     ok, msg, new_content, span = _edit_lines_in_memory(content, start_line, end_line, replace)
     if not ok:
         return False, msg
+    if _before_write is not None:
+        _before_write()
     write_text(target, new_content, eol)
     snippet = _snippet_around(new_content, start_line - 1, span)
     return True, f"{msg}\n{snippet}"
@@ -393,15 +446,18 @@ def patch_file(
     target = resolve_inside(root, rel)
     if target is None:
         return False, f"Заблокировано (вне проекта, секрет или пустой путь): {rel}"
-    if checkpoint and target.is_file():
-        SafetyManager.create_checkpoint(
-            root, [target], label=f"patch {rel}", max_checkpoints=max_checkpoints
-        )
+
+    def _make_cp() -> None:
+        if checkpoint and target.is_file():
+            SafetyManager.create_checkpoint(
+                root, [target], label=f"patch {rel}", max_checkpoints=max_checkpoints
+            )
+
     if edits is not None:
-        return apply_patches(target, edits)
+        return apply_patches(target, edits, _before_write=_make_cp)
     if start_line is not None and end_line is not None:
-        return edit_lines(target, start_line, end_line, replace)
-    return apply_patch(target, search, replace)
+        return edit_lines(target, start_line, end_line, replace, _before_write=_make_cp)
+    return apply_patch(target, search, replace, _before_write=_make_cp)
 
 
 def grep(
@@ -421,37 +477,26 @@ def grep(
         return False, f"Некорректное регулярное выражение: {e}"
 
     ignored = DEFAULT_IGNORE_DIRS if ignore_dirs is None else ignore_dirs
-    root_resolved = root.resolve()
 
     if file_glob:
         clean_glob = file_glob.strip().replace("\\", "/")
         if clean_glob.startswith("/") or ".." in clean_glob.split("/"):
             return False, f"Некорректная маска {file_glob}"
 
-    candidates: List[Path] = []
-    for cur, dirs, names in os.walk(root_resolved):
-        dirs[:] = sorted(d for d in dirs if d not in ignored)
-        for name in sorted(names):
-            p = (Path(cur) / name).resolve()
-            if is_secret(p) or not is_allowed(root_resolved, p):
-                continue
-            if file_glob:
-                rel_candidate = p.relative_to(root_resolved).as_posix()
-                if not match_glob(rel_candidate, file_glob):
-                    continue
-            candidates.append(p)
+    entries, _ = collect_files(root, all_files=True, ignore_dirs=ignored)
+    if file_glob:
+        entries = [e for e in entries if match_glob(e.rel, file_glob)]
 
     hits: List[str] = []
     truncated = False
-    for p in candidates:
+    for entry in entries:
         try:
-            text = read_source(p)
+            text = read_source(entry.path)
         except (OSError, ValueError):
             continue
-        rel = p.relative_to(root).as_posix()
         for line_no, line in enumerate(text.splitlines(), 1):
             if regex.search(line):
-                hits.append(f"{rel}:{line_no}: {line}")
+                hits.append(f"{entry.rel}:{line_no}: {line}")
                 if len(hits) >= max_matches:
                     truncated = True
                     break

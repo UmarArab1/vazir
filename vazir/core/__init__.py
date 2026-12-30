@@ -79,3 +79,11 @@ __all__ = [
     "save_prompts_config",
     "user_config_dir",
 ]
+
+
+def __getattr__(name: str):
+    if name in ("DoctorCheck", "format_doctor_report", "run_doctor"):
+        from vazir.core import doctor
+
+        return getattr(doctor, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

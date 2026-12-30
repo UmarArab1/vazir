@@ -220,6 +220,40 @@ def test_multi_provider_models_ollama_discovery_and_doctor(tmp_path: Path, monke
     assert "codellama:7b" in report
 
 
+def test_core_lazy_doctor_export_budget_bounds_and_discovered_models(tmp_path: Path):
+    from vazir import core
+    from vazir.core.config import ModelConfig
+
+    assert hasattr(core, "DoctorCheck")
+    assert hasattr(core, "run_doctor")
+    assert hasattr(core, "format_doctor_report")
+
+    bad_cfg_file = tmp_path / ".vazir.json"
+    bad_cfg_file.write_text(json.dumps({
+        "budget": {
+            "max_steps": 0,
+            "max_cost_usd": -5.0,
+            "max_context_tokens": 0,
+            "max_tool_output_chars": -10,
+        }
+    }), encoding="utf-8")
+    cfg = load_config(tmp_path, include_user_config=False)
+    assert cfg.budget.max_steps == 1
+    assert cfg.budget.max_cost_usd == 0.0
+    assert cfg.budget.max_context_tokens == 1
+    assert cfg.budget.max_tool_output_chars == 1
+
+    cfg_models = VazirConfig(models=[ModelConfig(name="main", provider="openai", model="gpt-4.1")])
+    merge_ollama_models(cfg_models, ["qwen2.5-coder:7b", "deepseek-r1:32b"])
+    cfg_models.active_model = "ollama-qwen2.5-coder:7b"
+    saved_path = save_models_config(cfg_models, target_dir=tmp_path)
+    saved = json.loads(saved_path.read_text(encoding="utf-8"))
+    saved_names = [m["name"] for m in saved["models"]]
+    assert "main" in saved_names
+    assert "ollama-qwen2.5-coder:7b" in saved_names
+    assert "ollama-deepseek-r1:32b" not in saved_names
+
+
 def test_safety_blocks_malicious_meta_paths(tmp_path: Path):
     cp_id = SafetyManager.create_checkpoint(tmp_path, [])
     meta_path = tmp_path / ".ai_backups" / cp_id / "meta.json"

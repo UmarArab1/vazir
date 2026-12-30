@@ -11,7 +11,8 @@ from typing import Any, Callable, Dict, List, Optional
 from vazir import __version__
 from vazir.agent.loop import AgentLoop, AgentState
 from vazir.agent.router import LLMMessage, ModelRouter, RouterError, ToolCall
-from vazir.context.mapper import collect_files
+from vazir.context.mapper import collect_files, fmt_tokens
+from vazir.tools.runner import ExecutionRunner
 from vazir.core.config import (
     MODEL_SELECTION_MODES,
     VazirConfig,
@@ -20,7 +21,6 @@ from vazir.core.config import (
     save_models_config,
     save_prompts_config,
 )
-from vazir.core.safety import SafetyManager
 from vazir.core.sessions import SessionManager, SessionRecord
 from vazir.tools.lsp import LSPManager
 
@@ -91,8 +91,22 @@ def state_to_session(rec: SessionRecord, state: AgentState, router: ModelRouter,
     first_user = next((m.content for m in state.messages if m.role == "user" and m.content.strip()), "")
     if first_user:
         title_src = first_user.split("\n\n[ATTACHED FILE:", 1)[0]
-        if title_src.startswith("[AUTO CONTEXT MAP") and "\n\n" in title_src:
-            title_src = title_src.split("\n\n", 1)[1]
+        if "[USER TASK]\n" in title_src:
+            title_src = title_src.split("[USER TASK]\n", 1)[1]
+        elif title_src.startswith("[AUTO CONTEXT MAP"):
+            lines_after = title_src.splitlines()
+            idx = 1
+            while idx < len(lines_after):
+                ln = lines_after[idx].strip()
+                if (
+                    not ln
+                    or ln.startswith(("PROJECT CODE MAP:", "├──", "└──", "│", "..."))
+                    or ln.endswith("/")
+                ):
+                    idx += 1
+                    continue
+                break
+            title_src = "\n".join(lines_after[idx:])
         first_line = next((ln.strip() for ln in title_src.splitlines() if ln.strip()), "")
         clean = first_line or title_src.strip()
         rec.title = (clean[:32] + "...") if len(clean) > 32 else clean
@@ -103,6 +117,7 @@ def state_to_session(rec: SessionRecord, state: AgentState, router: ModelRouter,
     rec.total_cost_usd = state.total_cost_usd
     rec.total_input_tokens = state.total_input_tokens
     rec.total_output_tokens = state.total_output_tokens
+    rec.total_steps = state.total_steps or len(state.steps)
     rec.selection_mode = router.selection_mode
     rec.active_model = router.active_model
     rec.prompt_mode = state.prompt_mode or cfg.prompts.active_prompt
@@ -139,11 +154,8 @@ def session_to_state(rec: SessionRecord, system_prompt: str) -> AgentState:
         total_cost_usd=rec.total_cost_usd,
         total_input_tokens=rec.total_input_tokens,
         total_output_tokens=rec.total_output_tokens,
+        total_steps=rec.total_steps,
     )
-
-
-def _short_num(n: int) -> str:
-    return f"{n / 1000:.1f}k" if n >= 1000 else str(n)
 
 
 def _format_duration(seconds: float) -> str:
@@ -762,6 +774,7 @@ if HAS_TEXTUAL:
             self._project_files: List[str] = []
             self._mention_span: Optional[tuple[int, int]] = None
             self._stream_chunks: List[str] = []
+            self._thinking_chunks: List[str] = []
             self._last_streamed = ""
             self._last_stream_render = 0.0
 
@@ -775,10 +788,12 @@ if HAS_TEXTUAL:
                 lsp=self.lsp,
                 on_event=self._thread_on_event,
                 on_token=self._thread_on_token,
+                on_thinking=self._thread_on_thinking,
                 confirm_fn=self._thread_confirm,
                 edit_confirm_fn=self._thread_confirm_edit,
                 auto_confirm=self.auto_confirm,
                 confirm_edits=confirm_edits,
+                close_lsp_on_finish=False,
             )
             self.state = session_to_state(self.current_session, self.loop._build_system_prompt())
 
@@ -850,14 +865,21 @@ if HAS_TEXTUAL:
             inp.focus()
             self._discover_ollama_async()
 
+        def on_unmount(self) -> None:
+            self.lsp.close_all()
+
         @work(thread=True)
         def _discover_ollama_async(self) -> None:
             ollama_cfg = next((m for m in self.cfg.models if m.provider == "ollama"), None)
             url = ollama_cfg.base_url if ollama_cfg else None
             tags = discover_ollama_models(url, timeout=0.8)
-            if tags and merge_ollama_models(self.cfg, tags, base_url=url):
+            if tags and self.is_running:
+                self.call_from_thread(self._apply_discovered_ollama, tags, url)
+
+        def _apply_discovered_ollama(self, tags: List[str], url: Optional[str]) -> None:
+            if merge_ollama_models(self.cfg, tags, base_url=url):
                 self.router.models = list(self.cfg.models)
-                self.call_from_thread(self._refresh_model_select)
+                self._refresh_model_select()
 
         def _refresh_model_select(self) -> None:
             sel = self.query_one("#model-select", Select)
@@ -954,7 +976,7 @@ if HAS_TEXTUAL:
             right.append("  ·  ", style="dim")
             right.append("CLI+свой" if prompt == "custom" else "CLI", style="magenta" if prompt == "custom" else "dim")
             right.append(
-                f"  ·  ↑{_short_num(self.state.total_input_tokens)} ↓{_short_num(self.state.total_output_tokens)}",
+                f"  ·  ↑{fmt_tokens(self.state.total_input_tokens)} ↓{fmt_tokens(self.state.total_output_tokens)}",
                 style="dim",
             )
             right.append(f"  ·  ${self.state.total_cost_usd:.4f}", style="green" if self.state.total_cost_usd > 0 else "dim")
@@ -1123,6 +1145,7 @@ if HAS_TEXTUAL:
             self.state.modified_files.clear()
             self.state.read_cache.clear()
             self.state.file_read_versions.clear()
+            self.state.total_steps = 0
             self._save_current_session()
             self._render_history()
             self._refresh_status()
@@ -1174,6 +1197,9 @@ if HAS_TEXTUAL:
             if self._busy:
                 return
             ok, msg = self.loop.undo_last_task(self.state)
+            if ok:
+                self.state.read_cache.clear()
+                self.state.file_read_versions.clear()
             self._log(msg, "green" if ok else "yellow")
             self._save_current_session()
 
@@ -1296,6 +1322,7 @@ if HAS_TEXTUAL:
 
             self._write_user_message(text)
             self._stream_chunks.clear()
+            self._thinking_chunks.clear()
             self._last_streamed = ""
             self._last_stream_render = 0.0
             self._start_busy_state()
@@ -1335,8 +1362,40 @@ if HAS_TEXTUAL:
                 else:
                     self.cfg.prompts.custom_prompt = arg
                     self._set_prompt_mode("custom")
+            elif cmd == "/exec":
+                if not arg:
+                    self._log("! Использование: /exec <cmd>", "yellow")
+                    return
+                self._log(f"$ {arg}", "cyan")
+                self._start_busy_state()
+                self._active_activity = "выполнение команды"
+                self._run_exec_async(arg)
             else:
                 self._run_external_slash(line)
+
+        @work(thread=True)
+        def _run_exec_async(self, command: str) -> None:
+            def _on_line(ln: str) -> None:
+                if self.is_running:
+                    self.call_from_thread(self._log, f"  │ {ln}", "dim")
+
+            ok, out = ExecutionRunner.run_streaming(
+                command,
+                self.root,
+                on_line=_on_line,
+                timeout=self.cfg.project.command_timeout,
+                extra_prefixes=self.cfg.project.safe_command_prefixes,
+                auto_confirm=self.auto_confirm,
+                confirm_fn=self._thread_confirm,
+                cancel_event=self._cancel_event,
+            )
+            if self.is_running:
+                self.call_from_thread(self._finish_exec, ok, out)
+
+        def _finish_exec(self, ok: bool, out: str) -> None:
+            self._stop_busy_state()
+            self._log(out, "" if ok else "red")
+            self.call_after_refresh(lambda: self.query_one("#prompt-input", HistoryInput).focus())
 
         def _run_external_slash(self, line: str) -> None:
             # /help, /map, /tree, /grep, /read, /notes, /checkpoints, /rewind, /lsp, /cost, /models
@@ -1354,6 +1413,8 @@ if HAS_TEXTUAL:
                     buf.append(f"! {text}")
                 def show_error(self, text: str) -> None:
                     buf.append(f"✗ {text}")
+                def show_diff(self, diff_text: str) -> None:
+                    buf.append(diff_text)
                 def show_code(self, text: str, language: str = "text", title: str = "") -> None:
                     buf.append(text)
                 def show_event(self, kind: str, message: str) -> None:
@@ -1368,14 +1429,56 @@ if HAS_TEXTUAL:
 
         # --- агент (колбэки приходят из рабочего потока) ---
 
+        def _thread_on_thinking(self, chunk: str) -> None:
+            if not self.is_running:
+                return
+            self.call_from_thread(self._ui_append_thinking, chunk)
+
+        def _ui_append_thinking(self, chunk: str) -> None:
+            self._thinking_chunks.append(chunk)
+            self._active_activity = "размышляет…"
+            self.query_one("#stream-header", Label).update("💭 Мысли модели")
+            self.query_one("#stream-box").display = True
+
+            now = time.monotonic()
+            if now - self._last_stream_render >= 0.06:
+                self._last_stream_render = now
+                self.query_one("#stream-preview", Static).update(
+                    Text("".join(self._thinking_chunks), style="dim")
+                )
+                self.query_one("#stream-scroll", VerticalScroll).scroll_end(animate=False)
+
+        def _flush_thinking(self) -> None:
+            if self._thinking_chunks:
+                thought_text = "".join(self._thinking_chunks).strip()
+                self._thinking_chunks.clear()
+                if thought_text:
+                    self.query_one("#chat-log", RichLog).write(
+                        Panel(
+                            Text(thought_text, style="dim"),
+                            title="💭 Мысли модели",
+                            title_align="left",
+                            border_style="bright_black",
+                            box=box.ROUNDED,
+                            padding=(0, 1),
+                        )
+                    )
+            if not self._stream_chunks:
+                self.query_one("#stream-box").display = False
+                self.query_one("#stream-preview", Static).update("")
+                self.query_one("#stream-header", Label).update("● Ответ модели")
+
         def _thread_on_token(self, chunk: str) -> None:
             if not self.is_running:
                 return
             self.call_from_thread(self._ui_append_token, chunk)
 
         def _ui_append_token(self, chunk: str) -> None:
+            if self._thinking_chunks:
+                self._flush_thinking()
             self._stream_chunks.append(chunk)
             self._active_activity = "генерирует ответ"
+            self.query_one("#stream-header", Label).update("● Ответ модели")
             box_widget = self.query_one("#stream-box")
             box_widget.display = True
 
@@ -1386,12 +1489,14 @@ if HAS_TEXTUAL:
                 self.query_one("#stream-scroll", VerticalScroll).scroll_end(animate=False)
 
         def _flush_stream(self) -> None:
+            self._flush_thinking()
             if self._stream_chunks:
                 self._last_streamed = "".join(self._stream_chunks)
                 self._write_assistant_message(self._last_streamed)
                 self._stream_chunks.clear()
             self.query_one("#stream-box").display = False
             self.query_one("#stream-preview", Static).update("")
+            self.query_one("#stream-header", Label).update("● Ответ модели")
 
         def _thread_on_event(self, kind: str, message: str) -> None:
             if not self.is_running:
@@ -1399,6 +1504,14 @@ if HAS_TEXTUAL:
             self.call_from_thread(self._ui_on_event, kind, message)
 
         def _ui_on_event(self, kind: str, message: str) -> None:
+            if kind == "thinking_start":
+                self._active_activity = "думает…"
+                return
+            if kind == "thinking_end":
+                return
+            if kind == "thinking_stream_end":
+                self._flush_thinking()
+                return
             log = self.query_one("#chat-log", RichLog)
             if kind == "stream_end":
                 self._flush_stream()
@@ -1443,6 +1556,8 @@ if HAS_TEXTUAL:
             log.write(line)
 
         def _thread_confirm(self, cmd: str) -> bool:
+            if not self.is_running:
+                return False
             ev = threading.Event()
             result = {"allow": False}
 
@@ -1453,10 +1568,14 @@ if HAS_TEXTUAL:
                 self.push_screen(ConfirmCommandModal(cmd), _done)
 
             self.call_from_thread(_ask)
-            ev.wait()
+            while not ev.wait(0.2):
+                if not self.is_running:
+                    return False
             return result["allow"]
 
         def _thread_confirm_edit(self, summary: str, diff_text: str) -> str:
+            if not self.is_running:
+                return "skip"
             ev = threading.Event()
             result = {"choice": "skip"}
 
@@ -1467,7 +1586,9 @@ if HAS_TEXTUAL:
                 self.push_screen(ConfirmEditModal(summary, diff_text), _done)
 
             self.call_from_thread(_ask)
-            ev.wait()
+            while not ev.wait(0.2):
+                if not self.is_running:
+                    return "skip"
             return result["choice"]
 
         @work(thread=True)
@@ -1496,7 +1617,7 @@ if HAS_TEXTUAL:
                 st = self.state
                 summary = (
                     f"{st.last_model or 'model'} · шагов {st.last_steps} · "
-                    f"↑{_short_num(st.last_input_tokens)} ↓{_short_num(st.last_output_tokens)} · "
+                    f"↑{fmt_tokens(st.last_input_tokens)} ↓{fmt_tokens(st.last_output_tokens)} · "
                     f"${st.last_cost_usd:.4f} · {elapsed}"
                 )
                 log.write(Rule(title=summary, style="dim", align="right"))

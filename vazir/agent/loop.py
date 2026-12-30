@@ -256,6 +256,7 @@ class AgentState:
     total_cost_usd: float = 0.0
     total_input_tokens: int = 0
     total_output_tokens: int = 0
+    total_steps: int = 0
     last_steps: int = 0
     last_input_tokens: int = 0
     last_output_tokens: int = 0
@@ -275,10 +276,12 @@ class AgentLoop:
         lsp: Optional[LSPManager] = None,
         on_event: Optional[Callable[[str, str], None]] = None,
         on_token: Optional[Callable[[str], None]] = None,
+        on_thinking: Optional[Callable[[str], None]] = None,
         confirm_fn: Optional[Callable[[str], bool]] = None,
         edit_confirm_fn: Optional[Callable[[str, str], str]] = None,
         auto_confirm: bool = False,
         confirm_edits: Optional[bool] = None,
+        close_lsp_on_finish: bool = True,
     ) -> None:
         self.root = root.resolve()
         self.config = config
@@ -286,14 +289,82 @@ class AgentLoop:
         self.lsp = lsp or LSPManager(self.root)
         self.on_event = on_event
         self.on_token = on_token
+        self.on_thinking = on_thinking
         self.confirm_fn = confirm_fn
         self.edit_confirm_fn = edit_confirm_fn
         self.auto_confirm = auto_confirm
         self.confirm_edits = config.project.confirm_edits if confirm_edits is None else confirm_edits
+        self.close_lsp_on_finish = close_lsp_on_finish
+        self._active_cancel_event: Optional[threading.Event] = None
 
     def _emit(self, kind: str, message: str) -> None:
         if self.on_event is not None:
             self.on_event(kind, message)
+
+    @staticmethod
+    def _format_tool_call(tc: ToolCall) -> str:
+        args = tc.arguments if isinstance(tc.arguments, dict) else {}
+        name = tc.name
+        if name == "read_file":
+            p = args.get("path", "")
+            s = args.get("start_line")
+            e = args.get("end_line")
+            span = f" ({s or 1}-{e or 'EOF'})" if (s is not None or e is not None) else ""
+            return f"Чтение {p}{span}"
+        if name == "get_skeleton":
+            p = args.get("path", "")
+            return f"Скелет {p}{' + deps' if args.get('with_deps') else ''}"
+        if name == "write_file":
+            return f"Запись {args.get('path', '')}"
+        if name == "apply_patch":
+            return f"Правка {args.get('path', '')}"
+        if name == "move_file":
+            return f"Перемещение {args.get('path', '')} -> {args.get('to', '')}"
+        if name == "delete_file":
+            return f"Удаление {args.get('path', '')}"
+        if name == "grep":
+            glob = args.get("file_glob")
+            return f"Поиск /{args.get('pattern', '')}/" + (f" в {glob}" if glob else "")
+        if name == "run_command":
+            return f"Команда: {args.get('command', '')}"
+        if name == "get_map":
+            sub = args.get("path") or ""
+            return "Карта проекта" + (f" ({sub})" if sub else "")
+        if name == "find_files":
+            pat = args.get("pattern") or "*"
+            sub = args.get("path") or ""
+            return f"Поиск файлов {pat}" + (f" в {sub}" if sub else "")
+        if name == "add_note":
+            return "Заметка в .ai/NOTES.md"
+        return f"{name}({args})"
+
+    @staticmethod
+    def _format_tool_result(tc: ToolCall, result: ToolResult) -> str:
+        args = tc.arguments if isinstance(tc.arguments, dict) else {}
+        if not result.ok:
+            first_line = next((ln.strip() for ln in result.output.splitlines() if ln.strip()), "")
+            short = first_line[:90] + ("..." if len(first_line) > 90 else "")
+            return f"{tc.name}: FAIL" + (f" — {short}" if short else "")
+        if tc.name == "find_files":
+            lines = [ln for ln in result.output.splitlines() if ln.strip() and not ln.startswith("...")]
+            if len(lines) == 1 and "не найдено" in lines[0]:
+                return "Файлы не найдены"
+            return f"Найдено файлов: {len(lines)}"
+        if tc.name == "grep":
+            if "не найдено" in result.output:
+                return "Совпадений нет"
+            lines = [ln for ln in result.output.splitlines() if ln.strip() and not ln.startswith("...")]
+            return f"Совпадений: {len(lines)}"
+        if tc.name == "read_file":
+            return f"Прочитано: {args.get('path', '')}"
+        if tc.name == "get_skeleton":
+            return f"Скелет готов: {args.get('path', '')}"
+        if tc.name in ("write_file", "apply_patch", "move_file", "delete_file"):
+            extra = f" · {result.lsp_summary}" if result.lsp_summary else ""
+            return f"Готово: {result.modified_path or args.get('path', '')}{extra}"
+        if tc.name == "run_command":
+            return "Команда выполнена"
+        return f"{tc.name}: OK"
 
     def _build_system_prompt(self, state: Optional[AgentState] = None) -> str:
         parts: List[str] = [SYSTEM_PROMPT]
@@ -418,6 +489,20 @@ class AgentLoop:
                 total += estimate_tokens(tc.name) + estimate_tokens(str(tc.arguments))
         return total
 
+    @staticmethod
+    def _format_chunk_for_summary(chunk: List[LLMMessage]) -> List[str]:
+        lines: List[str] = []
+        for m in chunk:
+            parts: List[str] = []
+            if m.content:
+                parts.append(m.content[:400])
+            if m.tool_calls:
+                calls = ", ".join(tc.name for tc in m.tool_calls)
+                parts.append(f"[tool_calls: {calls}]")
+            if parts:
+                lines.append(f"{m.role}: {' '.join(parts)}")
+        return lines
+
     def _trim_history(self, messages: List[LLMMessage]) -> None:
         """Сжимает старые tool-выводы и ходы (с суммаризацией через fast-модель при её наличии)."""
         budget = self.config.budget.max_context_tokens
@@ -437,7 +522,7 @@ class AgentLoop:
             user_indices = [i for i, m in enumerate(messages[1:], 1) if m.role == "user"]
             if len(user_indices) >= 2:
                 chunk = messages[user_indices[0]:user_indices[1]]
-                removed_chunks.extend(f"{m.role}: {m.content[:400]}" for m in chunk if m.content)
+                removed_chunks.extend(self._format_chunk_for_summary(chunk))
                 del messages[user_indices[0]:user_indices[1]]
                 continue
 
@@ -450,17 +535,22 @@ class AgentLoop:
             if step_end >= len(messages):
                 break
             chunk = messages[step_start:step_end]
-            removed_chunks.extend(f"{m.role}: {m.content[:400]}" for m in chunk if m.content)
+            removed_chunks.extend(self._format_chunk_for_summary(chunk))
             del messages[step_start:step_end]
 
         if removed_chunks and self.router.fast_models():
-            summary = self.router.summarize_history("\n".join(removed_chunks))
-            if summary:
-                note = LLMMessage(role="user", content=f"[Сводка ранних шагов (fast model)]\n{summary}")
-                if len(messages) > 1 and messages[1].role == "user":
-                    messages[1].content = f"{note.content}\n\n{messages[1].content}"
-                else:
-                    messages.insert(1, note)
+            remaining_tokens = budget - self._messages_tokens(messages) - 16
+            if remaining_tokens > 10:
+                summary = self.router.summarize_history("\n".join(removed_chunks))
+                if summary:
+                    max_summary_chars = max(60, int(remaining_tokens * 3.0))
+                    if len(summary) > max_summary_chars:
+                        summary = summary[:max_summary_chars].rstrip() + "..."
+                    note = LLMMessage(role="user", content=f"[Сводка ранних шагов (fast model)]\n{summary}")
+                    if len(messages) > 1 and messages[1].role == "user":
+                        messages[1].content = f"{note.content}\n\n{messages[1].content}"
+                    else:
+                        messages.insert(1, note)
 
     def _norm_rel(self, rel: str) -> str:
         resolved = resolve_inside(self.root, rel)
@@ -530,7 +620,7 @@ class AgentLoop:
                     ok=True,
                     output=f"[Файл {norm} (lines {start_line}-{end_line or 'EOF'}) не менялся со шага {prev_step}]",
                 )
-            ok, out = read_file(self.root, rel, start_line, end_line)
+            ok, out = read_file(self.root, rel, start_line, end_line, max_lines=400)
             if ok and state is not None and sig is not None:
                 state.read_cache[cache_key] = (step_idx, sig[0], sig[1])
                 state.file_read_versions[norm] = sig
@@ -565,13 +655,25 @@ class AgentLoop:
         elif name == "write_file":
             rel = str(args.get("path", ""))
             content = str(args.get("content", ""))
+            norm = self._norm_rel(rel)
+            target = resolve_inside(self.root, rel)
+            if state is not None and target is not None and norm in state.file_read_versions:
+                cur_sig = self._file_sig(target)
+                if cur_sig is not None and cur_sig != state.file_read_versions[norm]:
+                    return ToolResult(
+                        name=name,
+                        ok=False,
+                        output=(
+                            f"Файл {norm} изменился после последнего чтения — "
+                            "перечитайте его через read_file перед write_file."
+                        ),
+                    )
             old_text = self._snapshot_text(rel) or ""
             ok, out = write_file(self.root, rel, content, max_checkpoints=max_cp)
             if ok:
-                modified = self._norm_rel(rel)
+                modified = norm
                 diff_text = compute_diff(old_text, content.replace('\r\n', '\n'), modified)
                 self._invalidate_file_cache(state, modified)
-                target = resolve_inside(self.root, rel)
                 if state is not None and target is not None:
                     sig = self._file_sig(target)
                     if sig is not None:
@@ -673,6 +775,7 @@ class AgentLoop:
                 extra_prefixes=self.config.project.safe_command_prefixes,
                 auto_confirm=self.auto_confirm,
                 confirm_fn=self.confirm_fn,
+                cancel_event=self._active_cancel_event,
             )
         elif name == "get_map":
             all_files = bool(args.get("all_files", False))
@@ -747,6 +850,7 @@ class AgentLoop:
                 extra_prefixes=self.config.project.safe_command_prefixes,
                 auto_confirm=self.auto_confirm,
                 confirm_fn=self.confirm_fn,
+                cancel_event=self._active_cancel_event,
             )
             outputs.append(f"$ {cmd}\n{out}")
             if not ok:
@@ -768,6 +872,7 @@ class AgentLoop:
         state: Optional[AgentState] = None,
         *,
         on_token: Optional[Callable[[str], None]] = None,
+        on_thinking: Optional[Callable[[str], None]] = None,
         cancel_event: Optional[threading.Event] = None,
     ) -> Tuple[str, AgentState]:
         """Выполняет автономный ReAct-цикл до финального ответа, бюджета или лимита шагов."""
@@ -777,9 +882,10 @@ class AgentLoop:
         if not st.steps and self.config.project.auto_context_map:
             auto_ctx = self._build_auto_context()
             if auto_ctx:
-                user_content = f"{auto_ctx}\n\n{user_content}"
+                user_content = f"{auto_ctx}\n\n[USER TASK]\n{user_content}"
         st.messages.append(LLMMessage(role="user", content=user_content))
         token_cb = on_token if on_token is not None else self.on_token
+        thinking_cb = on_thinking if on_thinking is not None else self.on_thinking
 
         baseline_cps = {cp["id"] for cp in SafetyManager.list_checkpoints(self.root)}
         first_task_cp: Optional[str] = None
@@ -792,6 +898,9 @@ class AgentLoop:
         last_model = ""
         recent_sigs: List[Tuple[str, str, bool, str]] = []
         patch_fail_streak: Dict[str, int] = {}
+        pending_tcs: List[ToolCall] = []
+        completed_tcs = 0
+        self._active_cancel_event = cancel_event
 
         try:
             for step_idx in range(1, self.config.budget.max_steps + 1):
@@ -804,6 +913,7 @@ class AgentLoop:
 
                 self._trim_history(st.messages)
                 streamed_any = False
+                streamed_thinking = False
 
                 def _token_hook(chunk: str) -> None:
                     nonlocal streamed_any
@@ -811,12 +921,25 @@ class AgentLoop:
                         streamed_any = True
                         token_cb(chunk)
 
-                resp = self.router.chat_stream(
-                    st.messages,
-                    tools=TOOL_SCHEMAS,
-                    on_token=_token_hook if token_cb is not None else None,
-                    cancel_event=cancel_event,
-                )
+                def _thinking_hook(chunk: str) -> None:
+                    nonlocal streamed_thinking
+                    if chunk and thinking_cb is not None:
+                        streamed_thinking = True
+                        thinking_cb(chunk)
+
+                self._emit("thinking_start", "")
+                try:
+                    resp = self.router.chat_stream(
+                        st.messages,
+                        tools=TOOL_SCHEMAS,
+                        on_token=_token_hook if token_cb is not None else None,
+                        on_thinking=_thinking_hook if thinking_cb is not None else None,
+                        cancel_event=cancel_event,
+                    )
+                finally:
+                    self._emit("thinking_end", "")
+                if streamed_thinking:
+                    self._emit("thinking_stream_end", "")
                 if streamed_any:
                     self._emit("stream_end", "")
                 if cancel_event is not None and cancel_event.is_set():
@@ -850,10 +973,12 @@ class AgentLoop:
                     return resp.content, st
 
                 loop_stop_msg: Optional[str] = None
+                pending_tcs = list(resp.tool_calls)
+                completed_tcs = 0
                 for tc in resp.tool_calls:
                     if cancel_event is not None and cancel_event.is_set():
                         raise TaskCancelled("Задача остановлена пользователем.")
-                    self._emit("tool_call", f"{tc.name}({tc.arguments})")
+                    self._emit("tool_call", self._format_tool_call(tc))
 
                     skipped_by_user = False
                     if (
@@ -903,7 +1028,7 @@ class AgentLoop:
                         if src_norm and src_norm not in st.modified_files:
                             st.modified_files.append(src_norm)
                     step.tool_results.append(result)
-                    self._emit("tool_result", f"{tc.name}: {'OK' if result.ok else 'FAIL'}")
+                    self._emit("tool_result", self._format_tool_result(tc, result))
 
                     args_key = json.dumps(tc.arguments, sort_keys=True, ensure_ascii=False, default=str)
                     sig = (tc.name, args_key, result.ok, result.output[:200])
@@ -943,7 +1068,10 @@ class AgentLoop:
                         name=tc.name,
                         content=tool_out,
                     ))
+                    completed_tcs += 1
 
+                pending_tcs = []
+                completed_tcs = 0
                 st.steps.append(step)
                 if loop_stop_msg is not None:
                     self._emit("limit", loop_stop_msg)
@@ -953,16 +1081,35 @@ class AgentLoop:
             self._emit("limit", msg)
             return msg, st
         except TaskCancelled:
+            for unfin in pending_tcs[completed_tcs:]:
+                st.messages.append(LLMMessage(
+                    role="tool",
+                    tool_call_id=unfin.id,
+                    name=unfin.name,
+                    content="[cancelled by user]",
+                ))
             msg = "Задача остановлена пользователем."
             self._emit("cancelled", msg)
             return msg, st
+        except KeyboardInterrupt:
+            for unfin in pending_tcs[completed_tcs:]:
+                st.messages.append(LLMMessage(
+                    role="tool",
+                    tool_call_id=unfin.id,
+                    name=unfin.name,
+                    content="[cancelled by user]",
+                ))
+            raise
         finally:
+            self._active_cancel_event = None
             if first_task_cp is not None:
                 st.undo_stack.append(first_task_cp)
                 st.undo_files[first_task_cp] = list(task_modified_files)
+            st.total_steps += task_steps
             st.last_steps = task_steps
             st.last_input_tokens = st.total_input_tokens - start_in
             st.last_output_tokens = st.total_output_tokens - start_out
             st.last_cost_usd = st.total_cost_usd - start_cost
             st.last_model = last_model
-            self.lsp.close_all()
+            if self.close_lsp_on_finish:
+                self.lsp.close_all()

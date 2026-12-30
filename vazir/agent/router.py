@@ -12,7 +12,7 @@ import urllib.request
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from vazir.core.config import MODEL_SELECTION_MODES, ModelConfig, discover_ollama_models
+from vazir.core.config import MODEL_SELECTION_MODES, ModelConfig
 
 
 class RouterError(RuntimeError):
@@ -63,6 +63,7 @@ class LLMResponse:
     provider: str
     model: str
     content: str = ""
+    thinking: str = ""
     tool_calls: List[ToolCall] = field(default_factory=list)
     input_tokens: int = 0
     output_tokens: int = 0
@@ -109,7 +110,25 @@ class ModelRouter:
         for cfg in self.models:
             if cfg.name.lower() == q or cfg.model.lower() == q:
                 return cfg
+        matches = self._find_partial_models(q)
+        if len(matches) == 1:
+            return matches[0]
+        ready = [
+            c for c in matches
+            if c.provider == "ollama" or not c.api_key_env or c.resolve_api_key()
+        ]
+        if len(ready) == 1:
+            return ready[0]
         return None
+
+    def _find_partial_models(self, query: str) -> List[ModelConfig]:
+        q = query.strip().lower()
+        if len(q) < 2:
+            return []
+        return [
+            cfg for cfg in self.models
+            if cfg.enabled and (q in cfg.name.lower() or q in cfg.model.lower())
+        ]
 
     def set_selection_mode(self, mode: str) -> Tuple[bool, str]:
         """Переключает режим автовыбора моделей (auto / primary / fast / manual)."""
@@ -136,9 +155,10 @@ class ModelRouter:
             self.active_model = found.name
             self.active_provider = None
             self.selection_mode = "manual"
+            fb = "on" if self.allow_fallback else "off"
             if found.provider != "ollama" and found.api_key_env and not found.resolve_api_key():
                 return True, f"Выбрана модель {found.name}, но не задана переменная ${found.api_key_env}."
-            return True, f"Активная модель: {found.name} ({found.provider}: {found.model})"
+            return True, f"Активная модель: {found.name} ({found.provider}: {found.model}) [режим: manual, fallback: {fb}]"
 
         prov_models = [cfg for cfg in self.models if cfg.provider.lower() == q and cfg.enabled]
         if prov_models:
@@ -147,6 +167,11 @@ class ModelRouter:
             self.selection_mode = "manual"
             names = ", ".join(m.name for m in prov_models)
             return True, f"Выбран провайдер {q} (модели: {names})"
+
+        ambiguous = self._find_partial_models(q)
+        if len(ambiguous) > 1:
+            names = ", ".join(m.name for m in ambiguous)
+            return False, f"Неоднозначное совпадение '{target}': {names}. Уточните имя."
 
         known = ", ".join(m.name for m in self.models) or "(пусто)"
         return False, f"Модель или провайдер '{target}' не найдены. Доступные: {known}"
@@ -240,6 +265,48 @@ class ModelRouter:
                 continue
         return None
 
+    def model_table_data(self) -> Tuple[List[Dict[str, str]], List[str]]:
+        """Возвращает (готовые модели с нумерацией, заметки о провайдерах без ключей) для CLI."""
+        avail = self.available_models()
+        ready_names = {c.name for c in avail}
+        first_ready = avail[0].name if avail else None
+        ready_rows: List[Dict[str, str]] = []
+        missing_notes: List[str] = []
+        missing_seen: set[str] = set()
+        idx = 1
+        for cfg in self.models:
+            if not cfg.enabled:
+                continue
+            has_key = cfg.provider == "ollama" or not cfg.api_key_env or bool(cfg.resolve_api_key())
+            is_active = self.active_model == cfg.name or (
+                self.active_model is None and cfg.name == first_ready and cfg.name in ready_names
+            )
+            if not has_key and not is_active:
+                tag = f"{cfg.provider} (${cfg.api_key_env})"
+                if tag not in missing_seen:
+                    missing_seen.add(tag)
+                    missing_notes.append(tag)
+                continue
+            if not has_key:
+                status = f"missing ${cfg.api_key_env}"
+            elif is_active:
+                status = "● active"
+            elif cfg.provider == "ollama" or not cfg.api_key_env:
+                status = "local"
+            else:
+                status = "ready"
+            ready_rows.append({
+                "idx": str(idx),
+                "name": cfg.name,
+                "provider": cfg.provider,
+                "model": cfg.model,
+                "tier": cfg.tier,
+                "status": status,
+                "active": "1" if is_active else "",
+            })
+            idx += 1
+        return ready_rows, missing_notes
+
     def status_lines(self) -> List[str]:
         """Форматирует список моделей каскада для вывода в TUI."""
         avail = self.available_models()
@@ -270,6 +337,16 @@ class ModelRouter:
         if cancel_event is not None and cancel_event.is_set():
             raise TaskCancelled("Задача остановлена пользователем.")
 
+    @classmethod
+    def _sleep_cancelable(cls, delay: float, cancel_event: Optional[threading.Event]) -> None:
+        if delay <= 0:
+            return
+        if cancel_event is not None:
+            cancel_event.wait(delay)
+            cls._check_cancel(cancel_event)
+        else:
+            time.sleep(delay)
+
     def _invoke_with_retry(
         self,
         cfg: ModelConfig,
@@ -287,20 +364,17 @@ class ModelRouter:
             except urllib.error.HTTPError as e:
                 err = _ProviderHTTPError(e.code, f"HTTP {e.code} {e.reason}")
                 if err.retriable and attempt < self.max_retries and can_retry():
-                    if self.retry_base_delay > 0:
-                        time.sleep(self.retry_base_delay * (2 ** attempt))
+                    self._sleep_cancelable(self.retry_base_delay * (2 ** attempt), cancel_event)
                     continue
                 raise err from e
             except _ProviderHTTPError as e:
                 if e.retriable and attempt < self.max_retries and can_retry():
-                    if self.retry_base_delay > 0:
-                        time.sleep(self.retry_base_delay * (2 ** attempt))
+                    self._sleep_cancelable(self.retry_base_delay * (2 ** attempt), cancel_event)
                     continue
                 raise
             except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError):
                 if attempt < self.max_retries and can_retry():
-                    if self.retry_base_delay > 0:
-                        time.sleep(self.retry_base_delay * (2 ** attempt))
+                    self._sleep_cancelable(self.retry_base_delay * (2 ** attempt), cancel_event)
                     continue
                 raise
         raise AssertionError("unreachable")
@@ -348,10 +422,11 @@ class ModelRouter:
         tools: Optional[List[Dict[str, Any]]] = None,
         *,
         on_token: Optional[Callable[[str], None]] = None,
+        on_thinking: Optional[Callable[[str], None]] = None,
         cancel_event: Optional[threading.Event] = None,
     ) -> LLMResponse:
         """Выполняет запрос с потоковым выводом токенов (или делегирует переопределённому chat)."""
-        if on_token is None:
+        if on_token is None and on_thinking is None:
             if type(self).chat is not ModelRouter.chat:
                 self._check_cancel(cancel_event)
                 return self.chat(messages, tools)
@@ -361,7 +436,9 @@ class ModelRouter:
         if type(self).chat is not ModelRouter.chat and type(self).chat_stream is ModelRouter.chat_stream:
             self._check_cancel(cancel_event)
             resp = self.chat(messages, tools)
-            if resp.content:
+            if resp.thinking and on_thinking is not None:
+                on_thinking(resp.thinking)
+            if resp.content and on_token is not None:
                 on_token(resp.content)
             return resp
 
@@ -382,12 +459,22 @@ class ModelRouter:
                 self._check_cancel(cancel_event)
                 if chunk:
                     emitted = True
-                    on_token(chunk)
+                    if on_token is not None:
+                        on_token(chunk)
+
+            def _emit_thinking(chunk: str) -> None:
+                nonlocal emitted
+                self._check_cancel(cancel_event)
+                if chunk and on_thinking is not None:
+                    emitted = True
+                    on_thinking(chunk)
 
             try:
                 return self._invoke_with_retry(
                     cfg,
-                    lambda c=cfg, cb=_emit: self._call_provider_stream(c, messages, tools, cb),
+                    lambda c=cfg, cb=_emit, tcb=(_emit_thinking if on_thinking is not None else None): self._call_provider_stream(
+                        c, messages, tools, cb, on_thinking=tcb, cancel_event=cancel_event
+                    ),
                     can_retry=lambda: not emitted,
                     cancel_event=cancel_event,
                 )
@@ -426,15 +513,26 @@ class ModelRouter:
         messages: List[LLMMessage],
         tools: Optional[List[Dict[str, Any]]],
         on_token: Callable[[str], None],
+        *,
+        on_thinking: Optional[Callable[[str], None]] = None,
+        cancel_event: Optional[threading.Event] = None,
     ) -> LLMResponse:
         if cfg.provider in ("openai", "openrouter"):
-            return self._call_openai_compat_stream(cfg, messages, tools, on_token)
+            return self._call_openai_compat_stream(
+                cfg, messages, tools, on_token, on_thinking=on_thinking, cancel_event=cancel_event
+            )
         if cfg.provider == "anthropic":
-            return self._call_anthropic_stream(cfg, messages, tools, on_token)
+            return self._call_anthropic_stream(
+                cfg, messages, tools, on_token, on_thinking=on_thinking, cancel_event=cancel_event
+            )
         if cfg.provider == "gemini":
-            return self._call_gemini_stream(cfg, messages, tools, on_token)
+            return self._call_gemini_stream(
+                cfg, messages, tools, on_token, on_thinking=on_thinking, cancel_event=cancel_event
+            )
         if cfg.provider == "ollama":
-            return self._call_ollama_stream(cfg, messages, tools, on_token)
+            return self._call_ollama_stream(
+                cfg, messages, tools, on_token, on_thinking=on_thinking, cancel_event=cancel_event
+            )
         raise ValueError(f"Неизвестный провайдер: {cfg.provider}")
 
     @staticmethod
@@ -534,11 +632,13 @@ class ModelRouter:
         in_tok = int(usage.get("prompt_tokens", 0))
         out_tok = int(usage.get("completion_tokens", 0))
         cached = int((usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0))
+        thinking = str(choice.get("reasoning_content") or choice.get("reasoning") or "")
         return LLMResponse(
             model_name=cfg.name,
             provider=cfg.provider,
             model=cfg.model,
             content=choice.get("content") or "",
+            thinking=thinking,
             tool_calls=tcalls,
             input_tokens=in_tok,
             output_tokens=out_tok,
@@ -553,16 +653,22 @@ class ModelRouter:
         messages: List[LLMMessage],
         tools: Optional[List[Dict[str, Any]]],
         on_token: Callable[[str], None],
+        *,
+        on_thinking: Optional[Callable[[str], None]] = None,
+        cancel_event: Optional[threading.Event] = None,
     ) -> LLMResponse:
         url, payload, headers = self._openai_request(cfg, messages, tools, stream=True)
         content_parts: List[str] = []
+        thought_parts: List[str] = []
         tc_acc: Dict[int, Dict[str, Any]] = {}
         in_tok = 0
         out_tok = 0
         cached = 0
+        finish_reason = ""
 
         with self._open_stream(url, payload, headers, cfg.timeout) as resp:
             for raw_line in resp:
+                self._check_cancel(cancel_event)
                 line = raw_line.decode('utf-8', errors='replace').strip()
                 if not line or not line.startswith("data:"):
                     continue
@@ -570,6 +676,10 @@ class ModelRouter:
                 if data_str == "[DONE]":
                     break
                 chunk = json.loads(data_str)
+                if chunk.get("error"):
+                    err_obj = chunk["error"]
+                    msg = err_obj.get("message", str(err_obj)) if isinstance(err_obj, dict) else str(err_obj)
+                    raise _ProviderHTTPError(503, f"SSE error: {msg}")
                 if isinstance(chunk.get("usage"), dict):
                     in_tok = int(chunk["usage"].get("prompt_tokens", in_tok))
                     out_tok = int(chunk["usage"].get("completion_tokens", out_tok))
@@ -577,7 +687,15 @@ class ModelRouter:
                 choices = chunk.get("choices") or []
                 if not choices:
                     continue
+                if choices[0].get("finish_reason"):
+                    finish_reason = str(choices[0]["finish_reason"])
                 delta = choices[0].get("delta") or {}
+                t_chunk = delta.get("reasoning_content") or delta.get("reasoning")
+                if t_chunk:
+                    t_str = str(t_chunk)
+                    thought_parts.append(t_str)
+                    if on_thinking is not None:
+                        on_thinking(t_str)
                 text = delta.get("content")
                 if text:
                     content_parts.append(text)
@@ -593,6 +711,11 @@ class ModelRouter:
                     if fn.get("arguments"):
                         entry["args"].append(str(fn["arguments"]))
 
+        if finish_reason == "length":
+            note = "\n\n[Ответ обрезан по лимиту max_tokens]"
+            content_parts.append(note)
+            on_token(note)
+
         tcalls = [
             ToolCall(
                 id=entry["id"],
@@ -606,6 +729,7 @@ class ModelRouter:
             provider=cfg.provider,
             model=cfg.model,
             content="".join(content_parts),
+            thinking="".join(thought_parts),
             tool_calls=tcalls,
             input_tokens=in_tok,
             output_tokens=out_tok,
@@ -702,9 +826,14 @@ class ModelRouter:
         data = self._post_json(url, payload, headers, cfg.timeout)
 
         text_parts: List[str] = []
+        thought_parts: List[str] = []
         tcalls: List[ToolCall] = []
         for block in data.get("content", []):
-            if block.get("type") == "text":
+            if block.get("type") == "thinking":
+                t = block.get("thinking", "")
+                if t:
+                    thought_parts.append(str(t))
+            elif block.get("type") == "text":
                 text_parts.append(block.get("text", ""))
             elif block.get("type") == "tool_use":
                 tcalls.append(ToolCall(
@@ -722,6 +851,7 @@ class ModelRouter:
             provider=cfg.provider,
             model=cfg.model,
             content="\n".join(text_parts),
+            thinking="\n".join(thought_parts),
             tool_calls=tcalls,
             input_tokens=in_tok,
             output_tokens=out_tok,
@@ -736,9 +866,13 @@ class ModelRouter:
         messages: List[LLMMessage],
         tools: Optional[List[Dict[str, Any]]],
         on_token: Callable[[str], None],
+        *,
+        on_thinking: Optional[Callable[[str], None]] = None,
+        cancel_event: Optional[threading.Event] = None,
     ) -> LLMResponse:
         url, payload, headers = self._anthropic_request(cfg, messages, tools, stream=True)
         text_parts: List[str] = []
+        thought_parts: List[str] = []
         tool_blocks: Dict[int, Dict[str, Any]] = {}
         in_tok = 0
         out_tok = 0
@@ -746,6 +880,7 @@ class ModelRouter:
 
         with self._open_stream(url, payload, headers, cfg.timeout) as resp:
             for raw_line in resp:
+                self._check_cancel(cancel_event)
                 line = raw_line.decode('utf-8', errors='replace').strip()
                 if not line.startswith("data:"):
                     continue
@@ -754,6 +889,10 @@ class ModelRouter:
                     continue
                 ev = json.loads(data_str)
                 ev_type = ev.get("type")
+                if ev_type == "error":
+                    err_obj = ev.get("error") or {}
+                    msg = err_obj.get("message", str(err_obj)) if isinstance(err_obj, dict) else str(err_obj)
+                    raise _ProviderHTTPError(503, f"SSE error: {msg}")
                 if ev_type == "message_start":
                     usage = (ev.get("message") or {}).get("usage") or {}
                     in_tok = int(usage.get("input_tokens", in_tok))
@@ -770,7 +909,13 @@ class ModelRouter:
                 elif ev_type == "content_block_delta":
                     idx = int(ev.get("index", 0))
                     delta = ev.get("delta") or {}
-                    if delta.get("type") == "text_delta":
+                    if delta.get("type") == "thinking_delta":
+                        t_chunk = delta.get("thinking", "")
+                        if t_chunk:
+                            thought_parts.append(t_chunk)
+                            if on_thinking is not None:
+                                on_thinking(t_chunk)
+                    elif delta.get("type") == "text_delta":
                         chunk = delta.get("text", "")
                         if chunk:
                             text_parts.append(chunk)
@@ -796,6 +941,7 @@ class ModelRouter:
             provider=cfg.provider,
             model=cfg.model,
             content="".join(text_parts),
+            thinking="".join(thought_parts),
             tool_calls=tcalls,
             input_tokens=in_tok,
             output_tokens=out_tok,
@@ -889,13 +1035,23 @@ class ModelRouter:
         text_parts: List[str],
         tcalls: List[ToolCall],
         on_token: Optional[Callable[[str], None]] = None,
+        *,
+        thought_parts: Optional[List[str]] = None,
+        on_thinking: Optional[Callable[[str], None]] = None,
     ) -> None:
         candidates = data.get("candidates") or []
         if not candidates:
             return
         parts = (candidates[0].get("content") or {}).get("parts") or []
         for part in parts:
-            if "text" in part and not part.get("thought"):
+            if "text" in part and part.get("thought"):
+                t_chunk = str(part.get("text") or "")
+                if t_chunk:
+                    if thought_parts is not None:
+                        thought_parts.append(t_chunk)
+                    if on_thinking is not None:
+                        on_thinking(t_chunk)
+            elif "text" in part:
                 chunk = str(part.get("text") or "")
                 if chunk:
                     text_parts.append(chunk)
@@ -934,8 +1090,9 @@ class ModelRouter:
         data = self._post_json(url, payload, headers, cfg.timeout)
 
         text_parts: List[str] = []
+        thought_parts: List[str] = []
         tcalls: List[ToolCall] = []
-        self._parse_gemini_parts(data, text_parts, tcalls)
+        self._parse_gemini_parts(data, text_parts, tcalls, thought_parts=thought_parts)
 
         candidates = data.get("candidates") or []
         finish_reason = str(candidates[0].get("finishReason") or "") if candidates else ""
@@ -952,6 +1109,7 @@ class ModelRouter:
             provider=cfg.provider,
             model=cfg.model,
             content=content,
+            thinking="".join(thought_parts),
             tool_calls=tcalls,
             input_tokens=in_tok,
             output_tokens=out_tok,
@@ -965,9 +1123,13 @@ class ModelRouter:
         messages: List[LLMMessage],
         tools: Optional[List[Dict[str, Any]]],
         on_token: Callable[[str], None],
+        *,
+        on_thinking: Optional[Callable[[str], None]] = None,
+        cancel_event: Optional[threading.Event] = None,
     ) -> LLMResponse:
         url, payload, headers = self._gemini_request(cfg, messages, tools, stream=True)
         text_parts: List[str] = []
+        thought_parts: List[str] = []
         tcalls: List[ToolCall] = []
         in_tok = 0
         out_tok = 0
@@ -975,6 +1137,7 @@ class ModelRouter:
 
         with self._open_stream(url, payload, headers, cfg.timeout) as resp:
             for raw_line in resp:
+                self._check_cancel(cancel_event)
                 line = raw_line.decode('utf-8', errors='replace').strip()
                 if not line.startswith("data:"):
                     continue
@@ -984,10 +1147,17 @@ class ModelRouter:
                 try:
                     chunk = json.loads(data_str)
                 except json.JSONDecodeError:
-                    if text_parts or tcalls:
+                    if text_parts or thought_parts or tcalls:
                         break
                     raise
-                self._parse_gemini_parts(chunk, text_parts, tcalls, on_token=on_token)
+                self._parse_gemini_parts(
+                    chunk,
+                    text_parts,
+                    tcalls,
+                    on_token=on_token,
+                    thought_parts=thought_parts,
+                    on_thinking=on_thinking,
+                )
                 candidates = chunk.get("candidates") or []
                 if candidates and candidates[0].get("finishReason"):
                     finish_reason = str(candidates[0]["finishReason"])
@@ -1010,6 +1180,7 @@ class ModelRouter:
             provider=cfg.provider,
             model=cfg.model,
             content=content,
+            thinking="".join(thought_parts),
             tool_calls=tcalls,
             input_tokens=in_tok,
             output_tokens=out_tok,
@@ -1063,6 +1234,7 @@ class ModelRouter:
             provider=cfg.provider,
             model=cfg.model,
             content=msg.get("content") or "",
+            thinking=str(msg.get("thinking") or ""),
             tool_calls=tcalls,
             input_tokens=in_tok,
             output_tokens=out_tok,
@@ -1076,20 +1248,31 @@ class ModelRouter:
         messages: List[LLMMessage],
         tools: Optional[List[Dict[str, Any]]],
         on_token: Callable[[str], None],
+        *,
+        on_thinking: Optional[Callable[[str], None]] = None,
+        cancel_event: Optional[threading.Event] = None,
     ) -> LLMResponse:
         url, payload = self._ollama_request(cfg, messages, tools, stream=True)
         content_parts: List[str] = []
+        thought_parts: List[str] = []
         tcalls: List[ToolCall] = []
         in_tok = 0
         out_tok = 0
 
         with self._open_stream(url, payload, {}, cfg.timeout) as resp:
             for raw_line in resp:
+                self._check_cancel(cancel_event)
                 line = raw_line.decode('utf-8', errors='replace').strip()
                 if not line:
                     continue
                 obj = json.loads(line)
                 msg = obj.get("message") or {}
+                t_chunk = msg.get("thinking") or ""
+                if t_chunk:
+                    t_str = str(t_chunk)
+                    thought_parts.append(t_str)
+                    if on_thinking is not None:
+                        on_thinking(t_str)
                 chunk = msg.get("content") or ""
                 if chunk:
                     content_parts.append(chunk)
@@ -1109,6 +1292,7 @@ class ModelRouter:
             provider=cfg.provider,
             model=cfg.model,
             content="".join(content_parts),
+            thinking="".join(thought_parts),
             tool_calls=tcalls,
             input_tokens=in_tok,
             output_tokens=out_tok,

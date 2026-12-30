@@ -61,6 +61,7 @@ class LSPClient:
         self._reader: Optional[threading.Thread] = None
         self._next_id = 1
         self._versions: Dict[str, int] = {}
+        self._last_timed_out = False
 
     def is_alive(self) -> bool:
         return self._proc is not None and self._proc.poll() is None
@@ -204,8 +205,9 @@ class LSPClient:
                 return msg
         return None
 
-    def check_file(self, file_path: Path, language_id: str, max_messages: int = 30) -> List[LSPDiagnostic]:
+    def check_file(self, file_path: Path, language_id: str, max_messages: int = 200) -> List[LSPDiagnostic]:
         """Открывает или обновляет файл в LSP-сервере и ждёт publishDiagnostics."""
+        self._last_timed_out = False
         self.start()
         uri = file_path.resolve().as_uri()
         text = file_path.read_text(encoding='utf-8', errors='replace')
@@ -317,9 +319,10 @@ class LSPManager:
 
         errors = [d for d in diagnostics if d.severity == "ERROR"]
         ok = not errors
-        status = (
-            f"LSP ({cmd[0]}): OK"
-            if not diagnostics
-            else f"LSP ({cmd[0]}): {len(errors)} ошибок, {len(diagnostics) - len(errors)} прочих диагностик"
-        )
+        if client._last_timed_out:
+            status = f"LSP ({cmd[0]}): тайм-аут ожидания диагностик"
+        elif not diagnostics:
+            status = f"LSP ({cmd[0]}): OK"
+        else:
+            status = f"LSP ({cmd[0]}): {len(errors)} ошибок, {len(diagnostics) - len(errors)} прочих диагностик"
         return ok, diagnostics, status

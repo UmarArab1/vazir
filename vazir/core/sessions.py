@@ -27,6 +27,7 @@ class SessionRecord:
     total_cost_usd: float = 0.0
     total_input_tokens: int = 0
     total_output_tokens: int = 0
+    total_steps: int = 0
     selection_mode: str = "auto"
     active_model: Optional[str] = None
     prompt_mode: str = "default"
@@ -85,6 +86,7 @@ class SessionManager:
             "total_cost_usd": rec.total_cost_usd,
             "total_input_tokens": rec.total_input_tokens,
             "total_output_tokens": rec.total_output_tokens,
+            "total_steps": rec.total_steps,
             "selection_mode": rec.selection_mode,
             "active_model": rec.active_model,
             "prompt_mode": rec.prompt_mode,
@@ -114,6 +116,7 @@ class SessionManager:
             total_cost_usd=float(raw.get("total_cost_usd", 0.0)),
             total_input_tokens=int(raw.get("total_input_tokens", 0)),
             total_output_tokens=int(raw.get("total_output_tokens", 0)),
+            total_steps=int(raw.get("total_steps", 0)),
             selection_mode=str(raw.get("selection_mode", "auto")),
             active_model=raw.get("active_model"),
             prompt_mode=str(raw.get("prompt_mode", "default")),

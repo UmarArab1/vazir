@@ -1,12 +1,12 @@
 """Тесты для vazir.agent (ModelRouter, streaming, AgentLoop, /undo) и CLI парсера."""
 
 import io
+import threading
 import urllib.error
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from vazir.agent.loop import AgentLoop, AgentState
-import threading
 from vazir.agent.router import LLMMessage, LLMResponse, ModelRouter, RouterError, TaskCancelled, ToolCall
 from vazir.cli import _handle_slash_command, build_parser, run_interactive_tui
 from vazir.core.config import DEFAULT_CLI_SYSTEM_PROMPT, BudgetConfig, ModelConfig, VazirConfig, default_models
@@ -679,6 +679,227 @@ def test_textual_tui_model_select_visible_and_mentions_autocomplete(tmp_path: Pa
             assert ol.display is False
 
     asyncio.run(_run())
+
+
+def test_cancel_mid_tool_calls_keeps_valid_history_and_sse_errors(tmp_path: Path, monkeypatch):
+    (tmp_path / "a.txt").write_text("A", encoding="utf-8")
+    cfg = VazirConfig(models=[ModelConfig(name="fake", provider="ollama", model="fake")])
+    cfg.project.auto_lsp_check = False
+    ev = threading.Event()
+
+    class _CancelAfterFirstLoop(AgentLoop):
+        def dispatch_tool(self, call: ToolCall, *, state: Optional[AgentState] = None, step_idx: int = 0):
+            res = super().dispatch_tool(call, state=state, step_idx=step_idx)
+            ev.set()
+            return res
+
+    router = FakeRouter([
+        LLMResponse(
+            model_name="fake",
+            provider="ollama",
+            model="fake",
+            content="Running two tools",
+            tool_calls=[
+                ToolCall(id="tc_1", name="read_file", arguments={"path": "a.txt"}),
+                ToolCall(id="tc_2", name="read_file", arguments={"path": "a.txt"}),
+            ],
+        )
+    ])
+    loop = _CancelAfterFirstLoop(tmp_path, cfg, router=router, close_lsp_on_finish=False)
+    ans, st = loop.run("Read twice", cancel_event=ev)
+    assert "остановлена" in ans
+    tool_msgs = [m for m in st.messages if m.role == "tool"]
+    assert [m.tool_call_id for m in tool_msgs] == ["tc_1", "tc_2"]
+    assert "[cancelled by user]" in tool_msgs[1].content
+
+    # SSE-ошибка в потоке OpenAI / Anthropic должна вызывать RouterError (а не пустой ответ)
+    monkeypatch.setenv("OPENAI_API_KEY", "ok")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "ak")
+    oa_sse = b'data: {"error":{"message":"rate limited"}}\n'
+    monkeypatch.setattr(ModelRouter, "_open_stream", staticmethod(lambda *a, **kw: _FakeStreamResp(oa_sse)))
+    oa_router = ModelRouter(
+        [ModelConfig(name="oa", provider="openai", model="gpt-4.1", api_key_env="OPENAI_API_KEY")],
+        max_retries=0,
+    )
+    try:
+        oa_router.chat_stream([LLMMessage(role="user", content="hi")], on_token=lambda _: None)
+        assert False, "Expected RouterError on OpenAI SSE error"
+    except RouterError as e:
+        assert "rate limited" in str(e)
+
+    anth_sse = b'data: {"type":"error","error":{"message":"overloaded"}}\n'
+    monkeypatch.setattr(ModelRouter, "_open_stream", staticmethod(lambda *a, **kw: _FakeStreamResp(anth_sse)))
+    anth_router = ModelRouter(
+        [ModelConfig(name="anth", provider="anthropic", model="claude", api_key_env="ANTHROPIC_API_KEY")],
+        max_retries=0,
+    )
+    try:
+        anth_router.chat_stream([LLMMessage(role="user", content="hi")], on_token=lambda _: None)
+        assert False, "Expected RouterError on Anthropic SSE error"
+    except RouterError as e:
+        assert "overloaded" in str(e)
+
+
+def test_cli_new_load_cost_sync_and_write_stale_guard(tmp_path: Path, monkeypatch, capsys):
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+    monkeypatch.delenv("VAZIR_CONFIG_DIR", raising=False)
+
+    cfg = VazirConfig(models=[ModelConfig(name="local", provider="ollama", model="qwen")])
+    cfg.project.auto_lsp_check = False
+    router = ModelRouter(cfg.models)
+    lsp = LSPManager(tmp_path)
+    loop = AgentLoop(tmp_path, cfg, router=router)
+    ui = VazirUI(force_plain=True, enable_history=False)
+
+    (tmp_path / "f.py").write_text("v1\n", encoding="utf-8")
+    st = AgentState(messages=[LLMMessage(role="system", content="sys")])
+    r = loop.dispatch_tool(ToolCall(id="r1", name="read_file", arguments={"path": "f.py"}), state=st, step_idx=1)
+    assert r.ok
+    (tmp_path / "f.py").write_text("external\n", encoding="utf-8")
+    w_stale = loop.dispatch_tool(
+        ToolCall(id="w1", name="write_file", arguments={"path": "f.py", "content": "overwrite\n"}),
+        state=st,
+        step_idx=2,
+    )
+    assert not w_stale.ok and "перечитайте" in w_stale.output
+
+    # Проверка /new, /load, /cost с total_steps
+    from vazir.core.sessions import SessionManager
+    mgr = SessionManager(tmp_path)
+    rec = mgr.create_session("Saved")
+    rec.total_steps = 4
+    rec.total_input_tokens = 250
+    rec.total_output_tokens = 80
+    rec.total_cost_usd = 0.0123
+    mgr.save(rec)
+
+    assert _handle_slash_command(f"/load {rec.id}", tmp_path, cfg, router, lsp, loop, st, ui)
+    assert st.total_steps == 4
+    assert _handle_slash_command("/cost", tmp_path, cfg, router, lsp, loop, st, ui)
+    cost_out = capsys.readouterr().out
+    assert "4" in cost_out and "$0.0123" in cost_out
+
+    assert _handle_slash_command("/new Fresh", tmp_path, cfg, router, lsp, loop, st, ui)
+    assert st.total_steps == 0
+    assert st.total_cost_usd == 0.0
+
+
+def test_ux_model_selection_thinking_stream_and_ui_completer(tmp_path: Path, monkeypatch, capsys):
+    monkeypatch.setenv("GEMINI_API_KEY", "gk")
+    models = [
+        ModelConfig(name="openai-default", provider="openai", model="gpt-4.1", api_key_env="OPENAI_API_KEY"),
+        ModelConfig(name="gemini-default", provider="gemini", model="gemini-3.8-flash", api_key_env="GEMINI_API_KEY", priority=10),
+        ModelConfig(name="gemini-flash-lite", provider="gemini", model="gemini-3.5-flash-lite", api_key_env="GEMINI_API_KEY", tier="fast", priority=20),
+    ]
+    router = ModelRouter(models)
+    ready_rows, missing_notes = router.model_table_data()
+    assert [r["name"] for r in ready_rows] == ["gemini-default", "gemini-flash-lite"]
+    assert missing_notes == ["openai ($OPENAI_API_KEY)"]
+
+    # Выбор по однозначной подстроке
+    ok_sub, msg_sub = router.select_model("flash-lite")
+    assert ok_sub and router.active_model == "gemini-flash-lite"
+    assert "manual" in msg_sub
+
+    # Выбор по номеру через /model 1
+    cfg = VazirConfig(models=models)
+    lsp = LSPManager(tmp_path)
+    loop = AgentLoop(tmp_path, cfg, router=router)
+    ui = VazirUI(force_plain=True, enable_history=False, root=tmp_path)
+    state = AgentState(messages=[LLMMessage(role="system", content="sys")])
+    monkeypatch.setattr("vazir.cli.discover_ollama_models", lambda *a, **kw: [])
+    assert _handle_slash_command("/model 1", tmp_path, cfg, router, lsp, loop, state, ui)
+    assert router.active_model == "gemini-default"
+
+    # Автодополнение команд и @файлов в VazirUI
+    (tmp_path / "billing.py").write_text("x = 1\n", encoding="utf-8")
+    assert "/models" in ui._complete_token("/mod")
+    assert "@billing.py" in ui._complete_token("@bil")
+
+    # Стриминг мыслей отдельно от основного ответа (Gemini + OpenAI reasoning_content)
+    gem_sse = (
+        b'data: {"candidates":[{"content":{"parts":[{"thought":true,"text":"plan "},{"text":"Answer"}]}}]}\n'
+    )
+    monkeypatch.setattr(ModelRouter, "_open_stream", staticmethod(lambda *a, **kw: _FakeStreamResp(gem_sse)))
+    thoughts: List[str] = []
+    tokens: List[str] = []
+    gresp = router.chat_stream(
+        [LLMMessage(role="user", content="hi")],
+        on_token=tokens.append,
+        on_thinking=thoughts.append,
+    )
+    assert "".join(thoughts) == "plan "
+    assert "".join(tokens) == "Answer"
+    assert gresp.thinking == "plan "
+
+    monkeypatch.setenv("OPENAI_API_KEY", "ok")
+    oa_sse = (
+        b'data: {"choices":[{"delta":{"reasoning_content":"step1 "}}]}\n'
+        b'data: {"choices":[{"delta":{"content":"Done"}}]}\n'
+        b'data: [DONE]\n'
+    )
+    monkeypatch.setattr(ModelRouter, "_open_stream", staticmethod(lambda *a, **kw: _FakeStreamResp(oa_sse)))
+    oa_router = ModelRouter([ModelConfig(name="oa", provider="openai", model="o3", api_key_env="OPENAI_API_KEY")])
+    oa_thoughts: List[str] = []
+    oa_tokens: List[str] = []
+    oresp = oa_router.chat_stream(
+        [LLMMessage(role="user", content="hi")],
+        on_token=oa_tokens.append,
+        on_thinking=oa_thoughts.append,
+    )
+    assert "".join(oa_thoughts) == "step1 "
+    assert "".join(oa_tokens) == "Done"
+    assert oresp.thinking == "step1 "
+
+    # Вывод мыслей и ответа через VazirUI в plain-режиме
+    ui.stream_thinking("step1")
+    ui.end_thinking_stream()
+    ui.stream_token("Done")
+    ui.end_stream()
+    out = capsys.readouterr().out
+    assert "[Мысли модели]" in out and "step1" in out and "Done" in out
+
+
+def test_session_title_ignores_auto_context_map_and_session_alias(tmp_path: Path, monkeypatch):
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+    monkeypatch.delenv("VAZIR_CONFIG_DIR", raising=False)
+
+    cfg = VazirConfig(models=[ModelConfig(name="local", provider="ollama", model="qwen")])
+    router = ModelRouter(cfg.models)
+    lsp = LSPManager(tmp_path)
+    loop = AgentLoop(tmp_path, cfg, router=router)
+    ui = VazirUI(force_plain=True, enable_history=False)
+
+    # Старый формат и новый формат [USER TASK] должны давать реальный заголовок запроса, а не имя каталога
+    rec_old = SessionRecord(id="20261230_1")
+    st_old = AgentState(messages=[
+        LLMMessage(role="system", content="sys"),
+        LLMMessage(role="user", content="[AUTO CONTEXT MAP (depth=2)]\nPROJECT CODE MAP: vazir | TOTAL FILES: 1\n\nvazir/\n└── a.py\n\nРеальный запрос пользователя"),
+    ])
+    state_to_session(rec_old, st_old, router, cfg)
+    assert rec_old.title == "Реальный запрос пользователя"
+
+    rec_new = SessionRecord(id="20261230_2")
+    st_new = AgentState(messages=[
+        LLMMessage(role="system", content="sys"),
+        LLMMessage(role="user", content="[AUTO CONTEXT MAP (depth=2)]\n\nvazir/\n\n[USER TASK]\nПочини тесты"),
+    ])
+    state_to_session(rec_new, st_new, router, cfg)
+    assert rec_new.title == "Почини тесты"
+
+    from vazir.core.sessions import SessionManager
+    mgr = SessionManager(tmp_path)
+    saved = mgr.create_session("Alpha")
+    saved.messages = [{"role": "user", "content": "hi"}]
+    mgr.save(saved)
+    st = AgentState(messages=[LLMMessage(role="system", content="sys")])
+    assert _handle_slash_command("/session", tmp_path, cfg, router, lsp, loop, st, ui)
+    assert _handle_slash_command("/session 1", tmp_path, cfg, router, lsp, loop, st, ui)
+    assert st.messages[-1].content == "hi"
 
 
 def test_router_gemini_function_calling_thought_signature_and_stream(monkeypatch):

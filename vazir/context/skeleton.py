@@ -22,7 +22,23 @@ class _LexState:
     in_quote: Optional[str] = None
 
 
-def _strip_comments_and_strings(line: str, state: _LexState) -> str:
+def _is_rust_char_literal(line: str, pos: int) -> bool:
+    """Отличает символьный литерал Rust ('x', '\\n') от lifetime ('a, 'static)."""
+    n = len(line)
+    if pos + 2 >= n:
+        return False
+    if line[pos + 1] == "\\":
+        i = pos + 2
+        while i < n:
+            if line[i] == "\\" and i + 1 < n:
+                i += 2
+                continue
+            return line[i] == "'"
+        return False
+    return line[pos + 2] == "'"
+
+
+def _strip_comments_and_strings(line: str, state: _LexState, *, is_rust: bool = False) -> str:
     """Возвращает код строки без комментариев и содержимого строковых/символьных литералов."""
     chars: List[str] = []
     i = 0
@@ -59,6 +75,10 @@ def _strip_comments_and_strings(line: str, state: _LexState) -> str:
             state.in_block_comment = True
             chars.extend((" ", " "))
             i += 2
+            continue
+        if ch == "'" and is_rust and not _is_rust_char_literal(line, i):
+            chars.append(ch)
+            i += 1
             continue
         if ch in ('"', "'", "`"):
             state.in_quote = ch
@@ -214,7 +234,7 @@ class UniversalSkeletonExtractor:
         return "\n".join(out_lines)
 
     @staticmethod
-    def extract_c_family(source_code: str) -> str:
+    def extract_c_family(source_code: str, *, is_rust: bool = False) -> str:
         """Срез тел функций для языков с фигурными скобками с учётом строк, комментариев и номеров строк."""
         kept: List[Tuple[str, str, int]] = []
         state = _LexState()
@@ -226,7 +246,7 @@ class UniversalSkeletonExtractor:
         lines = source_code.splitlines()
 
         for line_no, line in enumerate(lines, 1):
-            code_only = _strip_comments_and_strings(line, state)
+            code_only = _strip_comments_and_strings(line, state, is_rust=is_rust)
             opens = code_only.count("{")
             closes = code_only.count("}")
 
@@ -290,7 +310,7 @@ class UniversalSkeletonExtractor:
             '.dart', '.ts', '.tsx', '.js', '.jsx', '.java', '.kt', '.go', '.rs',
             '.cpp', '.c', '.h', '.hpp', '.cc', '.cs',
         }:
-            return cls.extract_c_family(source_code)
+            return cls.extract_c_family(source_code, is_rust=(ext == '.rs'))
         return source_code
 
 

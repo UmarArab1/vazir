@@ -235,6 +235,75 @@ def test_preview_patch_and_ui_confirm_edit(tmp_path: Path, monkeypatch, capsys):
     capsys.readouterr()
 
 
+def test_patch_no_checkpoint_on_fail_read_pagination_rust_lifetimes_and_cancel(tmp_path: Path):
+    import threading
+    from vazir.core.safety import SafetyManager
+    from vazir.tools.fs import patch_file
+
+    target = tmp_path / "demo.py"
+    target.write_text("x = 1\n", encoding="utf-8")
+    ok_fail, _ = patch_file(tmp_path, "demo.py", "missing", "y = 2")
+    assert not ok_fail
+    assert SafetyManager.list_checkpoints(tmp_path) == []
+
+    # edit_lines сохраняет ведущую пустую строку
+    ok_el, _ = edit_lines(target, 1, 1, "\nx = 2\n")
+    assert ok_el
+    assert target.read_text(encoding="utf-8") == "\nx = 2\n"
+
+    # read_file с max_lines показывает подсказку пагинации
+    big = tmp_path / "big.py"
+    big.write_text("\n".join(f"line_{i}" for i in range(1, 31)), encoding="utf-8")
+    ok_r, paged_out = read_file(tmp_path, "big.py", max_lines=10)
+    assert ok_r
+    assert "показаны строки 1-10 из 30" in paged_out
+
+    # Rust lifetimes не ломают извлечение скелета
+    rust_code = (
+        "pub fn parse<'a, 'b>(input: &'a str, tag: &'b str) -> &'a str {\n"
+        "    let ch = '\\n';\n"
+        "    let _ = ch;\n"
+        "    input\n"
+        "}\n"
+    )
+    skel_rs = UniversalSkeletonExtractor.extract(rust_code, tmp_path / "lib.rs")
+    assert "pub fn parse<'a, 'b>" in skel_rs
+    assert "{ /* ... */ } // L1-5" in skel_rs
+    assert "let ch =" not in skel_rs
+
+    # ExecutionRunner прерывается через cancel_event
+    ev = threading.Event()
+    ev.set()
+    ok_c, msg_c = ExecutionRunner.run_streaming(
+        'python -c "import time; time.sleep(5)"',
+        tmp_path,
+        confirm_fn=lambda _: True,
+        cancel_event=ev,
+    )
+    assert not ok_c
+    assert "CANCELLED" in msg_c
+
+    # LSP честно сообщает о таймауте вместо ложного OK
+    (tmp_path / "mod.py").write_text("x = 1\n", encoding="utf-8")
+    lsp = LSPManager(tmp_path, timeout=0.05)
+
+    class _TimeoutClient:
+        command = ["pyright-langserver", "--stdio"]
+        _last_timed_out = True
+
+        def check_file(self, file_path, language_id):
+            return []
+
+        def stop(self):
+            pass
+
+    lsp.resolve_server = lambda p: ("python", ["pyright-langserver", "--stdio"])  # type: ignore[method-assign]
+    lsp._clients["python"] = _TimeoutClient()  # type: ignore[assignment]
+    ok_lsp, diags_lsp, status_lsp = lsp.check_file("mod.py")
+    assert ok_lsp and diags_lsp == []
+    assert "тайм-аут" in status_lsp
+
+
 def test_runner_confirm_fn_lsp_and_ui(tmp_path: Path, capsys):
     assert ExecutionRunner.is_trusted("pytest -q")
     assert not ExecutionRunner.is_trusted("pytest; rm -rf /")

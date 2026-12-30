@@ -25,6 +25,10 @@ def fmt_size(n: int) -> str:
     return f"{n / 1024 ** 2:.1f} MB"
 
 
+def fmt_tokens(n: int) -> str:
+    return f"{n / 1000:.1f}k" if n >= 1000 else str(n)
+
+
 def estimate_tokens(text: str) -> int:
     return max(1, int(len(text) / 3.2)) if text else 0
 

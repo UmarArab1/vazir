@@ -4,37 +4,47 @@
 [![Python](https://img.shields.io/badge/python-%3E%3D3.10-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-Автономный локальный coding-агент `vazir` (ReAct-цикл, чекпоинты/откаты, LSP-обратная связь, потоковый рендер Markdown и TUI на `rich`) без обязательных внешних зависимостей.
+Автономный локальный coding-агент `vazir` (ReAct-цикл, чекпоинты/откаты, LSP-обратная связь, полноэкранный TUI на `textual`/`rich`, мультипровайдерный роутер моделей, сохранение сессий и самодиагностика) без обязательных внешних зависимостей.
 
 ## Ключевые возможности
 
-- **Мультипровайдерный каскад LLM** с потоковым стримингом и вызовом инструментов: OpenAI, Anthropic, Gemini, OpenRouter и локальная Ollama.
-- **Безопасные правки с чекпоинтами:** атомарная запись файлов (сохранение CRLF/LF), откат всей задачи (`/undo`) и пошаговый откат (`/rewind`), защита от выхода за пределы проекта и чтения секретов.
-- **Контекстный движок:** карта кода, дерево проекта, поиск файлов по маскам (`find_files`), `grep`, скелеты Python (AST) и C-family с диапазонами строк, постоянная память `.ai/NOTES.md`.
-- **LSP-обратная связь:** автоматическая диагностика изменённых файлов через `pyright-langserver`/`pylsp`, `typescript-language-server`, `rust-analyzer`, `gopls`.
-- **Песочница команд:** белый список доверенных команд, блокировка shell-инъекций, запрос подтверждения и завершение всего дерева процессов по таймауту.
+- **Полноэкранный TUI и компактный REPL:** TUI на `textual`/`rich` с левой панелью сессий, предпросмотром стриминга, блоком мыслей модели и `@file`-подсказками, а также классический REPL с `Tab`-дополнением и Markdown-рендером.
+- **Мультипровайдерный каскад LLM:** поддержка OpenAI, Anthropic, Gemini, OpenRouter и локальной Ollama (с автообнаружением локальных моделей), режимы выбора (`auto`, `primary`, `fast`, `manual`), стриминг ответа и мыслей модели.
+- **Управление сессиями (`SessionManager`):** автоматическое сохранение диалогов, токенов, шагов, стоимости и стека `/undo` по проектам в `~/.config/vazir/sessions`.
+- **Самодиагностика окружения (`vazir doctor` / `/doctor`):** проверка конфигов, переменных окружения API-ключей, доступности Ollama, git и LSP-серверов.
+- **Безопасные правки с чекпоинтами:** атомарная запись файлов (с сохранением CRLF/LF), откат всей задачи (`/undo`), пошаговый откат (`/rewind`), интерактивное подтверждение правок (`--confirm-edits`) и защита путей/секретов.
+- **Контекстный движок:** карта кода, дерево проекта, поиск файлов по маскам (`find_files`), `grep`, универсальный экстрактор скелетов (AST для Python и сканер для C-family) со строковыми диапазонами, постоянная память `.ai/NOTES.md`.
+- **LSP-обратная связь:** автодиагностика изменённых файлов через LSP-клиент (`pyright-langserver`/`pylsp`, `typescript-language-server`, `rust-analyzer`, `gopls`).
+- **Песочница команд:** белый список доверенных команд, блокировка инъекций, интерактивный запрос подтверждения и завершение процессов по таймауту.
 
 ## Структура репозитория
 
 ```text
 vazir/
-├── cli.py              # Интерактивный REPL/TUI и одноразовый режим (`vazir "задача"`)
+├── cli.py              # Парсер CLI аргументов, запуск REPL и одноразовых задач
+├── tui.py              # Полноэкранный текстовый интерфейс (TUI) на rich/textual с панелью сессий
 ├── ui.py               # Вывод на rich (diff, Markdown, стриминг) с fallback на stdout
 ├── core/
-│   ├── security.py     # is_secret, is_allowed, resolve_inside
-│   ├── safety.py       # SafetyManager (чекпоинты, /rewind и /undo задач)
-│   └── config.py       # Конфиг моделей, лимитов бюджета и правил проекта
+│   ├── config.py       # Загрузка и слияние многоуровневых конфигов (.json / .toml)
+│   ├── doctor.py       # Диагностика окружения, ключей, Ollama и LSP
+│   ├── safety.py       # Менеджер чекпоинтов, откат задач (/undo, /rewind)
+│   ├── security.py     # Фильтры секретов и проверка путей внутри проекта (is_secret, resolve_inside)
+│   ├── sessions.py     # Сохранение и загрузка сессий (SessionManager / SessionRecord)
+│   └── __init__.py
 ├── context/
-│   ├── mapper.py       # collect_files, render_tree, GitDetector
-│   ├── skeleton.py     # UniversalSkeletonExtractor (AST + C-family сканер) и UniversalImportTracer
-│   └── notes.py        # Память проекта .ai/NOTES.md
+│   ├── mapper.py       # Сканирование проекта, рендер дерева файлов, GitDetector
+│   ├── notes.py        # Управление локальной памятью проекта (.ai/NOTES.md)
+│   ├── skeleton.py     # Универсальный AST/C-family экстрактор скелетов кода
+│   └── __init__.py
 ├── tools/
-│   ├── fs.py           # read_file, write_file, patch_file, delete_file, grep, compute_diff
-│   ├── runner.py       # ExecutionRunner (allowlist + стриминг вывода)
-│   └── lsp.py          # JSON-RPC stdio-клиент к pyright / tsserver / rust-analyzer / gopls
+│   ├── fs.py           # Файловые инструменты (read, write, patch, delete, grep, diff)
+│   ├── lsp.py          # JSON-RPC клиент к pyright / tsserver / rust-analyzer / gopls
+│   ├── runner.py       # Выполнение команд в песочнице с лимитами и стримингом
+│   └── __init__.py
 └── agent/
-    ├── router.py       # Каскад моделей с потоковым стримингом (OpenAI / Anthropic / Gemini / OpenRouter / Ollama)
-    └── loop.py         # Автономный ReAct-цикл (LLM -> Tool Call -> LSP check -> Verification)
+    ├── loop.py         # Автономный ReAct-цикл (LLM -> Tool Call -> LSP check -> Verification)
+    ├── router.py       # Мультипровайдерный роутер моделей с каскадом и стримингом
+    └── __init__.py
 ```
 
 ## Установка
@@ -43,17 +53,23 @@ vazir/
 # Базовая установка (только стандартная библиотека Python >= 3.10)
 pip install -e .
 
-# С цветным TUI на rich
+# Классический REPL с историей и Tab-дополнением под Windows (prompt_toolkit)
+pip install -e ".[cli]"
+
+# С цветным интерфейсом на rich и полноэкранным TUI на textual
 pip install -e ".[tui]"
 
-# Полная установка для разработки (rich + tomli для Python 3.10 + pytest)
-pip install -e ".[tui,toml,dev]"
+# Полная установка для разработки (prompt_toolkit + rich + textual + tomli для Python 3.10 + pytest)
+pip install -e ".[cli,tui,toml,dev]"
 ```
 
 ## Запуск и флаги CLI
 
 ```bash
-# Интерактивный REPL/TUI
+# Полноэкранный TUI с панелью сессий
+vazir --tui
+
+# Интерактивный классический REPL
 vazir
 python -m vazir.cli
 python main.py
@@ -61,25 +77,35 @@ python main.py
 # Одноразовый автономный запуск задачи
 vazir "добавь unit-тесты для модуля config"
 
-# Явный выбор модели без перехода на резервные модели
-vazir --model anthropic-default --no-fallback "проведи аудит router.py"
+# Диагностика окружения
+vazir doctor
 ```
 
 | Флаг | Описание |
 |---|---|
 | `task` | Необязательная задача для автономного одноразового запуска |
+| `--tui` | Запустить полноэкранный TUI с левой панелью сессий |
+| `--classic` | Использовать минималистичный inline CLI (режим по умолчанию) |
+| `--mouse` | Включить захват мыши в TUI |
 | `--config <path>` | Путь к явному файлу конфигурации (`.json` или `.toml`) |
 | `--model <name>` | Имя конфигурации модели, ID модели или провайдер |
+| `--mode <mode>` | Режим автовыбора моделей (`auto`, `primary`, `fast`, `manual`) |
+| `--prompt-mode <mode>` | Выбор системного промпта (`default` или `custom`) |
 | `--no-fallback` | Запретить переключение на резервные модели каскада при ошибке |
 | `--yes`, `-y` | Автоматически подтверждать команды вне белого списка |
+| `--confirm-edits` | Запрашивать подтверждение перед каждой правкой файла |
 | `--plain` | Отключить `rich`-оформление (чистый текстовый вывод) |
-| `--version` | Показать версию `vazir` |
+| `--version` | Показать текущую версию `vazir` |
 
-## Команды интерактивного режима (REPL)
+## Команды интерактивного режима (REPL / TUI)
 
 | Команда | Назначение |
 |---|---|
 | `/help` | Список всех доступных команд |
+| `/doctor` | Запустить диагностику окружения и зависимостей |
+| `/sessions` | Показать список сохранённых сессий проекта |
+| `/load [id\|№]` | Загрузить сохранённую сессию по ID или номеру (алиас: `/session`) |
+| `/new [title]` | Создать новую сессию |
 | `/map` | Карта кодовых файлов проекта |
 | `/tree [depth]` | Дерево всех файлов проекта (с ограничением глубины) |
 | `/changed` | Список изменённых файлов в `git` |
@@ -91,12 +117,16 @@ vazir --model anthropic-default --no-fallback "проведи аудит router.
 | `/undo` | Откатить все изменения последней задачи агента |
 | `/rewind [id]` | Откат последнего или указанного чекпоинта |
 | `/exec <cmd>` | Выполнить команду через `ExecutionRunner` |
-| `/models` | Статус каскада моделей и активной модели |
-| `/model [name\|auto]` | Выбрать активную модель или вернуть каскад (`auto`) |
+| `/models` | Таблица доступных моделей и статус каскада |
+| `/model [name\|№\|auto]` | Выбрать модель по имени, подстроке или номеру (без аргумента — интерактивный выбор) |
+| `/mode [auto\|primary\|fast\|manual]` | Режим автовыбора моделей |
+| `/prompt [default\|custom\|<text>]` | Переключить или задать пользовательский системный промпт |
+| `/confirm-edits [on\|off]` | Подтверждение каждой правки перед записью на диск |
 | `/cost` | Статистика шагов, токенов и стоимости текущей сессии |
 | `/clear` | Очистить историю диалога (чекпоинты `/undo` сохраняются) |
+| `/config` | Показать пути к загруженным конфигурационным файлам |
 | `/lsp` | Показать обнаруженные локальные LSP-серверы |
-| `/exit` / `/quit` | Выход из REPL |
+| `/exit` / `/quit` | Выход из приложения |
 
 ## Конфигурация
 
@@ -108,7 +138,7 @@ vazir --model anthropic-default --no-fallback "проведи аудит router.
 ### Переменные окружения
 
 - Ключи API: `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY` (или `GOOGLE_API_KEY`), `OPENROUTER_API_KEY`.
-- Переопределение моделей/эндпоинтов по умолчанию: `VAZIR_OPENAI_MODEL`, `VAZIR_ANTHROPIC_MODEL`, `VAZIR_GEMINI_MODEL`, `VAZIR_OPENROUTER_MODEL`, `VAZIR_OLLAMA_MODEL`, `OPENAI_BASE_URL`, `ANTHROPIC_BASE_URL`, `GEMINI_BASE_URL`, `OLLAMA_HOST`.
+- Переопределение моделей/эндпоинтов по умолчанию: `VAZIR_OPENAI_MODEL`, `VAZIR_ANTHROPIC_MODEL`, `VAZIR_GEMINI_MODEL`, `VAZIR_OPENROUTER_MODEL`, `VAZIR_OLLAMA_MODEL`, `OPENAI_BASE_URL`, `ANTHROPIC_BASE_URL`, `GEMINI_BASE_URL`, `OLLAMA_HOST`, `VAZIR_CONFIG_DIR`.
 
 ### Пример `.vazir.json`
 

@@ -25,12 +25,10 @@ from vazir.core.config import (
     ensure_user_configs,
     load_config,
     merge_ollama_models,
-    save_models_config,
-    save_prompts_config,
 )
 from vazir.core.doctor import format_doctor_report, run_doctor
 from vazir.core.safety import SafetyManager
-from vazir.core.sessions import SessionManager
+from vazir.core.sessions import SessionManager, SessionRecord
 from vazir.tools.fs import grep, read_file
 from vazir.tools.lsp import LSPManager
 from vazir.tools.runner import ExecutionRunner
@@ -85,7 +83,7 @@ _HELP_SECTIONS: List[Tuple[str, List[Tuple[str, str]]]] = [
         [
             ("/sessions", "список сохранённых сессий проекта"),
             ("/new [title]", "создать новую сессию"),
-            ("/load <id>", "загрузить сессию по ID"),
+            ("/load [id|№]", "загрузить сессию по ID или номеру (алиас: /session)"),
             ("/confirm-edits [on|off]", "подтверждение каждой правки перед записью"),
             ("/doctor", "диагностика конфигов, ключей, Ollama и LSP"),
             ("/cost", "статистика шагов, токенов и стоимости сессии"),
@@ -104,7 +102,8 @@ def _build_plain_help() -> str:
         lines.append(f"\n[{section}]")
         for cmd, desc in rows:
             lines.append(f"  {cmd:<32} — {desc}")
-    lines.append("\nОбычный ввод без `/` отправляется в автономный ReAct-агент (AgentLoop).")
+    lines.append("\nВвод: @путь прикрепляет файл, Tab дополняет команды/@пути, ↑↓ история, Ctrl+C прерывает задачу.")
+    lines.append("Обычный ввод без `/` отправляется в автономный ReAct-агент (AgentLoop).")
     return "\n".join(lines)
 
 
@@ -154,6 +153,7 @@ def _show_help(ui: VazirUI) -> None:
             blocks.append(Text(section, style="bold yellow"))
             blocks.append(table)
             blocks.append(Text(""))
+        blocks.append(Text("Ввод: @путь — прикрепить файл · Tab — дополнение · ↑↓ — история · Ctrl+C — прервать", style="dim"))
         blocks.append(Text("Обычный ввод без `/` отправляется в автономный ReAct-агент (AgentLoop).", style="dim"))
         ui.console.print(
             Panel(
@@ -169,21 +169,41 @@ def _show_help(ui: VazirUI) -> None:
         ui.show_info(INTERACTIVE_HELP)
 
 
-def _show_models_status(ui: VazirUI, router: ModelRouter) -> None:
-    lines = router.status_lines()
+def _show_models_status(ui: VazirUI, router: ModelRouter) -> List[dict]:
+    ready_rows, missing_notes = router.model_table_data()
+    active = router.active_model or "auto"
+    fallback_tag = "on" if router.allow_fallback else "off"
+    title = f"Модели · режим: {router.selection_mode} · активная: {active} · fallback: {fallback_tag}"
     if _HAS_RICH and ui.console is not None:
-        active = router.active_model or "auto"
-        rows = [[s.strip()] for s in lines]
-        _render_table(
-            ui,
-            f"Каскад моделей · режим: {router.selection_mode} · активная: {active}",
-            [("Конфигурация", "")],
-            rows,
-        )
+        table_rows = [
+            [r["idx"], r["name"], r["provider"], r["model"], r["tier"], r["status"]]
+            for r in ready_rows
+        ]
+        if table_rows:
+            _render_table(
+                ui,
+                title,
+                [
+                    ("#", "dim"),
+                    ("Имя", "bold cyan"),
+                    ("Провайдер", ""),
+                    ("Модель", "dim"),
+                    ("Tier", ""),
+                    ("Статус", "green"),
+                ],
+                table_rows,
+            )
+        else:
+            ui.show_warning("Нет доступных моделей (проверьте API-ключи или запустите Ollama).")
+        if missing_notes:
+            ui.show_info("Нет API-ключей: " + ", ".join(missing_notes))
     else:
-        ui.show_info("Каскад моделей:")
-        for s in lines:
-            ui.show_info(s)
+        ui.show_info(title + ":")
+        for r in ready_rows:
+            ui.show_info(f"  {r['idx']}. {r['name']} ({r['provider']}: {r['model']}) [{r['tier']}, {r['status']}]")
+        if missing_notes:
+            ui.show_info("  Нет API-ключей: " + ", ".join(missing_notes))
+    return ready_rows
 
 
 def _handle_slash_command(
@@ -197,6 +217,7 @@ def _handle_slash_command(
     ui: VazirUI,
     *,
     auto_confirm: bool = False,
+    session_ref: Optional[dict[str, Optional[SessionRecord]]] = None,
 ) -> bool:
     """Обрабатывает slash-команду; возвращает False при запросе выхода."""
     cmd, _, arg = line.partition(" ")
@@ -318,10 +339,36 @@ def _handle_slash_command(
             router.models = list(cfg.models)
         _show_models_status(ui, router)
     elif cmd == "/model":
+        ollama_cfg = next((m for m in cfg.models if m.provider == "ollama"), None)
+        tags = discover_ollama_models(ollama_cfg.base_url if ollama_cfg else None, timeout=0.4)
+        if tags and merge_ollama_models(cfg, tags, base_url=ollama_cfg.base_url if ollama_cfg else None):
+            router.models = list(cfg.models)
+        ready_rows, _ = router.model_table_data()
         if not arg:
-            _show_models_status(ui, router)
+            ready_rows = _show_models_status(ui, router)
+            if ready_rows and sys.stdin.isatty():
+                try:
+                    choice = ui.prompt_input("Номер или имя модели (Enter — отмена): ")
+                except (EOFError, KeyboardInterrupt):
+                    choice = ""
+                if choice:
+                    target_arg = choice
+                    if choice.isdigit():
+                        idx_num = int(choice)
+                        if 1 <= idx_num <= len(ready_rows):
+                            target_arg = ready_rows[idx_num - 1]["name"]
+                    ok, msg = router.select_model(target_arg)
+                    if ok:
+                        cfg.selection_mode = router.selection_mode
+                        cfg.active_model = router.active_model
+                    (ui.show_info if ok else ui.show_warning)(msg)
         else:
-            ok, msg = router.select_model(arg)
+            target_arg = arg
+            if arg.isdigit():
+                idx_num = int(arg)
+                if 1 <= idx_num <= len(ready_rows):
+                    target_arg = ready_rows[idx_num - 1]["name"]
+            ok, msg = router.select_model(target_arg)
             if ok:
                 cfg.selection_mode = router.selection_mode
                 cfg.active_model = router.active_model
@@ -381,25 +428,27 @@ def _handle_slash_command(
             ui.show_info("Конфигурационные файлы: (используются встроенные настройки)")
         else:
             _render_table(ui, "Конфигурационные файлы", [("Раздел", "bold cyan"), ("Путь", "")], rows)
-    elif cmd == "/sessions":
+    elif cmd in ("/sessions", "/session") and not (cmd == "/session" and arg):
         mgr = SessionManager(root)
         items = mgr.list_sessions()
+        active_id = session_ref["record"].id if session_ref and session_ref.get("record") is not None else ""
         if not items:
             ui.show_info("Сохранённых сессий нет.")
         else:
             rows = [
                 [
-                    rec.id,
+                    str(idx),
+                    ("▸ " if rec.id == active_id else "") + rec.id,
                     rec.title or "Новая сессия",
                     f"{len(rec.messages)} msgs",
                     f"${getattr(rec, 'total_cost_usd', 0.0):.4f}",
                 ]
-                for rec in items
+                for idx, rec in enumerate(items, 1)
             ]
             _render_table(
                 ui,
                 "Сохранённые сессии",
-                [("ID", "bold cyan"), ("Заголовок", ""), ("История", "dim"), ("Стоимость", "green")],
+                [("#", "dim"), ("ID", "bold cyan"), ("Заголовок", ""), ("История", "dim"), ("Стоимость", "green")],
                 rows,
             )
     elif cmd == "/new":
@@ -407,30 +456,87 @@ def _handle_slash_command(
             state.messages = [LLMMessage(role="system", content=loop._build_system_prompt(state))]
             state.steps.clear()
             state.modified_files.clear()
+            state.undo_stack.clear()
+            state.undo_files.clear()
             state.read_cache.clear()
             state.file_read_versions.clear()
+            state.total_cost_usd = 0.0
+            state.total_input_tokens = 0
+            state.total_output_tokens = 0
+            state.total_steps = 0
+            state.last_steps = 0
+            state.last_input_tokens = 0
+            state.last_output_tokens = 0
+            state.last_cost_usd = 0.0
+            state.last_model = ""
         rec = SessionManager(root).create_session(
             title=arg or "Новая сессия",
             selection_mode=router.selection_mode,
             active_model=router.active_model,
             prompt_mode=cfg.prompts.active_prompt,
         )
+        if session_ref is not None:
+            session_ref["record"] = rec
         ui.show_info(f"Создана новая сессия: {rec.id}")
-    elif cmd == "/load":
-        if not arg:
-            ui.show_warning("Использование: /load <session_id>")
-            return True
-        rec = SessionManager(root).load(arg)
+    elif cmd in ("/load", "/session"):
+        mgr = SessionManager(root)
+        items = mgr.list_sessions()
+        target_id = arg
+        if not target_id:
+            if not items:
+                ui.show_info("Сохранённых сессий нет.")
+                return True
+            active_id = session_ref["record"].id if session_ref and session_ref.get("record") is not None else ""
+            rows = [
+                [
+                    str(idx),
+                    ("▸ " if item.id == active_id else "") + item.id,
+                    item.title or "Новая сессия",
+                    f"{len(item.messages)} msgs",
+                    f"${getattr(item, 'total_cost_usd', 0.0):.4f}",
+                ]
+                for idx, item in enumerate(items, 1)
+            ]
+            _render_table(
+                ui,
+                "Сохранённые сессии",
+                [("#", "dim"), ("ID", "bold cyan"), ("Заголовок", ""), ("История", "dim"), ("Стоимость", "green")],
+                rows,
+            )
+            if not sys.stdin.isatty():
+                return True
+            try:
+                target_id = ui.prompt_input("Номер или ID сессии (Enter — отмена): ")
+            except (EOFError, KeyboardInterrupt):
+                return True
+            if not target_id:
+                return True
+        if target_id.isdigit() and items:
+            idx_num = int(target_id)
+            if 1 <= idx_num <= len(items):
+                target_id = items[idx_num - 1].id
+        rec = mgr.load(target_id)
         if rec is None:
-            ui.show_warning(f"Сессия '{arg}' не найдена.")
+            matches = [item for item in items if item.id.startswith(target_id) or item.id.endswith(target_id)]
+            if len(matches) == 1:
+                rec = matches[0]
+        if rec is None:
+            ui.show_warning(f"Сессия '{target_id}' не найдена.")
             return True
         if rec.active_model:
             router.select_model(rec.active_model)
         elif rec.selection_mode:
             router.set_selection_mode(rec.selection_mode)
+        cfg.selection_mode = router.selection_mode
+        cfg.active_model = router.active_model
+        if rec.prompt_mode in PROMPT_MODES:
+            cfg.prompts.active_prompt = rec.prompt_mode
         if state is not None:
             loaded = session_to_state(rec, loop._build_system_prompt())
             state.messages = loaded.messages
+            state.steps.clear()
+            state.read_cache.clear()
+            state.file_read_versions.clear()
             state.modified_files = loaded.modified_files
             state.undo_stack = loaded.undo_stack
             state.undo_files = loaded.undo_files
@@ -438,13 +544,23 @@ def _handle_slash_command(
             state.total_cost_usd = loaded.total_cost_usd
             state.total_input_tokens = loaded.total_input_tokens
             state.total_output_tokens = loaded.total_output_tokens
+            state.total_steps = loaded.total_steps
+            loop.refresh_system_prompt(state)
+        if session_ref is not None:
+            session_ref["record"] = rec
         ui.show_info(f"Загружена сессия {rec.id}: {rec.title}")
     elif cmd == "/cost":
-        if state is None or not state.steps:
+        steps_count = state.total_steps or len(state.steps) if state is not None else 0
+        if state is None or (
+            steps_count == 0
+            and state.total_input_tokens == 0
+            and state.total_output_tokens == 0
+            and state.total_cost_usd == 0.0
+        ):
             ui.show_info("Статистика сессии пока пуста (0 шагов, $0.0000).")
         else:
             rows = [[
-                str(len(state.steps)),
+                str(steps_count),
                 str(state.total_input_tokens),
                 str(state.total_output_tokens),
                 f"${state.total_cost_usd:.4f}",
@@ -460,9 +576,12 @@ def _handle_slash_command(
             state.messages = [LLMMessage(role="system", content=loop._build_system_prompt(state))]
             state.steps.clear()
             state.modified_files.clear()
+            state.read_cache.clear()
+            state.file_read_versions.clear()
             state.total_cost_usd = 0.0
             state.total_input_tokens = 0
             state.total_output_tokens = 0
+            state.total_steps = 0
             state.last_steps = 0
             state.last_input_tokens = 0
             state.last_output_tokens = 0
@@ -490,8 +609,18 @@ def _create_loop(
     *,
     auto_confirm: bool,
     confirm_edits: Optional[bool] = None,
+    close_lsp_on_finish: bool = True,
 ) -> AgentLoop:
     def _on_event(kind: str, msg: str) -> None:
+        if kind == "thinking_start":
+            ui.start_thinking()
+            return
+        if kind == "thinking_end":
+            ui.stop_thinking()
+            return
+        if kind == "thinking_stream_end":
+            ui.end_thinking_stream()
+            return
         if kind == "stream_end":
             ui.end_stream()
             return
@@ -504,10 +633,12 @@ def _create_loop(
         lsp=lsp,
         on_event=_on_event,
         on_token=ui.stream_token,
+        on_thinking=ui.stream_thinking,
         confirm_fn=ui.confirm_command,
         edit_confirm_fn=ui.confirm_edit,
         auto_confirm=auto_confirm,
         confirm_edits=confirm_edits,
+        close_lsp_on_finish=close_lsp_on_finish,
     )
 
 
@@ -593,12 +724,22 @@ def run_interactive_tui(
     merge_ollama_models(cfg, discover_ollama_models(ollama_cfg.base_url if ollama_cfg else None, timeout=0.4))
     router = _init_router(cfg, ui, model=model, selection_mode=selection_mode, allow_fallback=allow_fallback)
     lsp = LSPManager(root)
-    loop = _create_loop(root, cfg, router, lsp, ui, auto_confirm=auto_confirm, confirm_edits=confirm_edits)
+    loop = _create_loop(
+        root,
+        cfg,
+        router,
+        lsp,
+        ui,
+        auto_confirm=auto_confirm,
+        confirm_edits=confirm_edits,
+        close_lsp_on_finish=False,
+    )
 
     cfg_label = str(cfg.source_path or cfg.user_config_path or cfg.config_files.get("cli", "")) or None
     sess_mgr = SessionManager(root)
     sessions_list = sess_mgr.list_sessions()
-    active_session_title = sessions_list[0].title if sessions_list else "новая сессия"
+    session_ref: dict[str, Optional[SessionRecord]] = {"record": None}
+    active_session_title = "новая сессия"
 
     avail = router.available_models()
     active_model = router.active_model or (avail[0].name if avail else "нет модели")
@@ -620,54 +761,86 @@ def run_interactive_tui(
         messages=[LLMMessage(role="system", content=loop._build_system_prompt())],
         prompt_mode=cfg.prompts.active_prompt,
     )
-    while True:
-        avail = router.available_models()
-        active_model = router.active_model or (avail[0].name if avail else "нет модели")
-        ui.set_prompt_context(
-            project_name=root.name,
-            session_title=active_session_title,
-            model_name=active_model,
-            selection_mode=router.selection_mode,
-            confirm_edits=loop.confirm_edits,
-            prompt_mode=state.prompt_mode or cfg.prompts.active_prompt,
-            session_count=len(sess_mgr.list_sessions()),
-        )
-        try:
-            line = ui.prompt_input("vazir> ")
-        except (EOFError, KeyboardInterrupt):
-            ui.show_info("\nВыход.")
-            return
-        if not line:
-            continue
 
-        if line.startswith("/"):
-            try:
-                if not _handle_slash_command(
-                    line, root, cfg, router, lsp, loop, state, ui, auto_confirm=auto_confirm
-                ):
-                    return
-            except KeyboardInterrupt:
-                ui.show_warning("Команда прервана (Ctrl+C).")
-            continue
-
-        try:
-            answer, state = loop.run(line, state=state)
-            ui.show_answer(answer, already_streamed=True)
-            if not answer.strip():
-                ui.show_warning("Модель вернула пустой ответ.")
-            ui.show_stats(
-                state.last_steps,
-                state.last_input_tokens,
-                state.last_output_tokens,
-                state.last_cost_usd,
-                state.last_model,
+    def _persist_repl_session() -> None:
+        rec = session_ref["record"]
+        if rec is None:
+            rec = sess_mgr.create_session(
+                selection_mode=router.selection_mode,
+                active_model=router.active_model,
+                prompt_mode=state.prompt_mode or cfg.prompts.active_prompt,
             )
-        except KeyboardInterrupt:
-            ui.end_stream()
-            ui.show_warning("Задача прервана (Ctrl+C). Сессия и чекпоинты /undo сохранены.")
-        except RouterError as e:
-            ui.end_stream()
-            ui.show_error(str(e))
+            session_ref["record"] = rec
+        state_to_session(rec, state, router, cfg)
+        sess_mgr.save(rec)
+
+    try:
+        while True:
+            avail = router.available_models()
+            active_model = router.active_model or (avail[0].name if avail else "нет модели")
+            rec_cur = session_ref["record"]
+            active_session_title = rec_cur.title if rec_cur is not None else "новая сессия"
+            ui.set_prompt_context(
+                project_name=root.name,
+                session_title=active_session_title,
+                session_id=rec_cur.id if rec_cur is not None else "",
+                model_name=active_model,
+                selection_mode=router.selection_mode,
+                confirm_edits=loop.confirm_edits,
+                prompt_mode=state.prompt_mode or cfg.prompts.active_prompt,
+                session_count=len(sess_mgr.list_sessions()),
+                root=root,
+            )
+            try:
+                line = ui.prompt_input("vazir> ")
+            except (EOFError, KeyboardInterrupt):
+                ui.show_info("\nВыход.")
+                return
+            if not line:
+                continue
+
+            if line.startswith("/"):
+                try:
+                    if not _handle_slash_command(
+                        line,
+                        root,
+                        cfg,
+                        router,
+                        lsp,
+                        loop,
+                        state,
+                        ui,
+                        auto_confirm=auto_confirm,
+                        session_ref=session_ref,
+                    ):
+                        return
+                except KeyboardInterrupt:
+                    ui.show_warning("Команда прервана (Ctrl+C).")
+                continue
+
+            try:
+                answer, state = loop.run(line, state=state)
+                _persist_repl_session()
+                ui.show_answer(answer, already_streamed=True)
+                if not answer.strip():
+                    ui.show_warning("Модель вернула пустой ответ.")
+                ui.show_stats(
+                    state.last_steps,
+                    state.last_input_tokens,
+                    state.last_output_tokens,
+                    state.last_cost_usd,
+                    state.last_model,
+                )
+            except KeyboardInterrupt:
+                ui.end_stream()
+                if any(m.role == "user" for m in state.messages):
+                    _persist_repl_session()
+                ui.show_warning("Задача прервана (Ctrl+C). Сессия и чекпоинты /undo сохранены.")
+            except RouterError as e:
+                ui.end_stream()
+                ui.show_error(str(e))
+    finally:
+        lsp.close_all()
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -677,8 +850,8 @@ def build_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Примеры:\n"
-            "  vazir                         запуск полноэкранного TUI\n"
-            "  vazir --classic               запуск классического REPL\n"
+            "  vazir                         запуск классического REPL (по умолчанию)\n"
+            "  vazir --tui                   запуск полноэкранного TUI с левой панелью сессий\n"
             "  vazir \"добавь тесты\"          одноразовый автономный запуск\n"
             "  vazir --model qwen --yes      указать модель и автоподтверждение команд"
         ),
