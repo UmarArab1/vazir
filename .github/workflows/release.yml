@@ -1,0 +1,116 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_call:
+    inputs:
+      tag:
+        required: false
+        type: string
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            asset: vazir-linux-x64
+            ext: tar.gz
+            sep: ":"
+          - os: windows-latest
+            asset: vazir-windows-x64
+            ext: zip
+            sep: ";"
+          - os: macos-latest
+            asset: vazir-macos-arm64
+            ext: tar.gz
+            sep: ":"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies and PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          pip install ".[cli]" pyinstaller
+
+      - name: Build standalone binary
+        shell: bash
+        run: |
+          DATA_ARGS="--add-data vazir/defaults${{ matrix.sep }}vazir/defaults"
+          if [ -d "vazir/web_static" ]; then
+            DATA_ARGS="$DATA_ARGS --add-data vazir/web_static${{ matrix.sep }}vazir/web_static"
+          fi
+          pyinstaller --noconfirm --clean --onedir --name vazir \
+            $DATA_ARGS \
+            --hidden-import vazir.core.doctor \
+            --hidden-import vazir.web \
+            main.py
+
+      - name: Smoke test binary
+        shell: bash
+        run: |
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            ./dist/vazir/vazir.exe --version
+            ./dist/vazir/vazir.exe doctor || true
+          else
+            ./dist/vazir/vazir --version
+            ./dist/vazir/vazir doctor || true
+          fi
+
+      - name: Package archive (POSIX)
+        if: runner.os != 'Windows'
+        run: |
+          cd dist
+          tar -czf "../${{ matrix.asset }}.${{ matrix.ext }}" vazir
+
+      - name: Package archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Compress-Archive -Path dist\vazir -DestinationPath "${{ matrix.asset }}.${{ matrix.ext }}" -Force
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: ${{ matrix.asset }}.${{ matrix.ext }}
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release_assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd release_assets
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          generate_release_notes: true
+          files: release_assets/*
