@@ -41,6 +41,11 @@ vazir/
 │   ├── lsp.py          # JSON-RPC клиент к pyright / tsserver / rust-analyzer / gopls
 │   ├── runner.py       # Выполнение команд в песочнице с лимитами и стримингом
 │   └── __init__.py
+├── backlog.py          # Пакетный решатель тикетов из .ai/tickets/ в отдельных ветках git
+├── web.py              # Состояние WebAppState, SSE-вещание, автоподбор порта и запуск Web UI
+├── web_routes.py       # HTTP/SSE диспетчер Web UI (делегирует в web_handlers/*)
+├── web_handlers/       # Доменные обработчики (sessions, settings, git, tickets, tasks)
+├── web_static/         # Модульный фронтенд (index/settings/tickets.html, partials/, js/, icons, PWA)
 └── agent/
     ├── loop.py         # Автономный ReAct-цикл (LLM -> Tool Call -> LSP check -> Verification)
     ├── router.py       # Мультипровайдерный роутер моделей с каскадом и стримингом
@@ -244,6 +249,22 @@ tier = "primary"
 - **Расширения:** совместимы с манифестами `vazir-extension.json`, `gemini-extension.json` и `.claude-plugin/plugin.json` (команда `/extensions add <path|git-url>`).
 - **MCP-серверы (`.mcp.json` / `mcpServers`):** поддержка `stdio` (с фильтрацией секретных переменных окружения хоста) и Streamable HTTP (`url` / `httpUrl`), подстановка `${ENV_VAR}` и импорт командой `/mcp import` из `~/.claude.json`, `~/.gemini/settings.json` и `~/.codex/config.toml`.
 - **Хуки:** поддержка `PreToolUse`/`BeforeTool`, `PostToolUse`/`AfterTool`/`after_edit` и `Stop`/`AfterAgent` (JSON через `stdin`, блокировка через `exit code 2` или `{"decision": "deny"}`, подтверждение проектных хуков).
+
+## Локальный Web UI (`vazir web` / `/web`)
+
+Запустить браузерный интерфейс можно командой `vazir web` (или `/web [port]` прямо из REPL). По умолчанию используется `http://127.0.0.1:8765/`; если порт занят, сервер автоматически выбирает ближайший свободный и сообщает об этом в консоль. Доступ защищён одноразовым токеном (`X-Vazir-Token` / `HttpOnly` cookie) и проверкой `Host`/`Origin`.
+
+- **Чат (`index.html`):** стриминг ответов и мыслей, группировка инструментов с живым выводом `cmd_line`, очередь сообщений при занятом агенте, подсветка синтаксиса без внешних библиотек, дерево файлов, просмотрщик с нумерацией строк и выбором диапазона `@path:L1-L2`, разбивка расходов `cost_by_model`, просмотр живых логов `bg_tasks`, пофайловый Git-модал (`Unified` / `Split` + авто-коммит), сохранение превью скриншотов и автопереподключение SSE (`reconnecting…`).
+- **Настройки (`settings.html`):** вкладки моделей/Ollama, бюджета и безопасности, системного промпта и `.ai/NOTES.md`, интерфейса, а также управление MCP (включая импорт), расширениями, хуками и запуском `Doctor --ping`.
+- **Тикеты (`tickets.html`):** создание, редактирование и удаление `.md`-тикетов в `.ai/tickets/`, запуск `run_backlog` с живым SSE-журналом и просмотр `git log` / `git diff` веток `vazir/*`.
+- **PWA:** подключён `manifest.webmanifest` — интерфейс можно установить из Chrome/Edge как отдельное окно приложения.
+
+| Горячая клавиша | Действие |
+|---|---|
+| `Ctrl+Enter` / `Enter` | Отправить сообщение (или поставить в очередь во время работы агента) |
+| `Ctrl+K` | Универсальная палитра (команды, файлы, сессии, модели) |
+| `Ctrl+V` | Вставить скриншот из буфера обмена |
+| `Esc` | Закрыть меню/модал или остановить выполняющуюся задачу |
 
 ## Тесты
 

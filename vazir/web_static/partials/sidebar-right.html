@@ -9,12 +9,16 @@
     </div>
     <div class="metric-row">
       <span id="ctx-label">ctx 0 / 120k</span>
-      <span id="cost-label">$0.0000</span>
+      <button type="button" class="cost-toggle-btn" id="btn-cost-breakdown" title="Показать расходы по моделям">
+        <svg class="ui-svg" width="13" height="13" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-coins"/></svg>
+        <span id="cost-label">$0.0000</span>
+      </button>
     </div>
     <div class="progress-track">
       <div class="progress-fill" id="ctx-progress"></div>
     </div>
     <div class="metric-sub" id="tokens-label">↑0 ↓0 tok</div>
+    <div class="cost-breakdown hidden" id="cost-breakdown"></div>
     <div class="panel-actions-row">
       <button class="btn btn-ghost btn-sm" id="btn-compact" title="Сжать историю диалога (/compact)">
         <svg class="ui-svg" width="13" height="13" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-compress"/></svg>

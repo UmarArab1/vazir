@@ -1,0 +1,14 @@
+{
+  "name": "vazir Web UI",
+  "short_name": "vazir",
+  "description": "Локальный веб-интерфейс автономного coding-агента vazir",
+  "start_url": "/index.html",
+  "display": "standalone",
+  "background_color": "#101214",
+  "theme_color": "#101214",
+  "icons": [
+    { "src": "vazir_logo/vazir_48.png", "sizes": "48x48", "type": "image/png" },
+    { "src": "vazir_logo/vazir_256.png", "sizes": "256x256", "type": "image/png" },
+    { "src": "vazir_logo/vazir_app_icon.png", "sizes": "512x512", "type": "image/png" }
+  ]
+}

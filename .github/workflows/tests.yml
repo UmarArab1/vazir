@@ -33,5 +33,16 @@ jobs:
       - name: Lint (syntax, undefined names, unused imports)
         run: ruff check --select E9,F63,F7,F82,F401 vazir tests
 
+      - name: Check Web UI JavaScript syntax
+        shell: bash
+        run: |
+          if command -v node >/dev/null 2>&1; then
+            for f in vazir/web_static/*.js vazir/web_static/js/*.js; do
+              node --check "$f"
+            done
+          else
+            echo "node not installed, skipping JS syntax check"
+          fi
+
       - name: Run tests
         run: pytest -v

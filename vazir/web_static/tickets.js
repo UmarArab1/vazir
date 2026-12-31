@@ -1,0 +1,182 @@
+/* Клиент страницы тикетов (.ai/tickets) для пакетного запуска backlog из Web UI. */
+(function () {
+  "use strict";
+
+  const C = window.VazirCommon;
+  const R = window.VazirRender;
+  const el = (id) => document.getElementById(id);
+
+  let currentTheme = C.applyTheme(C.getTheme());
+  let source = null;
+
+  function renderLogs(logs) {
+    const box = el("backlog-logs");
+    if (!Array.isArray(logs) || !logs.length) {
+      box.textContent = "Здесь появится лог автономного решения тикетов из .ai/tickets/.";
+      return;
+    }
+    box.textContent = logs.map((e) => `[${(e.level || "info").toUpperCase()}] ${e.message || ""}`).join("\n");
+    box.scrollTop = box.scrollHeight;
+  }
+
+  function renderTickets(data) {
+    const box = el("tickets-list");
+    const running = Boolean(data.running);
+    el("btn-run-backlog").disabled = running || !(data.tickets || []).length;
+    const loader = el("backlog-loader");
+    if (loader) loader.classList.toggle("hidden", !running);
+    const stTxt = el("backlog-status-text") || el("backlog-status");
+    stTxt.textContent = running
+      ? "выполняется..."
+      : data.last_exit_code === 0
+        ? "завершено (OK)"
+        : data.last_exit_code != null
+          ? `ошибка (${data.last_exit_code})`
+          : "ожидание";
+
+    const list = data.tickets || [];
+    if (!list.length) {
+      box.innerHTML = `<div class="empty-hint">Тикетов в .ai/tickets/ пока нет.</div>`;
+    } else {
+      box.innerHTML = list
+        .map(
+          (t) =>
+            `<article class="ticket-card vazir-enter">` +
+            `<div class="ticket-card-head">` +
+            `<div><strong>${R.escapeHtml(t.title)}</strong><div class="session-meta">${R.escapeHtml(t.filename)} · ${R.escapeHtml(t.updated_at)}</div></div>` +
+            `<div class="ticket-card-actions">` +
+            `<button class="btn btn-ghost btn-sm" data-edit-ticket="${R.escapeHtml(t.filename)}" title="Редактировать">${C.icon("edit-pencil", "", 13)}</button>` +
+            `<button class="btn btn-ghost btn-sm" data-del-ticket="${R.escapeHtml(t.filename)}" title="Удалить">${C.icon("trash", "", 13)}</button>` +
+            `</div>` +
+            `</div>` +
+            `<pre class="ticket-preview">${R.escapeHtml(t.content.slice(0, 600))}</pre>` +
+            `<div class="ticket-edit-box hidden" data-edit-box="${R.escapeHtml(t.filename)}">` +
+            `<textarea class="input mono-area" rows="6" data-edit-area="${R.escapeHtml(t.filename)}">${R.escapeHtml(t.content)}</textarea>` +
+            `<div class="ticket-edit-actions">` +
+            `<button class="btn btn-ghost btn-sm" data-cancel-edit="${R.escapeHtml(t.filename)}">Отмена</button>` +
+            `<button class="btn btn-primary btn-sm" data-save-edit="${R.escapeHtml(t.filename)}">${C.icon("check", "", 12)}<span>Сохранить</span></button>` +
+            `</div></div>` +
+            `</article>`
+        )
+        .join("");
+      box.querySelectorAll("[data-del-ticket]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const name = btn.getAttribute("data-del-ticket");
+          try {
+            const res = await C.api(`/api/tickets/${encodeURIComponent(name)}`, { method: "DELETE" });
+            renderTickets(res);
+            C.toast(`Удалён тикет: ${name}`, "ok");
+          } catch (err) {
+            C.toast(err.message, "err");
+          }
+        });
+      });
+    }
+    renderLogs(data.logs || []);
+  }
+
+  async function loadTickets() {
+    const res = await C.api("/api/tickets");
+    renderTickets(res);
+  }
+
+  async function viewBranch(branchName) {
+    try {
+      const r = await C.api(`/api/tickets/branches/diff?branch=${encodeURIComponent(branchName)}`);
+      el("branch-diff-title").textContent = `${r.base}..${r.branch}`;
+      el("branch-log-box").textContent = r.log || "(нет новых коммитов)";
+      el("branch-diff-box").innerHTML = R.renderDiffLines(r.diff || "");
+      el("branch-diff-wrap").classList.remove("hidden");
+    } catch (err) {
+      C.toast(err.message, "err");
+    }
+  }
+
+  async function loadBranches() {
+    const box = el("branches-list");
+    try {
+      const r = await C.api("/api/tickets/branches");
+      const list = r.branches || [];
+      if (!list.length) {
+        box.innerHTML = `<div class="empty-hint">Нет веток vazir/*</div>`;
+        return;
+      }
+      box.innerHTML = list
+        .map(
+          (b) =>
+            `<div class="stack-row branch-item" data-branch="${R.escapeHtml(b.name)}">` +
+            `<span class="stack-row-path">${C.icon("git-branch", "", 12)} ${R.escapeHtml(b.name)}</span>` +
+            `<span class="session-meta">${R.escapeHtml(b.date)}</span>` +
+            `</div>`
+        )
+        .join("");
+      box.querySelectorAll("[data-branch]").forEach((row) => {
+        row.addEventListener("click", () => viewBranch(row.getAttribute("data-branch")));
+      });
+    } catch (_) {
+      box.innerHTML = `<div class="empty-hint">Недоступно</div>`;
+    }
+  }
+
+  function connectSSE() {
+    if (source) source.close();
+    source = new EventSource(C.authUrl("/api/stream"));
+    source.addEventListener("backlog", (ev) => {
+      const data = JSON.parse(ev.data || "{}");
+      if (data.entry) {
+        const box = el("backlog-logs");
+        const prefix = `[${(data.entry.level || "info").toUpperCase()}] `;
+        if (box.textContent.startsWith("Здесь появится лог")) box.textContent = "";
+        box.textContent += (box.textContent ? "\n" : "") + prefix + (data.entry.message || "");
+        box.scrollTop = box.scrollHeight;
+      }
+      if (data.running === false) {
+        loadTickets().catch(() => {});
+      } else if (data.running === true) {
+        const loader = el("backlog-loader");
+        if (loader) loader.classList.remove("hidden");
+        const stTxt = el("backlog-status-text") || el("backlog-status");
+        stTxt.textContent = "выполняется...";
+        el("btn-run-backlog").disabled = true;
+      }
+    });
+  }
+
+  function bind() {
+    C.bindNavTokenLinks();
+    el("btn-theme").addEventListener("click", () => {
+      currentTheme = C.applyTheme(currentTheme === "dark" ? "light" : "dark");
+    });
+    el("btn-refresh-tickets").addEventListener("click", () => loadTickets().catch((e) => C.toast(e.message, "err")));
+    el("btn-create-ticket").addEventListener("click", async () => {
+      const title = el("ticket-title").value.trim();
+      const content = el("ticket-content").value.trim();
+      if (!title && !content) return C.toast("Введите заголовок или описание тикета", "err");
+      try {
+        const res = await C.api("/api/tickets", { method: "POST", body: { title, content } });
+        el("ticket-title").value = "";
+        el("ticket-content").value = "";
+        renderTickets(res);
+        C.toast(`Создан тикет: ${res.filename}`, "ok");
+      } catch (err) {
+        C.toast(err.message, "err");
+      }
+    });
+    el("btn-run-backlog").addEventListener("click", async () => {
+      try {
+        await C.api("/api/tickets/run", { method: "POST", body: {} });
+        C.toast("Запущена обработка тикетов (backlog)", "ok");
+        loadTickets();
+      } catch (err) {
+        C.toast(err.message, "err");
+      }
+    });
+  }
+
+  el("btn-refresh-branches").addEventListener("click", () => loadBranches());
+  el("btn-close-branch-diff").addEventListener("click", () => el("branch-diff-wrap").classList.add("hidden"));
+  bind();
+  loadTickets().catch((err) => C.toast(err.message, "err"));
+  loadBranches();
+  connectSSE();
+})();

@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16">
+  <g transform="translate(7.5 8.5)">
+    <g>
+      <animateTransform attributeName="transform" type="scale" values="0.8;1.08;0.8" dur="1.2s" repeatCount="indefinite"/>
+      <path d="M0 -6 1.5 -1.5 6 0 1.5 1.5 0 6 -1.5 1.5 -6 0 -1.5 -1.5Z" fill="#61D6D6">
+        <animate attributeName="opacity" values="0.45;1;0.45" dur="1.2s" repeatCount="indefinite"/>
+      </path>
+    </g>
+  </g>
+  <rect x="12" y="2" width="2" height="2" fill="#61D6D6" opacity="0.2">
+    <animate attributeName="opacity" values="0.15;1;0.15" dur="1.2s" begin="0.4s" repeatCount="indefinite"/>
+  </rect>
+  <rect x="2" y="2.5" width="1.5" height="1.5" fill="#61D6D6" opacity="0.2">
+    <animate attributeName="opacity" values="0.15;0.9;0.15" dur="1.2s" begin="0.8s" repeatCount="indefinite"/>
+  </rect>
+</svg>

@@ -11,6 +11,7 @@ from typing import List, Optional, Tuple
 from vazir.agent.loop import AgentLoop, AgentState
 from vazir.agent.router import LLMMessage, ModelRouter, RouterError
 from vazir.core.config import VazirConfig
+from vazir.core.security import is_secret
 from vazir.tools.lsp import LSPManager
 from vazir.ui import VazirUI
 
@@ -175,23 +176,51 @@ def run_backlog(
                 results.append(TicketResult(ticket_path.name, branch, False, "verification failed", state.last_steps, state.last_cost_usd))
                 break
 
-            # Удаляем файл тикета и коммитим результат.
+            # Индексируем только отслеживаемые правки и файлы, явно изменённые агентом (без случайных untracked и секретов).
+            ok_upd, upd_out = _git(root, "add", "-u")
+            if not ok_upd:
+                ui.show_error(f"git add -u не удался: {upd_out}")
+                results.append(TicketResult(ticket_path.name, branch, False, upd_out, state.last_steps, state.last_cost_usd))
+                break
+
+            new_files = [
+                rel for rel in dict.fromkeys(state.modified_files)
+                if (root / rel).is_file() and not is_secret(root / rel)
+            ]
+            if new_files:
+                ok_new, new_out = _git(root, "add", "--", *new_files)
+                if not ok_new:
+                    ui.show_error(f"git add новых файлов не удался: {new_out}")
+                    results.append(TicketResult(ticket_path.name, branch, False, new_out, state.last_steps, state.last_cost_usd))
+                    break
+
+            ticket_tracked, _ = _git(root, "ls-files", "--error-unmatch", "--", rel_ticket)
+            ticket_removed = False
+            ticket_backup = ticket_path.read_text(encoding="utf-8", errors="replace") if ticket_path.exists() else None
             try:
-                if ticket_path.exists():
+                if ticket_tracked:
+                    ok_rm, rm_out = _git(root, "rm", "--quiet", "--", rel_ticket)
+                    ticket_removed = ok_rm
+                    if not ok_rm:
+                        ui.show_warning(f"Не удалось выполнить git rm {rel_ticket}: {rm_out}")
+                elif ticket_path.exists():
                     ticket_path.unlink()
+                    ticket_removed = True
             except OSError as exc:
                 ui.show_warning(f"Не удалось удалить файл тикета {rel_ticket}: {exc}")
 
-            if _has_changes(root):
-                ok_add, add_out = _git(root, "add", "-A")
-                if not ok_add:
-                    ui.show_error(f"git add не удался: {add_out}")
-                    results.append(TicketResult(ticket_path.name, branch, False, add_out, state.last_steps, state.last_cost_usd))
-                    break
+            ok_staged, _ = _git(root, "diff", "--cached", "--quiet")
+            has_staged = not ok_staged
+            if has_staged:
                 first_line = next((ln.strip().lstrip("#").strip() for ln in ticket_text.splitlines() if ln.strip()), ticket_path.stem)
                 commit_msg = f"chore(backlog): {first_line[:60]}"
                 ok_cm, cm_out = _git(root, "commit", "-m", commit_msg)
                 if not ok_cm:
+                    if ticket_removed and ticket_backup is not None and not ticket_path.exists():
+                        try:
+                            ticket_path.write_text(ticket_backup, encoding="utf-8")
+                        except OSError:
+                            pass
                     ui.show_error(f"git commit не удался: {cm_out}")
                     results.append(TicketResult(ticket_path.name, branch, False, cm_out, state.last_steps, state.last_cost_usd))
                     break

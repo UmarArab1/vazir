@@ -1,0 +1,409 @@
+"""Обработчики настроек, моделей, заметок, MCP, расширений и Doctor."""
+
+from __future__ import annotations
+
+from http import HTTPStatus
+from typing import TYPE_CHECKING, Any, Dict, List, Tuple
+
+from vazir.cli_commands import apply_setting
+from vazir.context.extensions import install_extension, remove_extension
+from vazir.context.notes import add_note, load_notes, notes_path
+from vazir.core.config import (
+    ACCESS_LEVELS,
+    MAX_NOTES_BYTES,
+    MODEL_SELECTION_MODES,
+    PROMPT_MODES,
+    THINKING_LEVELS,
+    discover_ollama_models,
+    load_config,
+    merge_ollama_models,
+    save_cli_config,
+    save_models_config,
+    save_prompts_config,
+)
+from vazir.core.doctor import run_doctor
+from vazir.tools.fs import write_text
+from vazir.tools.mcp import import_external_mcp_configs
+
+if TYPE_CHECKING:
+    from vazir.web import WebAppState
+
+
+def get_settings_short(app: "WebAppState") -> Dict[str, Any]:
+    return {
+        "ok": True,
+        "settings": {
+            "access_level": app.loop.access_level,
+            "access_levels": list(ACCESS_LEVELS),
+            "plan_mode": bool(app.loop.plan_mode or app.state.plan_mode),
+            "confirm_edits": bool(app.loop.confirm_edits),
+            "thinking_level": app.router.thinking_level,
+            "thinking_levels": list(THINKING_LEVELS),
+            "selection_mode": app.router.selection_mode,
+            "selection_modes": list(MODEL_SELECTION_MODES),
+            "allow_fallback": bool(app.router.allow_fallback),
+            "active_prompt": app.cfg.prompts.active_prompt,
+            "prompt_modes": list(PROMPT_MODES),
+            "max_steps": app.cfg.budget.max_steps,
+            "max_cost_usd": app.cfg.budget.max_cost_usd,
+            "untrusted_external": bool(app.state.untrusted_external),
+        },
+    }
+
+
+def post_settings_short(app: "WebAppState", data: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+    applied: List[str] = []
+    errors: List[str] = []
+    if "access_level" in data:
+        lvl = str(data["access_level"]).strip().lower()
+        if lvl in ACCESS_LEVELS:
+            app.loop.access_level = lvl
+            app.cfg.project.access_level = lvl
+            app.loop.refresh_system_prompt(app.state)
+            applied.append(f"access_level={lvl}")
+        else:
+            errors.append(f"Invalid access_level: {lvl}")
+    if "plan_mode" in data:
+        pm = bool(data["plan_mode"])
+        app.loop.plan_mode = pm
+        app.state.plan_mode = pm
+        app.loop.refresh_system_prompt(app.state)
+        applied.append(f"plan_mode={pm}")
+    if data.get("untaint"):
+        app.state.untrusted_external = False
+        applied.append("untaint=true")
+
+    class _NoopUI:
+        def configure(self, _cfg: Any) -> None:
+            return
+
+    noop_ui: Any = _NoopUI()
+    for k, v in data.items():
+        if k in ("access_level", "plan_mode", "untaint", "persist"):
+            continue
+        val_str = ("on" if v else "off") if isinstance(v, bool) else str(v)
+        ok_s, msg_s = apply_setting(
+            k, val_str, app.cfg, app.router, app.loop, app.state, noop_ui, persist=bool(data.get("persist", False))
+        )
+        if ok_s:
+            applied.append(msg_s)
+        else:
+            errors.append(msg_s)
+    app.broadcast("state", app.snapshot_status())
+    return (
+        HTTPStatus.OK if not errors else HTTPStatus.BAD_REQUEST,
+        {"ok": not errors, "applied": applied, "errors": errors, "status": app.snapshot_status()},
+    )
+
+
+def get_settings_full(app: "WebAppState") -> Dict[str, Any]:
+    rows, missing = app.router.model_table_data()
+    model_details = [
+        {
+            "name": m.name,
+            "provider": m.provider,
+            "model": m.model,
+            "tier": m.tier,
+            "enabled": m.enabled,
+            "context_window": m.context_window,
+            "cost_per_1k_input": m.cost_per_1k_input,
+            "cost_per_1k_output": m.cost_per_1k_output,
+            "has_key": bool(m.resolve_api_key()) if m.provider != "ollama" else True,
+            "cooldown_remaining": app.router.cooldown_remaining(m.name),
+        }
+        for m in app.cfg.models
+    ]
+    return {
+        "ok": True,
+        "routing": {
+            "selection_mode": app.router.selection_mode,
+            "selection_modes": list(MODEL_SELECTION_MODES),
+            "active_model": app.router.active_model or "",
+            "allow_fallback": bool(app.router.allow_fallback),
+            "thinking_level": app.router.thinking_level,
+            "thinking_levels": list(THINKING_LEVELS),
+            "cooldown_sec": app.cfg.cooldown_sec,
+        },
+        "budget": {
+            "max_steps": app.cfg.budget.max_steps,
+            "max_cost_usd": app.cfg.budget.max_cost_usd,
+            "budget_warn_ratio": app.cfg.budget.budget_warn_ratio,
+            "max_context_tokens": app.cfg.budget.max_context_tokens,
+            "max_tool_output_chars": app.cfg.budget.max_tool_output_chars,
+        },
+        "project": {
+            "access_level": app.loop.access_level,
+            "access_levels": list(ACCESS_LEVELS),
+            "plan_mode": bool(app.loop.plan_mode or app.state.plan_mode),
+            "confirm_edits": bool(app.loop.confirm_edits),
+            "auto_lsp_check": bool(app.cfg.project.auto_lsp_check),
+            "auto_context_map": bool(app.cfg.project.auto_context_map),
+            "notes_enabled": bool(app.cfg.project.notes_enabled),
+            "allow_local_net": bool(app.cfg.project.allow_local_net),
+            "command_timeout": app.cfg.project.command_timeout,
+            "verification_commands": list(app.cfg.project.verification_commands),
+            "safe_command_prefixes": sorted(app.cfg.project.safe_command_prefixes),
+            "denied_command_patterns": sorted(app.cfg.project.denied_command_patterns),
+        },
+        "prompts": {
+            "active_prompt": app.cfg.prompts.active_prompt,
+            "prompt_modes": list(PROMPT_MODES),
+            "custom_prompt": app.cfg.prompts.custom_prompt,
+            "effective_prompt": app.loop._build_system_prompt(app.state),
+        },
+        "ui": {
+            "submit_key": app.cfg.ui.submit_key,
+            "auto_save_model": bool(app.cfg.ui.auto_save_model),
+            "terminal_title": bool(app.cfg.ui.terminal_title),
+            "notify_on_complete": bool(app.cfg.ui.notify_on_complete),
+            "notify_threshold_sec": app.cfg.ui.notify_threshold_sec,
+            "show_logo": bool(app.cfg.ui.show_logo),
+        },
+        "models": rows,
+        "model_details": model_details,
+        "missing": missing,
+        "tools": {
+            "mcp": app.loop.mcp.status_rows(),
+            "lsp": [
+                {"lang": lang, "cmd": " ".join(cmd)}
+                for lang, cmd in sorted(app.cached_lsp_servers().items())
+            ],
+            "skills": [
+                {"name": s.name, "source": s.source, "description": s.description}
+                for _, s in sorted(app.loop.extensions.skills.items())
+            ],
+            "commands": [
+                {"name": f"/{n}", "source": c.source, "description": c.description}
+                for n, c in sorted(app.loop.extensions.commands.items())
+            ],
+            "extensions": [
+                {
+                    "name": e.name,
+                    "version": e.version,
+                    "source": e.source,
+                    "enabled": e.enabled,
+                    "description": e.description,
+                }
+                for e in app.loop.extensions.extensions
+            ],
+            "hooks": [
+                {
+                    "event": h.event,
+                    "matcher": h.matcher,
+                    "command": h.command,
+                    "source": h.source,
+                    "trusted": bool(h.trusted),
+                }
+                for h in app.loop._all_hooks()
+            ],
+        },
+    }
+
+
+def post_settings_full(app: "WebAppState", data: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+    persist = bool(data.get("persist", False))
+    applied: List[str] = []
+    errors: List[str] = []
+
+    class _NoopUI:
+        def configure(self, _cfg: Any) -> None:
+            return
+
+    noop_ui: Any = _NoopUI()
+    if "access_level" in data:
+        lvl = str(data["access_level"]).strip().lower()
+        if lvl in ACCESS_LEVELS:
+            app.loop.access_level = lvl
+            app.cfg.project.access_level = lvl
+            applied.append(f"access_level={lvl}")
+        else:
+            errors.append(f"Invalid access_level: {lvl}")
+    if "plan_mode" in data:
+        pm = bool(data["plan_mode"])
+        app.loop.plan_mode = pm
+        app.state.plan_mode = pm
+        applied.append(f"plan_mode={pm}")
+    if "allow_local_net" in data:
+        app.cfg.project.allow_local_net = bool(data["allow_local_net"])
+        applied.append("allow_local_net")
+    if "command_timeout" in data:
+        try:
+            app.cfg.project.command_timeout = max(5, int(data["command_timeout"]))
+            applied.append("command_timeout")
+        except (TypeError, ValueError):
+            errors.append("Invalid command_timeout")
+    if "max_context_tokens" in data:
+        try:
+            app.cfg.budget.max_context_tokens = max(4000, int(data["max_context_tokens"]))
+            applied.append("max_context_tokens")
+        except (TypeError, ValueError):
+            errors.append("Invalid max_context_tokens")
+    if "max_tool_output_chars" in data:
+        try:
+            app.cfg.budget.max_tool_output_chars = max(500, int(data["max_tool_output_chars"]))
+            applied.append("max_tool_output_chars")
+        except (TypeError, ValueError):
+            errors.append("Invalid max_tool_output_chars")
+    if "verification_commands" in data and isinstance(data["verification_commands"], list):
+        app.cfg.project.verification_commands = [
+            str(x).strip() for x in data["verification_commands"] if str(x).strip()
+        ]
+        applied.append("verification_commands")
+    if "custom_prompt" in data:
+        app.cfg.prompts.custom_prompt = str(data["custom_prompt"] or "")
+        applied.append("custom_prompt")
+
+    handled = {
+        "persist",
+        "access_level",
+        "plan_mode",
+        "allow_local_net",
+        "command_timeout",
+        "max_context_tokens",
+        "max_tool_output_chars",
+        "verification_commands",
+        "custom_prompt",
+    }
+    for k, v in data.items():
+        if k in handled:
+            continue
+        val_str = ("on" if v else "off") if isinstance(v, bool) else str(v)
+        ok_s, msg_s = apply_setting(
+            k, val_str, app.cfg, app.router, app.loop, app.state, noop_ui, persist=False
+        )
+        if ok_s:
+            applied.append(msg_s)
+        else:
+            errors.append(msg_s)
+    app.loop.refresh_system_prompt(app.state)
+    if persist and not errors:
+        save_models_config(app.cfg)
+        save_cli_config(app.cfg)
+        save_prompts_config(app.cfg)
+    app.broadcast("state", app.snapshot_status())
+    return (
+        HTTPStatus.OK if not errors else HTTPStatus.BAD_REQUEST,
+        {"ok": not errors, "applied": applied, "errors": errors, "status": app.snapshot_status()},
+    )
+
+
+def list_models(app: "WebAppState") -> Dict[str, Any]:
+    rows, missing = app.router.model_table_data()
+    return {
+        "ok": True,
+        "models": rows,
+        "missing": missing,
+        "active_model": app.router.active_model or "",
+        "selection_mode": app.router.selection_mode,
+        "allow_fallback": app.router.allow_fallback,
+        "thinking_level": app.router.thinking_level,
+    }
+
+
+def select_model(app: "WebAppState", data: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+    target = str(data.get("model", "") or "").strip()
+    if not target:
+        return HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Missing model"}
+    ok, msg = app.router.select_model(target)
+    if ok:
+        app.cfg.selection_mode = app.router.selection_mode
+        app.cfg.active_model = app.router.active_model
+        if app.cfg.ui.auto_save_model:
+            save_models_config(app.cfg)
+        app.broadcast("state", app.snapshot_status())
+    return HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST, {"ok": ok, "message": msg, "status": app.snapshot_status()}
+
+
+def discover_ollama(app: "WebAppState", data: Dict[str, Any]) -> Dict[str, Any]:
+    ollama_cfg = next((m for m in app.cfg.models if m.provider == "ollama"), None)
+    base_url = ollama_cfg.base_url if ollama_cfg else None
+    tags = discover_ollama_models(base_url, timeout=1.5)
+    added = merge_ollama_models(app.cfg, tags, base_url=base_url) if tags else 0
+    if added:
+        app.router.models = list(app.cfg.models)
+        if data.get("persist"):
+            save_models_config(app.cfg)
+    rows, _ = app.router.model_table_data()
+    return {"ok": True, "discovered": tags, "added": added, "models": rows}
+
+
+def run_doctor_ping(app: "WebAppState") -> Dict[str, Any]:
+    checks = run_doctor(app.root, app.cfg, app.router, app.lsp, ping=True)
+    return {
+        "ok": not any(c.status == "ERR" for c in checks),
+        "checks": [{"status": c.status, "category": c.category, "message": c.message} for c in checks],
+    }
+
+
+def get_notes(app: "WebAppState") -> Dict[str, Any]:
+    return {"ok": True, "content": load_notes(app.root)}
+
+
+def post_notes(app: "WebAppState", data: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+    if "note" in data:
+        ok_n, msg_n = add_note(app.root, str(data.get("note", "")))
+        if ok_n:
+            app.loop.refresh_system_prompt(app.state)
+        return HTTPStatus.OK if ok_n else HTTPStatus.BAD_REQUEST, {
+            "ok": ok_n, "message": msg_n, "content": load_notes(app.root)
+        }
+    if "content" in data:
+        raw_txt = str(data.get("content", "") or "")
+        if len(raw_txt.encode("utf-8")) > MAX_NOTES_BYTES * 2:
+            return HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Заметки слишком большие"}
+        write_text(notes_path(app.root), raw_txt, "\n")
+        app.loop.refresh_system_prompt(app.state)
+        return HTTPStatus.OK, {"ok": True, "message": "Заметки сохранены", "content": load_notes(app.root)}
+    return HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Ожидается note или content"}
+
+
+def mcp_reload(app: "WebAppState") -> Dict[str, Any]:
+    app.loop.reload_extensions()
+    app.loop.mcp.discover_tools(force=True, auto_confirm=True)
+    app.loop.refresh_system_prompt(app.state)
+    return {
+        "ok": True,
+        "mcp": app.loop.mcp.status_rows(),
+        "skills_count": len(app.loop.extensions.skills),
+        "commands_count": len(app.loop.extensions.commands),
+        "extensions_count": len(app.loop.extensions.extensions),
+    }
+
+
+def mcp_import(app: "WebAppState") -> Dict[str, Any]:
+    count, imported, saved = import_external_mcp_configs(app.root, existing=app.cfg.mcp_servers)
+    if count:
+        reloaded = load_config(app.root)
+        app.cfg.mcp_servers = reloaded.mcp_servers
+        app.loop.config.mcp_servers = reloaded.mcp_servers
+        app.loop.reload_extensions()
+        app.loop.refresh_system_prompt(app.state)
+    return {
+        "ok": True,
+        "count": count,
+        "imported": imported,
+        "saved": str(saved) if saved else "",
+        "mcp": app.loop.mcp.status_rows(),
+    }
+
+
+def ext_install(app: "WebAppState", data: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+    src = str(data.get("source", "") or "").strip()
+    if not src:
+        return HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Укажите путь или git URL расширения"}
+    ok_e, msg_e = install_extension(src)
+    if ok_e:
+        app.loop.reload_extensions()
+        app.loop.refresh_system_prompt(app.state)
+    return HTTPStatus.OK if ok_e else HTTPStatus.BAD_REQUEST, {"ok": ok_e, "message": msg_e}
+
+
+def ext_remove(app: "WebAppState", data: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+    name = str(data.get("name", "") or "").strip()
+    if not name:
+        return HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Укажите имя расширения"}
+    ok_e, msg_e = remove_extension(name)
+    if ok_e:
+        app.loop.reload_extensions()
+        app.loop.refresh_system_prompt(app.state)
+    return HTTPStatus.OK if ok_e else HTTPStatus.BAD_REQUEST, {"ok": ok_e, "message": msg_e}

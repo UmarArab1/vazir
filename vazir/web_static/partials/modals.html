@@ -37,6 +37,7 @@
       </div>
       <div class="modal-head-actions">
         <div class="viewer-range-box hidden" id="viewer-range-box">
+          <svg class="ui-svg" width="13" height="13" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-hash"/></svg>
           <input id="viewer-line-start" class="input input-sm input-num" type="number" min="1" placeholder="от" />
           <input id="viewer-line-end" class="input input-sm input-num" type="number" min="1" placeholder="до" />
           <button class="btn btn-ghost btn-sm" id="btn-viewer-mention" title="Добавить ссылку в чат">
@@ -54,7 +55,7 @@
         </button>
       </div>
     </div>
-    <pre class="modal-code viewer-code" id="viewer-body"></pre>
+    <div class="viewer-body-wrap modal-code viewer-code" id="viewer-body"></div>
   </div>
 </div>
 
@@ -66,6 +67,16 @@
         <span>Git: изменения и коммит</span>
       </div>
       <div class="modal-head-actions">
+        <div class="diff-mode-toggle">
+          <button class="btn btn-ghost btn-sm btn-active" id="btn-diff-unified" type="button" title="Unified diff">
+            <svg class="ui-svg" width="13" height="13" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-rows-2"/></svg>
+            <span>Unified</span>
+          </button>
+          <button class="btn btn-ghost btn-sm" id="btn-diff-split" type="button" title="Split (side-by-side) diff">
+            <svg class="ui-svg" width="13" height="13" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-columns-2"/></svg>
+            <span>Split</span>
+          </button>
+        </div>
         <button class="btn btn-ghost btn-sm" id="btn-git-refresh">
           <svg class="ui-svg" width="13" height="13" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-refresh"/></svg>
           <span>Обновить</span>
@@ -76,11 +87,11 @@
         </button>
       </div>
     </div>
-    <pre class="modal-code git-status-box" id="git-status-body"></pre>
     <div class="git-commit-bar">
       <button class="btn btn-ghost btn-sm" id="btn-git-stage-all">Stage All (git add -A)</button>
       <button class="btn btn-ghost btn-sm" id="btn-git-gen-msg">
-        <svg class="ui-svg" width="13" height="13" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-sparkles"/></svg>
+        <svg class="ui-svg git-gen-static" width="13" height="13" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-sparkles"/></svg>
+        <img class="git-gen-spark hidden" src="vazir_logo/animations/git-gen-spark.svg" alt="" width="14" height="14" />
         <span>Сгенерировать сообщение</span>
       </button>
     </div>
@@ -91,7 +102,42 @@
         <span>Commit</span>
       </button>
     </div>
-    <pre class="modal-code viewer-code" id="git-diff-body"></pre>
+    <div class="git-modal-layout">
+      <div class="git-files-panel">
+        <div class="section-caption">Файлы</div>
+        <div class="list-stack git-files-list" id="git-files-list"></div>
+      </div>
+      <div class="git-diff-panel">
+        <div class="modal-code viewer-code git-diff-view" id="git-diff-body"></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="modal-backdrop hidden" id="task-logs-modal">
+  <div class="modal modal-wide modal-card">
+    <div class="modal-head">
+      <div class="modal-title modal-title-icon">
+        <svg class="ui-svg" width="15" height="15" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-terminal"/></svg>
+        <span id="task-logs-title">Логи задачи</span>
+        <span class="panel-pill" id="task-logs-status"></span>
+      </div>
+      <div class="modal-head-actions">
+        <button class="btn btn-ghost btn-sm" id="btn-task-logs-refresh">
+          <svg class="ui-svg" width="13" height="13" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-refresh"/></svg>
+          <span>Обновить</span>
+        </button>
+        <button class="btn btn-danger btn-sm hidden" id="btn-task-logs-stop">
+          <svg class="ui-svg" width="13" height="13" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-stop"/></svg>
+          <span>Stop</span>
+        </button>
+        <button class="btn btn-ghost btn-sm" id="btn-task-logs-close">
+          <svg class="ui-svg" width="14" height="14" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-close"/></svg>
+          <span>Закрыть</span>
+        </button>
+      </div>
+    </div>
+    <pre class="modal-code viewer-code" id="task-logs-body"></pre>
   </div>
 </div>
 

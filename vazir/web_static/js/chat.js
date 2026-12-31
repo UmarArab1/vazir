@@ -1,0 +1,705 @@
+/* Лента чата, стриминг, инструменты (+ живой вывод cmd_line), очередь сообщений и автодополнение. */
+(function () {
+  "use strict";
+
+  const R = window.VazirRender;
+  const C = window.VazirCommon;
+  const A = window.VazirApp;
+  const { state, el } = A;
+
+  function updatePromptOutline() {
+    const box = el("prompt-outline");
+    const users = Array.from(el("chat-feed").querySelectorAll(".msg.user"));
+    state.hasUserMessages = users.length > 0;
+    el("btn-retry").classList.toggle("hidden", !state.hasUserMessages || Boolean(state.status.busy));
+    if (!users.length) {
+      box.innerHTML = `<div class="empty-hint">Пока нет запросов</div>`;
+      return;
+    }
+    box.innerHTML = users
+      .map((node, idx) => {
+        const raw = (node.dataset.rawContent || "").replace(/\s+/g, " ").trim();
+        const label = raw.length > 42 ? raw.slice(0, 39) + "..." : raw || "Изображение";
+        return `<div class="stack-row"><span class="stack-row-path" data-jump-user="${idx}">${idx + 1}. ${R.escapeHtml(label)}</span></div>`;
+      })
+      .join("");
+    box.querySelectorAll("[data-jump-user]").forEach((row) => {
+      row.addEventListener("click", () => {
+        const target = users[Number(row.getAttribute("data-jump-user"))];
+        if (target) target.scrollIntoView({ behavior: "smooth", block: "start" });
+      });
+    });
+  }
+
+  function attachMessageActions(card, role, rawContent, index) {
+    const actions = card.querySelector(".msg-actions");
+    if (!actions) return;
+    actions.innerHTML = "";
+    if (rawContent && (role === "user" || role === "assistant")) {
+      const copyBtn = document.createElement("button");
+      copyBtn.className = "msg-action-btn copy-btn";
+      copyBtn.innerHTML = `${C.icon("copy", "", 12)}<span>Копировать</span>`;
+      copyBtn.addEventListener("click", () => {
+        C.copyText(rawContent, "Сообщение скопировано");
+        copyBtn.classList.add("copied");
+        setTimeout(() => copyBtn.classList.remove("copied"), 1000);
+      });
+      actions.appendChild(copyBtn);
+    }
+    if (typeof index === "number" && (role === "user" || role === "assistant")) {
+      const forkBtn = document.createElement("button");
+      forkBtn.className = "msg-action-btn";
+      forkBtn.setAttribute("data-fork-index", String(index));
+      forkBtn.innerHTML = `${C.icon("fork", "", 12)}<span>Fork</span>`;
+      forkBtn.addEventListener("click", () => forkSession(index));
+      actions.appendChild(forkBtn);
+    }
+  }
+
+  function appendMessage(role, content, index, extras) {
+    const feed = el("chat-feed");
+    const welcome = feed.querySelector(".welcome-empty");
+    if (welcome) welcome.remove();
+    const card = document.createElement("article");
+    card.className = `msg ${role} vazir-enter`;
+    const label = role === "user" ? "Вы" : role === "assistant" ? "vazir" : "Ошибка";
+    let thumbsHtml = "";
+    if (extras && Array.isArray(extras.thumbs) && extras.thumbs.length) {
+      thumbsHtml =
+        `<div class="msg-images-note">` +
+        extras.thumbs.map((t) => `<img class="msg-img-thumb" src="${t}" alt="attachment" />`).join("") +
+        `</div>`;
+    } else if (extras && extras.imagesCount > 0) {
+      thumbsHtml = `<div class="msg-images-note"><span class="msg-img-badge">${C.icon("image", "", 13)} Изображений: ${extras.imagesCount}</span></div>`;
+    }
+    const bodyHtml = role === "assistant" ? R.renderMarkdown(content) : R.escapeHtml(content).replace(/\n/g, "<br>");
+    card.innerHTML =
+      `<div class="msg-head"><span>${R.escapeHtml(label)}</span><div class="msg-actions"></div></div>` +
+      thumbsHtml +
+      `<div class="msg-body">${bodyHtml}</div>`;
+    card.dataset.rawContent = content || "";
+    attachMessageActions(card, role, content, index);
+    feed.appendChild(card);
+    if (role === "user") updatePromptOutline();
+    A.scrollFeedBottom(false);
+    return card;
+  }
+
+  function ensureThinkingBox() {
+    if (!state.thinkingEl) {
+      const feed = el("chat-feed");
+      const welcome = feed.querySelector(".welcome-empty");
+      if (welcome) welcome.remove();
+      const det = document.createElement("details");
+      det.className = "thinking-box active vazir-enter";
+      det.open = localStorage.getItem("vazir_expand_think") === "1";
+      state.thinkingStartTs = Date.now();
+      det.innerHTML =
+        `<summary>` +
+        `${C.icon("chevron-right", "chevron-icon", 14)}` +
+        `<img class="thinking-pulse-icon" src="vazir_logo/animations/thinking-pulse.svg" alt="" width="14" height="14" />` +
+        `<span class="thinking-label">Мысли модели (0.0s)</span>` +
+        `</summary><pre></pre>`;
+      feed.appendChild(det);
+      state.thinkingEl = det;
+      state.thinkingTimer = setInterval(() => {
+        if (!state.thinkingEl) return;
+        const sec = ((Date.now() - state.thinkingStartTs) / 1000).toFixed(1);
+        const lbl = state.thinkingEl.querySelector(".thinking-label");
+        if (lbl) lbl.textContent = `Мысли модели (${sec}s)`;
+      }, 200);
+    }
+    return state.thinkingEl;
+  }
+
+  function finishThinkingBox() {
+    if (state.thinkingTimer) {
+      clearInterval(state.thinkingTimer);
+      state.thinkingTimer = null;
+    }
+    if (state.thinkingEl) {
+      state.thinkingEl.classList.remove("active");
+      const pulse = state.thinkingEl.querySelector(".thinking-pulse-icon");
+      if (pulse) pulse.outerHTML = C.icon("brain", "", 13);
+      const sec = ((Date.now() - state.thinkingStartTs) / 1000).toFixed(1);
+      const lbl = state.thinkingEl.querySelector(".thinking-label");
+      if (lbl) lbl.textContent = `Мысли модели (${sec}s)`;
+      state.thinkingEl = null;
+    }
+  }
+
+  function ensureToolGroup() {
+    if (!state.toolGroupEl) {
+      const feed = el("chat-feed");
+      const welcome = feed.querySelector(".welcome-empty");
+      if (welcome) welcome.remove();
+      const det = document.createElement("details");
+      det.className = "tool-group vazir-enter";
+      det.open = false;
+      det.innerHTML =
+        `<summary>` +
+        `<span class="tg-left">${C.icon("chevron-right", "chevron-icon", 13)}${C.icon("wrench", "", 13)}<span class="tg-title">Инструменты (0)</span></span>` +
+        `<span class="tg-status">выполнение...</span>` +
+        `</summary>` +
+        `<div class="tool-group-list"></div>`;
+      feed.appendChild(det);
+      state.toolGroupEl = det;
+      state.toolStats = { total: 0, ok: 0, fail: 0 };
+    }
+    return state.toolGroupEl;
+  }
+
+  function updateToolGroupSummary() {
+    if (!state.toolGroupEl) return;
+    const { total, ok, fail } = state.toolStats;
+    state.toolGroupEl.querySelector(".tg-title").textContent = `Инструменты (${total})`;
+    const pending = total - ok - fail;
+    const stEl = state.toolGroupEl.querySelector(".tg-status");
+    if (pending > 0) stEl.innerHTML = `${pending} активно`;
+    else if (fail > 0) stEl.innerHTML = `${C.icon("check", "", 12)} ${ok} · ${C.icon("x-circle", "", 12)} ${fail}`;
+    else stEl.innerHTML = `${C.icon("check", "", 12)} ${ok} готово`;
+  }
+
+  function appendToolRow(text, status, outputText) {
+    const group = ensureToolGroup();
+    const list = group.querySelector(".tool-group-list");
+    const spinIcon = `<img src="vazir_logo/animations/tool-spinner.svg" alt="" width="13" height="13" />`;
+    if (status === "running") {
+      state.toolStats.total += 1;
+      const row = document.createElement("div");
+      row.className = "tool-row running";
+      row.innerHTML = `<div class="tool-row-line">${spinIcon}<span>${R.escapeHtml(text)}</span></div>`;
+      list.appendChild(row);
+    } else {
+      const pendingRow = Array.from(list.querySelectorAll(".tool-row.running")).shift();
+      const ok = status === "ok";
+      if (ok) state.toolStats.ok += 1;
+      else state.toolStats.fail += 1;
+      const targetRow = pendingRow || document.createElement("div");
+      if (!pendingRow) {
+        state.toolStats.total += 1;
+        list.appendChild(targetRow);
+      }
+      const prevOut = targetRow.querySelector(".tool-row-out");
+      const finalOut = outputText || (prevOut ? prevOut.textContent : "");
+      targetRow.className = `tool-row ${ok ? "ok" : "fail"}`;
+      targetRow.innerHTML =
+        `<div class="tool-row-line">${C.icon(ok ? "check" : "x-circle", "", 13)}<span>${R.escapeHtml(text)}</span></div>` +
+        (finalOut ? `<pre class="tool-row-out">${R.escapeHtml(finalOut)}</pre>` : "");
+      if (!ok) group.open = true;
+    }
+    updateToolGroupSummary();
+    A.scrollFeedBottom(false);
+  }
+
+  function appendCmdLine(line) {
+    const group = state.toolGroupEl;
+    if (!group) return;
+    const list = group.querySelector(".tool-group-list");
+    const running = list ? list.querySelector(".tool-row.running") : null;
+    if (!running) return;
+    let out = running.querySelector(".tool-row-out");
+    if (!out) {
+      out = document.createElement("pre");
+      out.className = "tool-row-out";
+      running.appendChild(out);
+    }
+    const lines = (out.textContent ? out.textContent + "\n" : "") + String(line || "");
+    const trimmed = lines.split("\n").slice(-80).join("\n");
+    out.textContent = trimmed;
+    out.scrollTop = out.scrollHeight;
+  }
+
+  function appendDiffCard(path, diffText) {
+    const feed = el("chat-feed");
+    const welcome = feed.querySelector(".welcome-empty");
+    if (welcome) welcome.remove();
+    const card = document.createElement("div");
+    card.className = "diff-card vazir-enter";
+    const safePath = R.escapeHtml(path || "diff");
+    const stats = R.diffStats(diffText);
+    const revertBtn = path
+      ? `<button class="btn btn-ghost btn-sm" data-revert="${safePath}">${C.icon("undo", "", 12)}<span>Откатить</span></button>`
+      : "";
+    card.innerHTML =
+      `<div class="diff-head">` +
+      `<div class="diff-title-wrap">${C.icon("git-diff", "", 13)}<span class="diff-path" data-open-diff-file="${safePath}">${safePath}</span>` +
+      `<span class="diff-stats"><span class="stat-add">+${stats.added}</span><span class="stat-del">-${stats.removed}</span></span></div>` +
+      `<div class="diff-actions"><button class="btn btn-ghost btn-sm copy-btn" data-copy-diff>${C.icon("copy", "", 12)}<span>Копировать</span></button>${revertBtn}</div>` +
+      `</div>` +
+      `<pre class="diff-body">${R.renderDiffLines(diffText)}</pre>`;
+    feed.appendChild(card);
+    const openNode = card.querySelector("[data-open-diff-file]");
+    if (openNode && path) openNode.addEventListener("click", () => A.viewFile(path));
+    const copyBtn = card.querySelector("[data-copy-diff]");
+    if (copyBtn) {
+      copyBtn.addEventListener("click", () => {
+        C.copyText(diffText, "Diff скопирован");
+        copyBtn.classList.add("copied");
+        setTimeout(() => copyBtn.classList.remove("copied"), 1000);
+      });
+    }
+    const rb = card.querySelector("[data-revert]");
+    if (rb) rb.addEventListener("click", () => restoreFile(path));
+    A.scrollFeedBottom(false);
+  }
+
+  function renderWelcome() {
+    const feed = el("chat-feed");
+    feed.innerHTML =
+      `<div class="welcome-empty vazir-enter">` +
+      `<div class="welcome-anim-wrap" id="welcome-anim-wrap"></div>` +
+      `<p class="welcome-sub">Опишите задачу, прикрепите скриншот (Ctrl+V) или добавьте контекст через <code>@файл</code>.</p>` +
+      `<div class="starter-grid">` +
+      `<button class="starter-card" data-prompt="Изучи структуру репозитория и кратко объясни архитектуру проекта."><span class="starter-title">${C.icon("cpu", "", 14)}Обзор архитектуры</span><span class="starter-desc">Карта модулей и точек входа</span></button>` +
+      `<button class="starter-card" data-prompt="Сделай краткое ревью git diff и укажи потенциальные риски."><span class="starter-title">${C.icon("git-diff", "", 14)}Ревью git diff</span><span class="starter-desc">Поиск багов и регрессий</span></button>` +
+      `<button class="starter-card" data-prompt="Запусти тесты проекта и проанализируй ошибки, если они есть."><span class="starter-title">${C.icon("terminal", "", 14)}Запустить тесты</span><span class="starter-desc">Проверка и диагностика падений</span></button>` +
+      `<button class="starter-card" data-prompt="Составь пошаговый план реализации задачи через update_plan без правки файлов."><span class="starter-title">${C.icon("list-todo", "", 14)}План задачи</span><span class="starter-desc">Декомпозиция в режиме планирования</span></button>` +
+      `</div>` +
+      `</div>`;
+    const wrap = el("welcome-anim-wrap");
+    const tpl = el("tpl-welcome-logo");
+    if (wrap && tpl && tpl.content) wrap.appendChild(tpl.content.cloneNode(true));
+    else if (wrap) wrap.innerHTML = `<img class="welcome-anim-logo" src="vazir_logo/animations/vazir_cli_logo_animated_transparent.svg" alt="vazir" />`;
+    feed.querySelectorAll(".starter-card").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        el("chat-input").value = btn.getAttribute("data-prompt") || "";
+        A.autoResizeInput();
+        el("chat-input").focus();
+      });
+    });
+    updatePromptOutline();
+  }
+
+  function renderMessages(messages) {
+    const feed = el("chat-feed");
+    feed.innerHTML = "";
+    state.streamEl = null;
+    state.streamBuf = "";
+    finishThinkingBox();
+    state.toolGroupEl = null;
+    state.turnUserEl = null;
+    state.lastAssistantEl = null;
+
+    let rendered = 0;
+    const list = messages || [];
+    for (let i = 0; i < list.length; i++) {
+      const m = list[i];
+      if (m.role === "user") {
+        state.toolGroupEl = null;
+        const txt = m.content === "[Прикреплённое изображение]" ? "Прикреплённое изображение" : m.content;
+        if (txt && txt.trim()) {
+          const thumbs = Array.isArray(m.images)
+            ? m.images.filter((im) => im && im.data).map((im) => `data:${im.mime_type || "image/png"};base64,${im.data}`)
+            : [];
+          appendMessage("user", txt, m.index, {
+            imagesCount: m.images_count || (m.has_images ? 1 : 0),
+            thumbs,
+          });
+          rendered += 1;
+        }
+      } else if (m.role === "assistant") {
+        if (Array.isArray(m.tool_calls) && m.tool_calls.length) {
+          for (const tc of m.tool_calls) {
+            const nextTool = list.slice(i + 1).find((x) => x.role === "tool" && x.tool_call_id === tc.id);
+            const rawOut = nextTool ? String(nextTool.content || "") : "";
+            const ok = nextTool ? !rawOut.startsWith("ERROR") && !rawOut.startsWith("FAIL") : true;
+            const argsStr = tc.arguments ? JSON.stringify(tc.arguments) : "";
+            const shortArgs = argsStr.length > 90 ? argsStr.slice(0, 87) + "..." : argsStr;
+            appendToolRow(`${tc.name}(${shortArgs})`, ok ? "ok" : "fail", rawOut.slice(0, 1200));
+            rendered += 1;
+          }
+        }
+        if (m.content && m.content.trim()) {
+          state.toolGroupEl = null;
+          appendMessage("assistant", m.content, m.index);
+          rendered += 1;
+        }
+      }
+    }
+    if (!rendered) renderWelcome();
+    else updatePromptOutline();
+    A.scrollFeedBottom(true);
+  }
+
+  function renderPlan(items) {
+    const bar = el("plan-bar");
+    const box = el("plan-items");
+    if (!Array.isArray(items) || !items.length) {
+      bar.classList.add("hidden");
+      return;
+    }
+    bar.classList.remove("hidden");
+    const doneCount = items.filter((it) => it.status === "done").length;
+    el("plan-summary").textContent = `${doneCount}/${items.length}`;
+    el("plan-progress").style.width = `${Math.round((doneCount / items.length) * 100)}%`;
+    const icons = {
+      done: C.icon("check", "", 12),
+      in_progress: C.icon("circle-dot", "", 12),
+      pending: C.icon("circle", "", 12),
+    };
+    box.innerHTML = items
+      .map((it) => `<span class="plan-item ${R.escapeHtml(it.status || "pending")}">${icons[it.status] || icons.pending} ${R.escapeHtml(it.text || "")}</span>`)
+      .join("");
+  }
+
+  function renderQueue() {
+    const bar = el("queue-bar");
+    if (!bar) return;
+    if (!state.queue.length) {
+      bar.classList.add("hidden");
+      bar.innerHTML = "";
+      return;
+    }
+    bar.classList.remove("hidden");
+    bar.innerHTML =
+      `<span class="queue-caption">В очереди (${state.queue.length}):</span>` +
+      state.queue
+        .map(
+          (item, idx) =>
+            `<span class="queue-pill">` +
+            `<span>${R.escapeHtml((item.text || "Изображение").slice(0, 36))}</span>` +
+            `<button type="button" data-rm-queue="${idx}" title="Убрать">${C.icon("close", "", 11)}</button>` +
+            `</span>`
+        )
+        .join("");
+    bar.querySelectorAll("[data-rm-queue]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.queue.splice(Number(btn.getAttribute("data-rm-queue")), 1);
+        renderQueue();
+      });
+    });
+  }
+
+  function renderAttachments() {
+    const bar = el("attachments-bar");
+    if (!state.attachments.length) {
+      bar.classList.add("hidden");
+      bar.innerHTML = "";
+      return;
+    }
+    bar.classList.remove("hidden");
+    bar.innerHTML = state.attachments
+      .map(
+        (a, i) =>
+          `<span class="attach-pill">` +
+          `<img class="attach-thumb" src="${a.preview}" alt="${R.escapeHtml(a.label)}" />` +
+          `<span>${R.escapeHtml(a.label)}</span>` +
+          `<button type="button" data-rm-att="${i}" title="Удалить">${C.icon("close", "", 12)}</button></span>`
+      )
+      .join("");
+    bar.querySelectorAll("[data-rm-att]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.attachments.splice(Number(btn.getAttribute("data-rm-att")), 1);
+        renderAttachments();
+      });
+    });
+  }
+
+  async function restoreFile(path) {
+    try {
+      const r = await C.api("/api/checkpoints/restore", { method: "POST", body: { path } });
+      C.toast(r.message || `Файл откачен: ${path}`, "ok");
+      A.refreshState();
+    } catch (err) {
+      C.toast(`Не удалось откатить ${path}: ${err.message}`, "err");
+    }
+  }
+
+  async function undoLastTask() {
+    try {
+      const r = await C.api("/api/undo", { method: "POST" });
+      A.renderStatus(r.status);
+      A.loadCheckpoints();
+      C.toast(r.message || "Последняя задача откачена", "ok");
+    } catch (err) {
+      C.toast(err.message, "err");
+    }
+  }
+
+  async function retryLastTurn() {
+    try {
+      const r = await C.api("/api/retry", { method: "POST", body: {} });
+      if (Array.isArray(r.messages)) renderMessages(r.messages);
+      state.turnUserEl = appendMessage("user", r.prompt || "");
+      state.toolGroupEl = null;
+      state.streamEl = null;
+      state.lastAssistantEl = null;
+      state.liveStep = "Повтор запроса...";
+      A.setTabStatus("thinking");
+    } catch (err) {
+      C.toast(err.message, "err");
+    }
+  }
+
+  async function compactHistory() {
+    try {
+      const r = await C.api("/api/compact", { method: "POST" });
+      A.renderStatus(r.status);
+      if (Array.isArray(r.messages)) renderMessages(r.messages);
+      C.toast(r.message || "История сжата", "ok");
+    } catch (err) {
+      C.toast(err.message, "err");
+    }
+  }
+
+  async function forkSession(messageIndex) {
+    try {
+      const res = await C.api("/api/sessions/fork", { method: "POST", body: { message_index: messageIndex } });
+      A.renderStatus(res.status);
+      renderMessages(res.messages);
+      A.loadSessions();
+      C.toast("Создана альтернативная ветка сессии (Fork)", "ok");
+    } catch (err) {
+      C.toast(err.message, "err");
+    }
+  }
+
+  async function exportSessionMd() {
+    try {
+      const sid = state.status.session_id || "current";
+      const r = await C.api(`/api/sessions/${encodeURIComponent(sid)}/export?format=md`);
+      const blob = new Blob([r.content || ""], { type: "text/markdown;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = r.filename || "vazir_session.md";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      C.toast(`Экспортировано: ${a.download}`, "ok");
+    } catch (err) {
+      C.toast(err.message, "err");
+    }
+  }
+
+  const slashCommands = [
+    { cmd: "/diff", hint: "Git статус, diff и коммит", run: () => A.openGitModal() },
+    { cmd: "/plan", hint: "Переключить PLAN mode", run: () => el("btn-plan-toggle").click() },
+    { cmd: "/undo", hint: "Откатить последнюю задачу", run: () => undoLastTask() },
+    { cmd: "/retry", hint: "Повторить последний запрос", run: () => retryLastTurn() },
+    { cmd: "/compact", hint: "Сжать историю контекста", run: () => compactHistory() },
+    { cmd: "/settings", hint: "Открыть настройки", run: () => { window.location.href = C.authUrl("settings.html"); } },
+    { cmd: "/tickets", hint: "Открыть бэклог тикетов", run: () => { window.location.href = C.authUrl("tickets.html"); } },
+    { cmd: "/doctor", hint: "Проверить модели (--ping)", run: () => el("btn-doctor-ping").click() },
+    { cmd: "/new", hint: "Создать новую сессию", run: () => A.newSession() },
+    { cmd: "/export", hint: "Экспорт сессии в Markdown", run: () => exportSessionMd() },
+    { cmd: "/untaint", hint: "Сбросить флаг [TAINT]", run: () => el("badge-taint").click() },
+  ];
+
+  function hideAutocomplete() {
+    el("autocomplete-menu").classList.add("hidden");
+    state.acItems = [];
+    state.acMode = "";
+  }
+
+  function renderAutocomplete() {
+    const menu = el("autocomplete-menu");
+    if (!state.acItems.length) return hideAutocomplete();
+    menu.classList.remove("hidden");
+    menu.innerHTML = state.acItems
+      .map(
+        (it, idx) =>
+          `<div class="ac-item ${idx === state.acIndex ? "active" : ""}" data-ac-idx="${idx}">` +
+          `<span>${R.escapeHtml(it.label)}</span><span class="ac-hint">${R.escapeHtml(it.hint || "")}</span></div>`
+      )
+      .join("");
+    menu.querySelectorAll("[data-ac-idx]").forEach((row) => {
+      row.addEventListener("mousedown", (ev) => {
+        ev.preventDefault();
+        applyAutocomplete(Number(row.getAttribute("data-ac-idx")));
+      });
+    });
+  }
+
+  function applyAutocomplete(idx) {
+    const item = state.acItems[idx];
+    if (!item) return;
+    const ta = el("chat-input");
+    if (state.acMode === "slash" && item.run) {
+      ta.value = "";
+      A.autoResizeInput();
+      hideAutocomplete();
+      item.run();
+      return;
+    }
+    if (state.acMode === "file" && state.acRange) {
+      const val = ta.value;
+      const before = val.slice(0, state.acRange.start);
+      const after = val.slice(state.acRange.end);
+      const inserted = `@${item.label} `;
+      ta.value = before + inserted + after;
+      const pos = before.length + inserted.length;
+      ta.setSelectionRange(pos, pos);
+      A.autoResizeInput();
+    }
+    hideAutocomplete();
+    ta.focus();
+  }
+
+  async function updateAutocomplete() {
+    const ta = el("chat-input");
+    const val = ta.value;
+    const pos = ta.selectionStart || 0;
+    const head = val.slice(0, pos);
+    const slashMatch = head.match(/^\/([^\s]*)$/);
+    if (slashMatch) {
+      const q = slashMatch[1].toLowerCase();
+      state.acMode = "slash";
+      state.acIndex = 0;
+      state.acItems = slashCommands
+        .filter((c) => c.cmd.slice(1).includes(q) || c.hint.toLowerCase().includes(q))
+        .map((c) => ({ label: c.cmd, hint: c.hint, run: c.run }));
+      renderAutocomplete();
+      return;
+    }
+    const fileMatch = head.match(/(^|\s)@([^\s@]*)$/);
+    if (fileMatch) {
+      const q = fileMatch[2].toLowerCase();
+      if (!state.repoFiles.length) await A.loadRepoFiles();
+      state.acMode = "file";
+      state.acIndex = 0;
+      state.acRange = { start: pos - fileMatch[2].length - 1, end: pos };
+      state.acItems = state.repoFiles
+        .filter((p) => !q || p.toLowerCase().includes(q))
+        .slice(0, 12)
+        .map((p) => ({ label: p, hint: "файл" }));
+      renderAutocomplete();
+      return;
+    }
+    hideAutocomplete();
+  }
+
+  async function dispatchPrompt(text, images, thumbs) {
+    state.toolGroupEl = null;
+    state.streamEl = null;
+    state.lastAssistantEl = null;
+    state.stickToBottom = true;
+    state.liveStep = "Отправка...";
+    state.turnUserEl = appendMessage("user", text || "Прикреплённое изображение", null, { thumbs });
+    A.setTabStatus("thinking");
+    try {
+      await C.api("/api/chat", { method: "POST", body: { message: text, images } });
+    } catch (err) {
+      appendMessage("error", err.message);
+      A.setTabStatus("ready");
+    }
+  }
+
+  async function sendChat() {
+    const input = el("chat-input");
+    const text = input.value.trim();
+    if (text.startsWith("/") && !text.includes(" ")) {
+      const match = slashCommands.find((c) => c.cmd === text.toLowerCase());
+      if (match) {
+        input.value = "";
+        A.autoResizeInput();
+        hideAutocomplete();
+        match.run();
+        return;
+      }
+    }
+    const images = state.attachments.map((a) => ({ mime_type: a.mime_type, data: a.data }));
+    const thumbs = state.attachments.map((a) => a.preview);
+    if (!text && !images.length) return;
+
+    input.value = "";
+    A.autoResizeInput();
+    hideAutocomplete();
+    state.attachments = [];
+    renderAttachments();
+
+    if (state.status.busy) {
+      state.queue.push({ text, images, thumbs });
+      renderQueue();
+      C.toast("Сообщение добавлено в очередь", "ok");
+      return;
+    }
+    await dispatchPrompt(text, images, thumbs);
+  }
+
+  async function flushNextQueued() {
+    if (state.status.busy || !state.queue.length) return;
+    const next = state.queue.shift();
+    renderQueue();
+    await dispatchPrompt(next.text, next.images, next.thumbs);
+  }
+
+  function filterChatMessages(query) {
+    const q = query.trim().toLowerCase();
+    const msgs = Array.from(el("chat-feed").querySelectorAll(".msg"));
+    let hits = 0;
+    let firstHit = null;
+    for (const node of msgs) {
+      node.classList.remove("search-dim", "search-hit");
+      if (!q) continue;
+      const raw = (node.dataset.rawContent || node.textContent || "").toLowerCase();
+      if (raw.includes(q)) {
+        node.classList.add("search-hit");
+        hits += 1;
+        if (!firstHit) firstHit = node;
+      } else {
+        node.classList.add("search-dim");
+      }
+    }
+    el("chat-search-count").textContent = q ? `Найдено: ${hits}` : "";
+    if (firstHit) firstHit.scrollIntoView({ behavior: "smooth", block: "center" });
+  }
+
+  function showConfirmModal(payload) {
+    state.pendingConfirmId = payload.id;
+    el("confirm-title").textContent =
+      payload.kind === "edit" ? `Подтвердить правку: ${payload.title}` : "Подтвердить команду";
+    const detailEl = el("confirm-detail");
+    if (payload.kind === "edit" && payload.detail) detailEl.innerHTML = R.renderDiffLines(payload.detail);
+    else detailEl.textContent = payload.detail || payload.title || "";
+    el("confirm-taint-warn").classList.toggle("hidden", !payload.tainted);
+    el("btn-confirm-allow-all").disabled = Boolean(payload.tainted);
+    el("confirm-modal").classList.remove("hidden");
+    A.setTabStatus("confirm");
+    A.notifyBackground("vazir: требуется подтверждение", payload.title || "");
+  }
+
+  async function answerConfirm(choice) {
+    const cid = state.pendingConfirmId;
+    state.pendingConfirmId = null;
+    el("confirm-modal").classList.add("hidden");
+    A.setTabStatus("thinking");
+    if (!cid) return;
+    try {
+      await C.api("/api/confirm", { method: "POST", body: { id: cid, choice } });
+    } catch (err) {
+      appendMessage("error", err.message);
+    }
+  }
+
+  Object.assign(A, {
+    updatePromptOutline,
+    attachMessageActions,
+    appendMessage,
+    ensureThinkingBox,
+    finishThinkingBox,
+    appendToolRow,
+    appendCmdLine,
+    appendDiffCard,
+    renderWelcome,
+    renderMessages,
+    renderPlan,
+    renderQueue,
+    renderAttachments,
+    undoLastTask,
+    retryLastTurn,
+    compactHistory,
+    exportSessionMd,
+    hideAutocomplete,
+    renderAutocomplete,
+    applyAutocomplete,
+    updateAutocomplete,
+    sendChat,
+    flushNextQueued,
+    filterChatMessages,
+    showConfirmModal,
+    answerConfirm,
+  });
+})();

@@ -73,13 +73,23 @@ def test_web_server_auth_static_and_api(tmp_path: Path, monkeypatch):
             ("/index.html", "composer-wrap"),
             ("/settings.html", 'viewBox="0 0 740 200"'),
             ("/settings.html", "settings-nav"),
+            ("/tickets.html", "backlog-logs"),
+            ("/tickets.js", "/api/tickets"),
+            ("/manifest.webmanifest", "vazir Web UI"),
             ("/vazir_logo/icons.svg", "icon-settings"),
             ("/vazir_logo/animations/animations.css", "vazirFadeSlideUp"),
             ("/common.js", "VazirCommon"),
             ("/settings.js", "settings-tab"),
             ("/styles.css", "--bg-base"),
-            ("/render.js", "VazirRender"),
-            ("/app.js", "EventSource"),
+            ("/render.js", "highlightCode"),
+            ("/js/state.js", "VazirApp"),
+            ("/js/sse.js", "EventSource"),
+            ("/js/palette.js", "openPalette"),
+            ("/js/chat.js", "flushNextQueued"),
+            ("/js/files.js", "openTaskLogs"),
+            ("/js/git.js", "openGitModal"),
+            ("/js/viewer.js", "viewFile"),
+            ("/app.js", "connectSSE"),
             ("/vazir_logo/vazir_mark.svg", "<svg"),
             ("/vazir_logo/vazir_app_icon.svg", "<svg"),
             ("/vazir_logo/vazir_banner.svg", "<svg"),
@@ -143,7 +153,46 @@ def test_web_server_auth_static_and_api(tmp_path: Path, monkeypatch):
 
         # 6. Расширенные настройки, заметки, переименование сессии (PATCH) и git status
         st_full, body_full = _http_get(f"{base}/api/settings/full", headers=hdr)
-        assert st_full == 200 and json.loads(body_full)["budget"]["max_steps"] >= 1
+        full_data = json.loads(body_full)
+        assert st_full == 200 and full_data["budget"]["max_steps"] >= 1
+        assert "hooks" in full_data["tools"]
+
+        st_git, body_git = _http_get(f"{base}/api/git/status", headers=hdr)
+        assert st_git in (200, 400) and "ok" in json.loads(body_git)
+
+        # 7. Бэклог тикетов CRUD
+        st_tc, data_tc = _http_post(
+            f"{base}/api/tickets",
+            {"title": "Test Ticket", "content": "Do something"},
+            headers=hdr,
+        )
+        assert st_tc == 200 and data_tc["ok"] is True
+        t_name = data_tc["filename"]
+        st_tl, body_tl = _http_get(f"{base}/api/tickets", headers=hdr)
+        assert st_tl == 200 and any(t["filename"] == t_name for t in json.loads(body_tl)["tickets"])
+
+        req_tu = urllib.request.Request(
+            f"{base}/api/tickets/{t_name}",
+            data=json.dumps({"content": "# Updated\n\nNew details"}).encode("utf-8"),
+            headers={"Content-Type": "application/json", **hdr},
+            method="PATCH",
+        )
+        with urllib.request.urlopen(req_tu, timeout=5) as resp_tu:
+            assert resp_tu.status == 200
+            tu_data = json.loads(resp_tu.read().decode("utf-8"))
+            assert any("New details" in t["content"] for t in tu_data["tickets"])
+
+        st_br, body_br = _http_get(f"{base}/api/tickets/branches", headers=hdr)
+        assert st_br == 200 and "branches" in json.loads(body_br)
+        st_br_bad, _ = _http_get(f"{base}/api/tickets/branches/diff?branch=../main", headers=hdr)
+        assert st_br_bad == 400
+
+        st_tlog, _ = _http_get(f"{base}/api/tasks/missing_id/logs", headers=hdr)
+        assert st_tlog == 404
+
+        req_td = urllib.request.Request(f"{base}/api/tickets/{t_name}", headers=hdr, method="DELETE")
+        with urllib.request.urlopen(req_td, timeout=5) as resp_td:
+            assert resp_td.status == 200
 
         st_full_p, data_full_p = _http_post(
             f"{base}/api/settings/full",
@@ -255,6 +304,35 @@ def test_ui_confirm_session_trust_taint_and_diff_truncation(monkeypatch):
     )
     trunc = ui._truncate_new_file_diff(long_new_diff)
     assert "... ещё 20 строк (см. /read new_mod.py)" in trunc
+
+
+def test_web_static_icons_and_animations_integrity():
+    import re
+    from vazir.web import get_web_static_dir
+
+    static_dir = get_web_static_dir()
+    icons_svg = (static_dir / "vazir_logo" / "icons.svg").read_text(encoding="utf-8")
+    defined_symbols = set(re.findall(r'<symbol\s+id="([^"]+)"', icons_svg))
+    assert defined_symbols
+
+    ref_re = re.compile(r'icons\.svg#(icon-[a-z0-9-]+)')
+    icon_fn_re = re.compile(r'C\.icon\(\s*"([a-z0-9-]+)"')
+    asset_re = re.compile(r'vazir_logo/((?:animations|icons/brand)/[a-zA-Z0-9_.-]+\.svg)')
+
+    files_to_scan = (
+    list(static_dir.glob("*.html"))
+    + list((static_dir / "partials").glob("*.html"))
+    + list(static_dir.glob("*.js"))
+    + list((static_dir / "js").glob("*.js"))
+)
+    for fpath in files_to_scan:
+        txt = fpath.read_text(encoding="utf-8")
+        for sym in ref_re.findall(txt):
+            assert sym in defined_symbols, f"{fpath.name}: missing symbol #{sym}"
+        for name in icon_fn_re.findall(txt):
+            assert f"icon-{name}" in defined_symbols, f"{fpath.name}: missing symbol #icon-{name}"
+        for rel_asset in asset_re.findall(txt):
+            assert (static_dir / "vazir_logo" / rel_asset).is_file(), f"{fpath.name}: missing asset {rel_asset}"
 
 
 def test_backlog_helpers_and_empty_dir(tmp_path: Path):

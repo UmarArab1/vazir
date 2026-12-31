@@ -108,6 +108,48 @@
     el("skills-list").innerHTML = skillItems.length
       ? skillItems.map((x) => `<div class="stack-row"><span>${R.escapeHtml(x.name)}</span><span class="session-meta">${R.escapeHtml(x.meta)}</span></div>`).join("")
       : `<div class="empty-hint">Навыки и команды не найдены</div>`;
+
+    const exts = tools.extensions || [];
+    const extBox = el("extensions-list");
+    extBox.innerHTML = exts.length
+      ? exts
+          .map(
+            (e) =>
+              `<div class="stack-row ext-item-row">` +
+              `<span><strong>${R.escapeHtml(e.name)}</strong> <span class="session-meta">v${R.escapeHtml(e.version || "0")} · ${R.escapeHtml(e.source)}</span></span>` +
+              `<button class="btn btn-ghost btn-sm" data-rm-ext="${R.escapeHtml(e.name)}" title="Удалить">${C.icon("trash", "", 13)}</button>` +
+              `</div>`
+          )
+          .join("")
+      : `<div class="empty-hint">Расширения не установлены</div>`;
+    extBox.querySelectorAll("[data-rm-ext]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const name = btn.getAttribute("data-rm-ext");
+        try {
+          const r = await C.api("/api/extensions/remove", { method: "POST", body: { name } });
+          await loadAll();
+          C.toast(r.message || `Удалено: ${name}`, "ok");
+        } catch (err) {
+          C.toast(err.message, "err");
+        }
+      });
+    });
+
+    const hooks = tools.hooks || [];
+    el("hooks-table-body").innerHTML = hooks.length
+      ? hooks
+          .map(
+            (h) =>
+              `<tr>` +
+              `<td>${R.escapeHtml(h.event)}</td>` +
+              `<td class="mono-cell">${R.escapeHtml(h.matcher)}</td>` +
+              `<td class="mono-cell">${R.escapeHtml(h.command)}</td>` +
+              `<td>${R.escapeHtml(h.source)}</td>` +
+              `<td class="${h.trusted ? "ok-cell" : "err-cell"}"><span class="hook-trust">${C.icon(h.trusted ? "shield-check" : "shield-off", "", 13)}<span>${h.trusted ? "да" : "нет"}</span></span></td>` +
+              `</tr>`
+          )
+          .join("")
+      : `<tr><td colspan="5" class="empty-hint">Хуки не настроены</td></tr>`;
   }
 
   async function loadAll() {
@@ -189,6 +231,27 @@
         await C.api("/api/notes", { method: "POST", body: { content: el("notes-editor").value } });
         await loadAll();
         C.toast("Заметки .ai/NOTES.md сохранены", "ok");
+      } catch (err) {
+        C.toast(err.message, "err");
+      }
+    });
+    el("btn-import-mcp").addEventListener("click", async () => {
+      try {
+        const r = await C.api("/api/mcp/import", { method: "POST", body: {} });
+        await loadAll();
+        C.toast(r.count ? `Импортировано MCP: ${r.count} (${(r.imported || []).join(", ")})` : "Новых MCP-серверов не найдено", "ok");
+      } catch (err) {
+        C.toast(err.message, "err");
+      }
+    });
+    el("btn-install-ext").addEventListener("click", async () => {
+      const src = el("ext-install-src").value.trim();
+      if (!src) return C.toast("Укажите путь или git URL", "err");
+      try {
+        const r = await C.api("/api/extensions/install", { method: "POST", body: { source: src } });
+        el("ext-install-src").value = "";
+        await loadAll();
+        C.toast(r.message || "Расширение установлено", "ok");
       } catch (err) {
         C.toast(err.message, "err");
       }

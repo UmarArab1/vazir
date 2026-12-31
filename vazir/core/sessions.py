@@ -9,7 +9,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
-from vazir.core.config import user_config_dir
+from vazir.core.config import _atomic_write_text, user_config_dir
 
 if TYPE_CHECKING:
     from vazir.agent.loop import AgentState
@@ -89,6 +89,12 @@ def state_to_session(
                 }
                 for tc in m.tool_calls
             ]
+        if m.images:
+            item["images"] = [
+                {"mime_type": str(im.get("mime_type", "image/png")), "data": str(im.get("data", ""))}
+                for im in m.images[:4]
+                if isinstance(im, dict) and im.get("data")
+            ]
         serialized.append(item)
 
     first_user = next((m.content for m in state.messages if m.role == "user" and m.content.strip()), "")
@@ -132,12 +138,18 @@ def session_to_state(rec: SessionRecord, system_prompt: str) -> "AgentState":
             )
             for tc in (raw.get("tool_calls") or [])
         ]
+        imgs = [
+            {"mime_type": str(im.get("mime_type", "image/png")), "data": str(im.get("data", ""))}
+            for im in (raw.get("images") or [])[:4]
+            if isinstance(im, dict) and im.get("data")
+        ]
         messages.append(LLMMessage(
             role=str(raw.get("role", "user")),
             content=str(raw.get("content", "")),
             tool_calls=tcalls,
             tool_call_id=raw.get("tool_call_id"),
             name=raw.get("name"),
+            images=imgs,
         ))
     if not messages or messages[0].role != "system":
         messages.insert(0, LLMMessage(role="system", content=system_prompt))
@@ -224,7 +236,7 @@ class SessionManager:
             "plan_mode": rec.plan_mode,
             "plan_items": rec.plan_items,
         }
-        path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding='utf-8')
+        _atomic_write_text(path, json.dumps(payload, indent=2, ensure_ascii=False))
         return path
 
     def load(self, session_id: str) -> Optional[SessionRecord]:
