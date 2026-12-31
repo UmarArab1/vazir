@@ -356,6 +356,7 @@ def test_doctor_ping_models(tmp_path: Path, monkeypatch):
     from vazir.tools.lsp import LSPManager
 
     monkeypatch.setenv("OPENAI_API_KEY", "ok")
+    monkeypatch.setattr("vazir.core.doctor.discover_ollama_models", lambda *a, **kw: [])
     cfg = VazirConfig(models=[
         ModelConfig(name="oa", provider="openai", model="gpt-4.1", api_key_env="OPENAI_API_KEY"),
         ModelConfig(name="oll", provider="ollama", model="qwen2.5-coder:7b"),

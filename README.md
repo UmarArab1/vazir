@@ -49,6 +49,22 @@ vazir/
 
 ## Установка
 
+### Вариант 1: Установка одной командой (Python не требуется)
+
+**Windows (PowerShell):**
+```powershell
+irm https://raw.githubusercontent.com/UmarArab1/vazir/main/install.ps1 | iex
+```
+
+**Linux / macOS (Bash):**
+```bash
+curl -fsSL https://raw.githubusercontent.com/UmarArab1/vazir/main/install.sh | sh
+```
+
+### Вариант 2: Скачать готовый бинарник вручную
+Вы можете скачать автономный исполняемый файл для вашей ОС (Windows x64, Linux x64, macOS arm64/x64) со страницы [GitHub Releases](https://github.com/UmarArab1/vazir/releases).
+
+### Вариант 3: Для разработчиков (через Python / pip)
 ```bash
 # Базовая установка (только стандартная библиотека Python >= 3.10)
 pip install -e .
@@ -58,6 +74,13 @@ pip install -e ".[cli]"
 
 # Полная установка для разработки (rich + prompt_toolkit + tomli для Python 3.10 + pytest)
 pip install -e ".[cli,toml,dev]"
+```
+
+## Обновление (`vazir update`)
+
+Если у вас установлена бинарная версия, обновите её до последней актуальной с помощью команды:
+```bash
+vazir update
 ```
 
 ## Запуск и флаги CLI
