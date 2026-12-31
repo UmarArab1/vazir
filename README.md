@@ -106,6 +106,9 @@ vazir doctor
 | `/plan [on\|off]` | Режим планирования (read-only без правок) |
 | `/think [auto\|off\|low\|medium\|high]` | Управление глубиной рассуждений модели |
 | `/compact` | Ручное сжатие истории диалога через `fast`-модель |
+| `/skills` | Показать обнаруженные навыки (`SKILL.md`) |
+| `/mcp [import\|reload]` | Статус, импорт и перезагрузка MCP-серверов |
+| `/extensions [add\|remove\|reload]` | Управление расширениями и пользовательскими командами |
 | `/doctor` | Запустить диагностику окружения и зависимостей |
 | `/sessions` | Показать список сохранённых сессий проекта |
 | `/load [id\|№]` | Загрузить сессию по ID или номеру и показать последние сообщения (алиас: `/session`) |
@@ -196,6 +199,15 @@ cost_per_1k_input = 0.002
 cost_per_1k_output = 0.008
 tier = "primary"
 ```
+
+## Совместимость: скиллы, команды, расширения, хуки и MCP
+
+- **Навыки (`SKILL.md`):** автоматически подхватываются из `.vazir/skills`, `.agents/skills`, `.claude/skills`, `.gemini/skills`, `.codex/skills` (проект перекрывает `~/.config/vazir/skills` и пользовательские каталоги). В системный промпт попадает только индекс; полный текст загружается по требованию инструментом `load_skill`.
+- **Пользовательские команды (`.md` / `.toml`):** сканируются из `.vazir/commands`, `.claude/commands`, `.gemini/commands` (с подстановкой `$ARGUMENTS` и `{{args}}`).
+- **Правила репозитория:** читаются `VAZIR.md` / `AGENTS.md`, а при их отсутствии — `CLAUDE.md` / `GEMINI.md`.
+- **Расширения:** совместимы с манифестами `vazir-extension.json`, `gemini-extension.json` и `.claude-plugin/plugin.json` (команда `/extensions add <path|git-url>`).
+- **MCP-серверы (`.mcp.json` / `mcpServers`):** поддержка `stdio` (с фильтрацией секретных переменных окружения хоста) и Streamable HTTP (`url` / `httpUrl`), подстановка `${ENV_VAR}` и импорт командой `/mcp import` из `~/.claude.json`, `~/.gemini/settings.json` и `~/.codex/config.toml`.
+- **Хуки:** поддержка `PreToolUse`/`BeforeTool`, `PostToolUse`/`AfterTool`/`after_edit` и `Stop`/`AfterAgent` (JSON через `stdin`, блокировка через `exit code 2` или `{"decision": "deny"}`, подтверждение проектных хуков).
 
 ## Тесты
 

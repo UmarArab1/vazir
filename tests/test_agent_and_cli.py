@@ -943,11 +943,29 @@ def test_plan_mode_think_levels_compact_context_window_and_parallel_tools(tmp_pa
     monkeypatch.setenv("ANTHROPIC_API_KEY", "ak")
     monkeypatch.setenv("OPENAI_API_KEY", "ok")
 
-    r_gem = ModelRouter([ModelConfig(name="g", provider="gemini", model="gemini-3.8-flash", api_key_env="GEMINI_API_KEY")], thinking_level="medium")
+    # Gemini 3.x / 4.x / Helium используют thinkingLevel (и всегда включают includeThoughts при auto)
+    r_gem = ModelRouter([ModelConfig(name="g", provider="gemini", model="gemini-3.8-flash", api_key_env="GEMINI_API_KEY")], thinking_level="auto")
     r_gem.chat([LLMMessage(role="user", content="hi")])
-    assert captured[-1]["generationConfig"]["thinkingConfig"] == {"thinkingBudget": 4096, "includeThoughts": True}
+    assert captured[-1]["generationConfig"]["thinkingConfig"] == {"includeThoughts": True}
+    r_gem.set_thinking_level("medium")
+    r_gem.chat([LLMMessage(role="user", content="hi")])
+    assert captured[-1]["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "medium", "includeThoughts": True}
     r_gem.set_thinking_level("off")
     r_gem.chat([LLMMessage(role="user", content="hi")])
+    assert captured[-1]["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "low", "includeThoughts": False}
+
+    # Gemini Helium: thinkingLevel + minimal для off, без temperature
+    r_hel = ModelRouter([ModelConfig(name="h", provider="gemini", model="gemini-helium", api_key_env="GEMINI_API_KEY")], thinking_level="off")
+    r_hel.chat([LLMMessage(role="user", content="hi")])
+    assert captured[-1]["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "minimal", "includeThoughts": False}
+    assert "temperature" not in captured[-1]["generationConfig"]
+
+    # Legacy Gemini 2.5 продолжает использовать thinkingBudget
+    r_gem25 = ModelRouter([ModelConfig(name="g25", provider="gemini", model="gemini-2.5-flash", api_key_env="GEMINI_API_KEY")], thinking_level="medium")
+    r_gem25.chat([LLMMessage(role="user", content="hi")])
+    assert captured[-1]["generationConfig"]["thinkingConfig"] == {"thinkingBudget": 4096, "includeThoughts": True}
+    r_gem25.set_thinking_level("off")
+    r_gem25.chat([LLMMessage(role="user", content="hi")])
     assert captured[-1]["generationConfig"]["thinkingConfig"] == {"thinkingBudget": 0}
 
     r_anth = ModelRouter([ModelConfig(name="a", provider="anthropic", model="claude", api_key_env="ANTHROPIC_API_KEY", max_tokens=2048)], thinking_level="high")

@@ -4,7 +4,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import List, Tuple
 
-from vazir.core.config import AI_DIR_NAME, MAX_NOTES_BYTES, REPO_RULE_FILES
+from vazir.core.config import AI_DIR_NAME, COMPAT_RULE_FILES, MAX_NOTES_BYTES, REPO_RULE_FILES
 from vazir.tools.fs import read_text, write_text
 
 
@@ -37,25 +37,38 @@ def notes_block(root: Path) -> str:
     return "\n".join(["PROJECT NOTES (.ai/NOTES.md):", sep, text, sep, ""]) + "\n"
 
 
+def _read_rule_file(p: Path) -> str:
+    try:
+        text, _ = read_text(p)
+    except OSError:
+        return ""
+    text = text.strip()
+    if not text:
+        return ""
+    raw = text.encode('utf-8')
+    if len(raw) > MAX_NOTES_BYTES:
+        head = raw[:MAX_NOTES_BYTES].decode('utf-8', errors='ignore')
+        text = head.rsplit('\n', 1)[0] + "\n… (правила обрезаны по лимиту)"
+    return text
+
+
 def load_repo_rules(root: Path) -> List[Tuple[str, str]]:
-    """Читает read-only правила репозитория (VAZIR.md / AGENTS.md) из корня проекта."""
+    """Читает read-only правила репозитория (VAZIR.md / AGENTS.md, fallback: CLAUDE.md / GEMINI.md)."""
     found: List[Tuple[str, str]] = []
     for filename in REPO_RULE_FILES:
         p = root / filename
-        if not p.is_file():
-            continue
-        try:
-            text, _ = read_text(p)
-        except OSError:
-            continue
-        text = text.strip()
-        if not text:
-            continue
-        raw = text.encode('utf-8')
-        if len(raw) > MAX_NOTES_BYTES:
-            head = raw[:MAX_NOTES_BYTES].decode('utf-8', errors='ignore')
-            text = head.rsplit('\n', 1)[0] + "\n… (правила обрезаны по лимиту)"
-        found.append((filename, text))
+        if p.is_file():
+            text = _read_rule_file(p)
+            if text:
+                found.append((filename, text))
+    if found:
+        return found
+    for filename in COMPAT_RULE_FILES:
+        p = root / filename
+        if p.is_file():
+            text = _read_rule_file(p)
+            if text:
+                found.append((filename, text))
     return found
 
 

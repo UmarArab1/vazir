@@ -952,6 +952,7 @@ if HAS_TEXTUAL:
 
         def on_unmount(self) -> None:
             self.lsp.close_all()
+            self.loop.mcp.close_all()
 
         @work(thread=True)
         def _discover_ollama_async(self) -> None:
@@ -1498,6 +1499,18 @@ if HAS_TEXTUAL:
                 self._active_activity = "выполнение команды"
                 self._run_exec_async(arg)
             else:
+                c_name = cmd.lstrip("/").strip()
+                custom_spec = self.loop.extensions.commands.get(c_name)
+                if custom_spec is not None:
+                    expanded = custom_spec.render(arg)
+                    self._write_user_message(line)
+                    self._stream_chunks.clear()
+                    self._thinking_chunks.clear()
+                    self._last_streamed = ""
+                    self._last_stream_render = 0.0
+                    self._start_busy_state()
+                    self._run_agent_task(expanded)
+                    return
                 self._run_external_slash(line)
 
         @work(thread=True)

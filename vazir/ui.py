@@ -94,6 +94,9 @@ _REPL_COMMAND_ITEMS: Tuple[Tuple[str, str], ...] = (
     ("/history", "Показать историю сообщений текущей сессии"),
     ("/new", "Создать новую сессию"),
     ("/confirm-edits", "Подтверждение каждой правки перед записью"),
+    ("/skills", "Список обнаруженных навыков (SKILL.md)"),
+    ("/mcp", "Статус, перезагрузка или импорт MCP-серверов"),
+    ("/extensions", "Управление расширениями и пользовательскими командами"),
     ("/doctor", "Диагностика конфигов, ключей, Ollama и LSP"),
     ("/cost", "Статистика шагов, токенов и стоимости сессии"),
     ("/clear", "Очистить историю диалога (/undo сохраняются)"),
@@ -128,6 +131,7 @@ class VazirUI:
         self._pt_session: Optional[Any] = None
         self._file_cache: List[Tuple[str, str]] = []
         self._file_cache_ts: float = 0.0
+        self._custom_commands: List[Tuple[str, str]] = []
         self._completer_matches: List[str] = []
         self._prompt_ctx: dict[str, Any] = {}
         self._history_path = Path.home() / ".vazir_history"
@@ -169,6 +173,10 @@ class VazirUI:
                 "session_count": session_count,
             }
 
+    def set_custom_commands(self, items: List[Tuple[str, str]]) -> None:
+        with self._lock:
+            self._custom_commands = list(items)
+
     def invalidate_file_cache(self) -> None:
         with self._lock:
             self._file_cache.clear()
@@ -188,11 +196,15 @@ class VazirUI:
     def _complete_items(self, text: str) -> List[Tuple[str, str, str]]:
         """Возвращает [(insert_text, display_label, description), ...] для меню дополнения."""
         if text.startswith("/") and " " not in text:
-            return [
-                (cmd, f"{cmd:<18}", desc)
-                for cmd, desc in _REPL_COMMAND_ITEMS
-                if cmd.startswith(text)
-            ]
+            all_cmds = [*_REPL_COMMAND_ITEMS, *self._custom_commands]
+            seen: set[str] = set()
+            items: List[Tuple[str, str, str]] = []
+            for cmd, desc in all_cmds:
+                if cmd in seen or not cmd.startswith(text):
+                    continue
+                seen.add(cmd)
+                items.append((cmd, f"{cmd:<18}", desc))
+            return items
         if text.startswith("@"):
             prefix = text[1:].lower()
             files = self._project_rel_files()
@@ -443,7 +455,7 @@ class VazirUI:
                 self.show_warning(f"Команда не входит в список доверенных: '{cmd}'")
         try:
             if self.console is not None:
-                choice = self.console.input("[bold yellow]Разрешить запуск на вашем ПК? [y/N]: [/bold yellow]")
+                choice = self.console.input("[bold yellow]Разрешить запуск на вашем ПК? \\[y/N]: [/bold yellow]")
             else:
                 choice = input("Разрешить запуск на вашем ПК? [y/N]: ")
         except (EOFError, KeyboardInterrupt):
@@ -504,7 +516,7 @@ class VazirUI:
         try:
             if self.console is not None:
                 choice = self.console.input(
-                    "[bold yellow]Применить? [y=да / n=пропустить / a=разрешить все]: [/bold yellow]"
+                    "[bold yellow]Применить? \\[y=да / n=пропустить / a=разрешить все]: [/bold yellow]"
                 )
             else:
                 choice = input("Применить? [y=да / n=пропустить / a=разрешить все]: ")

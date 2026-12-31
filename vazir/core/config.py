@@ -67,6 +67,7 @@ MODEL_SELECTION_MODES: Tuple[str, ...] = ("auto", "primary", "fast", "manual")
 PROMPT_MODES: Tuple[str, ...] = ("default", "custom")
 THINKING_LEVELS: Tuple[str, ...] = ("auto", "off", "low", "medium", "high")
 REPO_RULE_FILES: Tuple[str, ...] = ("VAZIR.md", "AGENTS.md")
+COMPAT_RULE_FILES: Tuple[str, ...] = ("CLAUDE.md", "GEMINI.md")
 
 DEFAULT_CLI_SYSTEM_PROMPT = (
     "You are vazir, an autonomous coding agent operating inside a local repository via CLI/TUI. "
@@ -155,6 +156,32 @@ class PromptsConfig:
     custom_prompt: str = ""
 
 
+@dataclass
+class MCPServerConfig:
+    name: str
+    transport: str = "stdio"  # "stdio" | "http"
+    command: Optional[str] = None
+    args: List[str] = field(default_factory=list)
+    env: Dict[str, str] = field(default_factory=dict)
+    url: Optional[str] = None
+    headers: Dict[str, str] = field(default_factory=dict)
+    read_only: bool = False
+    enabled: bool = True
+    timeout: int = 30
+    source: str = "user"
+    trusted: bool = True
+
+
+@dataclass
+class HookRule:
+    event: str  # "PreToolUse" | "PostToolUse" | "Stop"
+    command: str
+    matcher: str = "*"
+    timeout: int = 30
+    source: str = "user"
+    trusted: bool = True
+
+
 def _normalize_ollama_url(raw: Optional[str]) -> str:
     base = (raw or "http://localhost:11434").strip().rstrip("/")
     if not base:
@@ -220,11 +247,12 @@ def default_models() -> List[ModelConfig]:
             model=os.environ.get("VAZIR_GEMINI_MODEL", "gemini-3.8-flash"),
             api_key_env="GEMINI_API_KEY",
             base_url=gemini_url,
-            max_tokens=8192,
+            max_tokens=16384,
             cost_per_1k_input=0.00075,
             cost_per_1k_output=0.00375,
             tier="primary",
             priority=30,
+            thinking_level="low",
         ),
         ModelConfig(
             name="gemini-helium",
@@ -232,11 +260,12 @@ def default_models() -> List[ModelConfig]:
             model="gemini-helium",
             api_key_env="GEMINI_API_KEY",
             base_url=gemini_url,
-            max_tokens=8192,
+            max_tokens=16384,
             cost_per_1k_input=0.0015,
             cost_per_1k_output=0.0075,
             tier="primary",
             priority=32,
+            thinking_level="medium",
         ),
         ModelConfig(
             name="gemini-hydrogen",
@@ -244,11 +273,12 @@ def default_models() -> List[ModelConfig]:
             model="gemini-4-hydrogen",
             api_key_env="GEMINI_API_KEY",
             base_url=gemini_url,
-            max_tokens=8192,
+            max_tokens=16384,
             cost_per_1k_input=0.0015,
             cost_per_1k_output=0.0075,
             tier="primary",
             priority=34,
+            thinking_level="medium",
         ),
         ModelConfig(
             name="gemini-flash-lite",
@@ -369,6 +399,8 @@ class VazirConfig:
     project: ProjectConfig = field(default_factory=ProjectConfig)
     ui: UIConfig = field(default_factory=UIConfig)
     prompts: PromptsConfig = field(default_factory=PromptsConfig)
+    mcp_servers: Dict[str, MCPServerConfig] = field(default_factory=dict)
+    hooks: List[HookRule] = field(default_factory=list)
     source_path: Optional[Path] = None
     user_config_path: Optional[Path] = None
     config_files: Dict[str, Path] = field(default_factory=dict)
@@ -532,8 +564,7 @@ def _load_toml(path: Path) -> Dict[str, Any]:
             import tomli as tomllib
         except ImportError as e:
             raise ValueError("для чтения TOML на Python < 3.11 установите пакет tomli") from e
-    with open(path, 'rb') as f:
-        data = tomllib.load(f)
+    data = tomllib.loads(path.read_text(encoding='utf-8-sig'))
     if not isinstance(data, dict):
         raise ValueError("корень TOML-конфига должен быть таблицей")
     return data
@@ -542,7 +573,7 @@ def _load_toml(path: Path) -> Dict[str, Any]:
 def _load_raw_config(path: Path) -> Dict[str, Any]:
     if path.suffix.lower() == '.toml':
         return _load_toml(path)
-    data = json.loads(path.read_text(encoding='utf-8'))
+    data = json.loads(path.read_text(encoding='utf-8-sig'))
     if not isinstance(data, dict):
         raise ValueError("корень JSON-конфига должен быть объектом")
     return data
@@ -714,6 +745,154 @@ def _apply_cli_dict(cfg: VazirConfig, raw: Dict[str, Any], *, trusted: bool = Tr
             )
 
 
+_HOOK_EVENT_ALIASES: Dict[str, str] = {
+    "pretooluse": "PreToolUse",
+    "beforetool": "PreToolUse",
+    "before_tool": "PreToolUse",
+    "posttooluse": "PostToolUse",
+    "aftertool": "PostToolUse",
+    "after_tool": "PostToolUse",
+    "after_edit": "PostToolUse",
+    "stop": "Stop",
+    "afteragent": "Stop",
+    "after_agent": "Stop",
+    "on_finish": "Stop",
+}
+
+
+def parse_mcp_servers_dict(
+    raw: Any,
+    *,
+    source: str = "user",
+    trusted: bool = True,
+) -> Dict[str, MCPServerConfig]:
+    """Разбирает стандартный объект mcpServers (формат Claude Code / Gemini CLI / Cursor)."""
+    if not isinstance(raw, dict):
+        return {}
+    result: Dict[str, MCPServerConfig] = {}
+    for name, spec in raw.items():
+        if not isinstance(spec, dict) or not str(name).strip():
+            continue
+        srv_name = str(name).strip()
+        cmd = str(spec["command"]).strip() if spec.get("command") else None
+        url_val = spec.get("httpUrl") or spec.get("url")
+        url = str(url_val).strip() if url_val else None
+        raw_type = str(spec.get("type") or spec.get("transport") or "").lower().strip()
+        if cmd:
+            transport = "stdio"
+        elif url or raw_type in ("http", "sse", "streamable_http", "streamable-http"):
+            transport = "http"
+        else:
+            continue
+        raw_args = spec.get("args") or []
+        args = [str(a) for a in raw_args] if isinstance(raw_args, list) else []
+        raw_env = spec.get("env") or {}
+        env = {str(k): str(v) for k, v in raw_env.items()} if isinstance(raw_env, dict) else {}
+        raw_hdrs = spec.get("headers") or {}
+        headers = {str(k): str(v) for k, v in raw_hdrs.items()} if isinstance(raw_hdrs, dict) else {}
+        result[srv_name] = MCPServerConfig(
+            name=srv_name,
+            transport=transport,
+            command=cmd,
+            args=args,
+            env=env,
+            url=url,
+            headers=headers,
+            read_only=bool(spec.get("read_only", spec.get("readOnly", False))),
+            enabled=bool(spec.get("enabled", True)),
+            timeout=_safe_int(spec.get("timeout"), 30, min_val=1),
+            source=source,
+            trusted=trusted,
+        )
+    return result
+
+
+def parse_hooks_dict(
+    raw: Any,
+    *,
+    source: str = "user",
+    trusted: bool = True,
+) -> List[HookRule]:
+    """Разбирает hooks в формате Claude Code / Gemini CLI или компактных списков."""
+    if not isinstance(raw, dict):
+        return []
+    rules: List[HookRule] = []
+    for raw_event, entries in raw.items():
+        event = _HOOK_EVENT_ALIASES.get(str(raw_event).strip().lower())
+        if not event or not isinstance(entries, list):
+            continue
+        default_matcher = "write_file|apply_patch|replace_symbol" if str(raw_event).strip().lower() == "after_edit" else "*"
+        for entry in entries:
+            if isinstance(entry, str) and entry.strip():
+                rules.append(HookRule(
+                    event=event,
+                    command=entry.strip(),
+                    matcher=default_matcher,
+                    source=source,
+                    trusted=trusted,
+                ))
+            elif isinstance(entry, dict):
+                matcher = str(entry.get("matcher") or default_matcher).strip() or "*"
+                timeout = _safe_int(entry.get("timeout"), 30, min_val=1)
+                nested = entry.get("hooks")
+                if isinstance(nested, list):
+                    for sub in nested:
+                        if isinstance(sub, dict) and str(sub.get("command", "")).strip():
+                            rules.append(HookRule(
+                                event=event,
+                                command=str(sub["command"]).strip(),
+                                matcher=matcher,
+                                timeout=_safe_int(sub.get("timeout"), timeout, min_val=1),
+                                source=source,
+                                trusted=trusted,
+                            ))
+                elif str(entry.get("command", "")).strip():
+                    rules.append(HookRule(
+                        event=event,
+                        command=str(entry["command"]).strip(),
+                        matcher=matcher,
+                        timeout=timeout,
+                        source=source,
+                        trusted=trusted,
+                    ))
+    return rules
+
+
+def _mcp_server_to_dict(srv: MCPServerConfig) -> Dict[str, Any]:
+    item: Dict[str, Any] = {"type": srv.transport, "enabled": srv.enabled}
+    if srv.command:
+        item["command"] = srv.command
+    if srv.args:
+        item["args"] = list(srv.args)
+    if srv.env:
+        item["env"] = dict(srv.env)
+    if srv.url:
+        item["url"] = srv.url
+    if srv.headers:
+        item["headers"] = dict(srv.headers)
+    if srv.read_only:
+        item["read_only"] = True
+    if srv.timeout != 30:
+        item["timeout"] = srv.timeout
+    return item
+
+
+def save_mcp_config(
+    servers: Dict[str, MCPServerConfig],
+    target_dir: Optional[Path] = None,
+) -> Path:
+    base = target_dir or user_config_dir()
+    path = base / "mcp.json"
+    payload = {
+        "mcpServers": {
+            name: _mcp_server_to_dict(srv)
+            for name, srv in sorted(servers.items())
+        }
+    }
+    _atomic_write_text(path, json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
+    return path
+
+
 def _apply_prompts_dict(cfg: VazirConfig, raw: Dict[str, Any]) -> None:
     if "active_prompt" in raw and raw["active_prompt"] is not None:
         ap = str(raw["active_prompt"]).lower()
@@ -730,6 +909,13 @@ def _apply_dict(cfg: VazirConfig, raw: Dict[str, Any], *, trusted: bool = True) 
         _apply_prompts_dict(cfg, raw["prompts"])
     else:
         _apply_prompts_dict(cfg, raw)
+    mcp_raw = raw.get("mcpServers") if "mcpServers" in raw else raw.get("mcp_servers")
+    if isinstance(mcp_raw, dict):
+        src = "user" if trusted else "project"
+        cfg.mcp_servers.update(parse_mcp_servers_dict(mcp_raw, source=src, trusted=trusted))
+    if isinstance(raw.get("hooks"), dict):
+        src = "user" if trusted else "project"
+        cfg.hooks.extend(parse_hooks_dict(raw["hooks"], source=src, trusted=trusted))
 
 
 def _load_split_dir(
@@ -813,6 +999,13 @@ def load_config(
         if ensure_user_files:
             ensure_user_configs()
         _load_split_dir(cfg, user_config_dir(), trusted=True, target_map=cfg.config_files)
+        user_mcp = user_config_dir() / "mcp.json"
+        if user_mcp.is_file():
+            try:
+                _apply_dict(cfg, _load_raw_config(user_mcp), trusted=True)
+                cfg.config_files["mcp"] = user_mcp
+            except (OSError, ValueError, TypeError) as e:
+                cfg.warnings.append(f"Ошибка в файле конфигурации {user_mcp}: {e}")
         for user_path in user_config_candidates():
             if user_path.is_file():
                 try:
@@ -835,6 +1028,14 @@ def load_config(
                 trusted=trust_project_config,
                 target_map=cfg.project_config_files,
             )
+        for mcp_rel in (".mcp.json", f"{PROJECT_CONFIG_DIR_NAME}/mcp.json"):
+            mcp_path = root / mcp_rel
+            if mcp_path.is_file():
+                try:
+                    _apply_dict(cfg, _load_raw_config(mcp_path), trusted=trust_project_config)
+                    cfg.project_config_files["mcp"] = mcp_path
+                except (OSError, ValueError, TypeError) as e:
+                    cfg.warnings.append(f"Ошибка в файле конфигурации {mcp_path}: {e}")
 
     candidates = [explicit_path] if explicit_path else [root / rel for rel in CONFIG_FILE_CANDIDATES]
     for path in candidates:

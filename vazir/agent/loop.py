@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import json
 import re
+import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from dataclasses import dataclass, field
@@ -21,9 +22,16 @@ from vazir.context.mapper import (
     render_code_map,
     render_full_map,
 )
+from vazir.context.extensions import (
+    ExtensionRegistry,
+    extension_context_block,
+    load_extensions_registry,
+    run_hooks,
+    skills_index_block,
+)
 from vazir.context.notes import add_note, notes_block, repo_rules_block
 from vazir.context.skeleton import UniversalImportTracer, UniversalSkeletonExtractor
-from vazir.core.config import DEFAULT_CLI_SYSTEM_PROMPT, SHELL_META, VazirConfig
+from vazir.core.config import DEFAULT_CLI_SYSTEM_PROMPT, SHELL_META, HookRule, VazirConfig
 from vazir.core.safety import SafetyManager
 from vazir.core.security import resolve_inside
 from vazir.tools.fs import (
@@ -40,6 +48,7 @@ from vazir.tools.fs import (
     write_file,
 )
 from vazir.tools.lsp import LSPManager
+from vazir.tools.mcp import MCPManager
 from vazir.tools.runner import ExecutionRunner
 
 TOOL_SCHEMAS: List[Dict[str, Any]] = [
@@ -394,6 +403,18 @@ TOOL_SCHEMAS: List[Dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "load_skill",
+            "description": "Load full instructions and resource paths of an available skill by name.",
+            "parameters": {
+                "type": "object",
+                "properties": {"name": {"type": "string"}},
+                "required": ["name"],
+            },
+        },
+    },
 ]
 
 _WRITE_TOOLS = frozenset({"write_file", "apply_patch", "replace_symbol", "move_file", "delete_file"})
@@ -472,6 +493,9 @@ class AgentLoop:
         router: Optional[ModelRouter] = None,
         *,
         lsp: Optional[LSPManager] = None,
+        mcp: Optional[MCPManager] = None,
+        extensions: Optional[ExtensionRegistry] = None,
+        trust_project_extensions: bool = False,
         on_event: Optional[Callable[[str, str], None]] = None,
         on_token: Optional[Callable[[str], None]] = None,
         on_thinking: Optional[Callable[[str], None]] = None,
@@ -482,11 +506,20 @@ class AgentLoop:
         confirm_edits: Optional[bool] = None,
         plan_mode: bool = False,
         close_lsp_on_finish: bool = True,
+        close_mcp_on_finish: Optional[bool] = None,
     ) -> None:
         self.root = root.resolve()
         self.config = config
         self.router = router or ModelRouter(config.models, thinking_level=config.thinking_level)
         self.lsp = lsp or LSPManager(self.root)
+        self.trust_project_extensions = trust_project_extensions
+        self.extensions = (
+            extensions
+            if extensions is not None
+            else load_extensions_registry(self.root, trust_project_extensions=trust_project_extensions)
+        )
+        merged_mcp = {**self.extensions.mcp_servers, **self.config.mcp_servers}
+        self.mcp = mcp if mcp is not None else MCPManager(self.root, merged_mcp)
         self.on_event = on_event
         self.on_token = on_token
         self.on_thinking = on_thinking
@@ -497,9 +530,22 @@ class AgentLoop:
         self.confirm_edits = config.project.confirm_edits if confirm_edits is None else confirm_edits
         self.plan_mode = plan_mode
         self.close_lsp_on_finish = close_lsp_on_finish
+        self.close_mcp_on_finish = close_lsp_on_finish if close_mcp_on_finish is None else close_mcp_on_finish
         self._active_cancel_event: Optional[threading.Event] = None
         self._state_lock = threading.Lock()
         self._lsp_lock = threading.Lock()
+        self._trusted_hook_hashes: set[str] = set()
+
+    def reload_extensions(self) -> None:
+        """Перезагружает навыки, команды, расширения и MCP-серверы с диска."""
+        self.extensions = load_extensions_registry(
+            self.root, trust_project_extensions=self.trust_project_extensions
+        )
+        merged_mcp = {**self.extensions.mcp_servers, **self.config.mcp_servers}
+        self.mcp.reset(merged_mcp)
+
+    def _all_hooks(self) -> List[HookRule]:
+        return [*self.extensions.hooks, *self.config.hooks]
 
     def _emit(self, kind: str, message: str) -> None:
         if self.on_event is not None:
@@ -564,6 +610,10 @@ class AgentLoop:
             return f"Обновление плана ({len(args.get('items') or [])} шагов)"
         if name == "ask_user":
             return f"Вопрос: {str(args.get('question', ''))[:60]}"
+        if name == "load_skill":
+            return f"Навык {args.get('name', '')}"
+        if name.startswith("mcp_"):
+            return f"MCP {name}"
         return f"{name}({args})"
 
     @staticmethod
@@ -598,10 +648,19 @@ class AgentLoop:
             return "План обновлён"
         if tc.name == "ask_user":
             return "Ответ получен"
+        if tc.name == "load_skill":
+            return f"Навык загружен: {args.get('name', '')}"
+        if tc.name.startswith("mcp_"):
+            return f"MCP {tc.name}: OK"
         return f"{tc.name}: OK"
 
     def _is_plan_mode(self, state: Optional[AgentState] = None) -> bool:
         return bool(self.plan_mode or (state is not None and state.plan_mode))
+
+    def _is_parallel_read_tool(self, tool_name: str) -> bool:
+        if tool_name in _PARALLEL_READ_TOOLS:
+            return True
+        return self.mcp.has_tool(tool_name) and self.mcp.is_read_only_tool(tool_name)
 
     def _active_tool_schemas(self, state: Optional[AgentState] = None) -> List[Dict[str, Any]]:
         plan_mode = self._is_plan_mode(state)
@@ -612,7 +671,19 @@ class AgentLoop:
                 continue
             if fn_name == "ask_user" and self.ask_fn is None:
                 continue
+            if fn_name == "load_skill" and not self.extensions.skills:
+                continue
             schemas.append(schema)
+        if self.mcp.servers:
+            mcp_schemas = self.mcp.discover_tools(
+                auto_confirm=self.auto_confirm,
+                confirm_fn=self.confirm_fn,
+            )
+            for ms in mcp_schemas:
+                m_name = (ms.get("function") or {}).get("name", "")
+                if plan_mode and not self.mcp.is_read_only_tool(m_name):
+                    continue
+                schemas.append(ms)
         return schemas
 
     @staticmethod
@@ -624,7 +695,10 @@ class AgentLoop:
         )
 
     def _build_system_prompt(self, state: Optional[AgentState] = None) -> str:
-        parts: List[str] = [SYSTEM_PROMPT]
+        parts: List[str] = [
+            SYSTEM_PROMPT,
+            f"[ENVIRONMENT]\nOS: {sys.platform} | Python: {sys.executable}",
+        ]
         mode = (state.prompt_mode if state and state.prompt_mode else self.config.prompts.active_prompt).lower()
         custom = self.config.prompts.custom_prompt.strip()
         if mode == "custom" and custom:
@@ -632,6 +706,12 @@ class AgentLoop:
         repo_rules = repo_rules_block(self.root).strip()
         if repo_rules:
             parts.append(repo_rules)
+        ext_ctx = extension_context_block(self.extensions).strip()
+        if ext_ctx:
+            parts.append(ext_ctx)
+        skills_idx = skills_index_block(self.extensions).strip()
+        if skills_idx:
+            parts.append(skills_idx)
         if self.config.project.notes_enabled:
             notes = notes_block(self.root).strip()
             if notes:
@@ -1071,6 +1151,23 @@ class AgentLoop:
                 output="Режим /plan (read-only): изменение файлов отключено. Выключите /plan off для правок.",
             )
 
+        hooks = self._all_hooks()
+        pre_hook_notes = ""
+        if hooks:
+            h_ok, h_msg = run_hooks(
+                hooks,
+                "PreToolUse",
+                name,
+                args,
+                self.root,
+                auto_confirm=self.auto_confirm,
+                confirm_fn=self.confirm_fn,
+                trusted_hashes=self._trusted_hook_hashes,
+            )
+            if not h_ok:
+                return ToolResult(name=name, ok=False, output=f"Отклонено хуком PreToolUse: {h_msg}")
+            pre_hook_notes = h_msg
+
         if name == "read_file":
             try:
                 start_line = int(args["start_line"]) if args.get("start_line") is not None else 1
@@ -1424,8 +1521,49 @@ class AgentLoop:
             )
         elif name == "add_note":
             ok, out = add_note(self.root, str(args.get("text", "")))
+        elif name == "load_skill":
+            req = str(args.get("name", "")).strip()
+            skill = self.extensions.skills.get(req)
+            if skill is None:
+                low = req.lower()
+                skill = next((s for k, s in self.extensions.skills.items() if k.lower() == low), None)
+            if skill is None:
+                avail_names = ", ".join(sorted(self.extensions.skills)) or "(нет установленных навыков)"
+                ok, out = False, f"Навык '{req}' не найден. Доступные: {avail_names}"
+            else:
+                ok, out = True, skill.load_body()
+        elif self.mcp.has_tool(name):
+            if self._is_plan_mode(state) and not self.mcp.is_read_only_tool(name):
+                ok, out = False, "Режим /plan (read-only): изменяющий MCP-инструмент отключён."
+            else:
+                ok, out = self.mcp.call_tool(
+                    name,
+                    args,
+                    auto_confirm=self.auto_confirm,
+                    confirm_fn=self.confirm_fn,
+                )
         else:
             ok, out = False, f"Неизвестный инструмент: {name}"
+
+        if pre_hook_notes:
+            out = f"{out}\n\n[PreToolUse hook]\n{pre_hook_notes}"
+
+        if ok and hooks:
+            post_ok, post_msg = run_hooks(
+                hooks,
+                "PostToolUse",
+                name,
+                args,
+                self.root,
+                auto_confirm=self.auto_confirm,
+                confirm_fn=self.confirm_fn,
+                trusted_hashes=self._trusted_hook_hashes,
+            )
+            if not post_ok:
+                ok = False
+                out = f"{out}\n\n[PostToolUse hook blocked]\n{post_msg}"
+            elif post_msg:
+                out = f"{out}\n\n[PostToolUse hook]\n{post_msg}"
 
         if diff_text:
             self._emit("diff", diff_text)
@@ -1612,6 +1750,25 @@ class AgentLoop:
                             ))
                             st.steps.append(step)
                             continue
+                    hooks = self._all_hooks()
+                    if hooks:
+                        stop_ok, stop_msg = run_hooks(
+                            hooks,
+                            "Stop",
+                            "finish",
+                            {"answer": resp.content},
+                            self.root,
+                            auto_confirm=self.auto_confirm,
+                            confirm_fn=self.confirm_fn,
+                            trusted_hashes=self._trusted_hook_hashes,
+                        )
+                        if not stop_ok and step_idx < self.config.budget.max_steps:
+                            st.messages.append(LLMMessage(
+                                role="user",
+                                content=f"Stop hook blocked completion:\n{self._truncate(stop_msg)}",
+                            ))
+                            st.steps.append(step)
+                            continue
                     st.steps.append(step)
                     return resp.content, st
 
@@ -1703,11 +1860,11 @@ class AgentLoop:
                     if cancel_event is not None and cancel_event.is_set():
                         raise TaskCancelled("Задача остановлена пользователем.")
                     tc = resp.tool_calls[idx_tc]
-                    if tc.name in _PARALLEL_READ_TOOLS:
+                    if self._is_parallel_read_tool(tc.name):
                         batch_end = idx_tc + 1
                         while (
                             batch_end < len(resp.tool_calls)
-                            and resp.tool_calls[batch_end].name in _PARALLEL_READ_TOOLS
+                            and self._is_parallel_read_tool(resp.tool_calls[batch_end].name)
                         ):
                             batch_end += 1
                         batch = resp.tool_calls[idx_tc:batch_end]
@@ -1830,3 +1987,5 @@ class AgentLoop:
             if self.close_lsp_on_finish:
                 with self._lsp_lock:
                     self.lsp.close_all()
+            if self.close_mcp_on_finish:
+                self.mcp.close_all()

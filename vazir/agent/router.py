@@ -20,6 +20,44 @@ _GEMINI_THINKING_BUDGETS: Dict[str, int] = {
     "medium": 4096,
     "high": 16384,
 }
+
+def _is_gemini_legacy_budget_model(model_name: str) -> bool:
+    m = model_name.lower().removeprefix("models/")
+    return m.startswith(("gemini-2.5", "gemini-2.0"))
+
+def _gemini_supports_minimal(model_name: str) -> bool:
+    m = model_name.lower().removeprefix("models/")
+    return "flash-lite" in m or m.startswith("gemini-3.6-flash") or "helium" in m
+
+def _gemini_ignores_temperature(model_name: str) -> bool:
+    m = model_name.lower().removeprefix("models/")
+    return "helium" in m
+
+def _build_gemini_thinking_config(model_name: str, level: str, *, include_thoughts: bool = True) -> Dict[str, Any]:
+    """Собирает thinkingConfig по правилам Gemini 2.5 (thinkingBudget) vs Gemini 3/4/Helium (thinkingLevel)."""
+    if _is_gemini_legacy_budget_model(model_name):
+        if level == "auto":
+            return {"includeThoughts": True} if include_thoughts else {}
+        budget = _GEMINI_THINKING_BUDGETS.get(level, -1)
+        cfg: Dict[str, Any] = {"thinkingBudget": budget}
+        if budget != 0 and include_thoughts:
+            cfg["includeThoughts"] = True
+        return cfg
+
+    # Gemini 3.x / 4.x / Helium: используем только thinkingLevel (thinkingBudget на Gemini 4 даёт HTTP 400).
+    cfg = {}
+    if level == "off":
+        cfg["thinkingLevel"] = "minimal" if _gemini_supports_minimal(model_name) else "low"
+        cfg["includeThoughts"] = False
+        return cfg
+    if level in ("minimal", "low", "medium", "high"):
+        if level == "minimal" and not _gemini_supports_minimal(model_name):
+            cfg["thinkingLevel"] = "low"
+        else:
+            cfg["thinkingLevel"] = level
+    if include_thoughts:
+        cfg["includeThoughts"] = True
+    return cfg
 _ANTHROPIC_THINKING_BUDGETS: Dict[str, int] = {
     "low": 1024,
     "medium": 4096,
@@ -1187,15 +1225,16 @@ class ModelRouter:
                     contents.append({"role": "user", "parts": [{"text": m.content}]})
 
         gen_cfg: Dict[str, Any] = {
-            "temperature": cfg.temperature,
             "maxOutputTokens": cfg.max_tokens,
         }
+        if not _gemini_ignores_temperature(cfg.model):
+            gen_cfg["temperature"] = cfg.temperature
         tl = self._effective_thinking_level(cfg, thinking_override)
-        if tl in _GEMINI_THINKING_BUDGETS:
-            budget = _GEMINI_THINKING_BUDGETS[tl]
-            thinking_cfg: Dict[str, Any] = {"thinkingBudget": budget}
-            if budget > 0:
-                thinking_cfg["includeThoughts"] = True
+        include_thoughts = thinking_override != "off"
+        thinking_cfg = _build_gemini_thinking_config(
+            cfg.model, tl, include_thoughts=include_thoughts
+        )
+        if thinking_cfg:
             gen_cfg["thinkingConfig"] = thinking_cfg
         payload: Dict[str, Any] = {
             "contents": contents,

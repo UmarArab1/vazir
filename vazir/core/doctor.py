@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, List
 
+from vazir.context.extensions import load_extensions_registry
 from vazir.core.config import VazirConfig, discover_ollama_models
 from vazir.tools.lsp import LSPManager
 
@@ -79,6 +80,16 @@ def run_doctor(
         checks.append(DoctorCheck("OK", "lsp", f"Найдены серверы: {desc}"))
     else:
         checks.append(DoctorCheck("WARN", "lsp", "LSP-серверы не установлены (проверка кода после правок пропущена)"))
+
+    reg = load_extensions_registry(root)
+    checks.append(DoctorCheck(
+        "OK",
+        "ext",
+        f"Навыков: {len(reg.skills)}, команд: {len(reg.commands)}, расширений: {len(reg.extensions)}",
+    ))
+    mcp_count = len({**cfg.mcp_servers, **reg.mcp_servers})
+    if mcp_count:
+        checks.append(DoctorCheck("OK", "mcp", f"Настроено MCP-серверов: {mcp_count}"))
 
     return checks
 

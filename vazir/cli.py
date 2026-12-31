@@ -16,6 +16,7 @@ from vazir.context.mapper import (
     render_code_map,
     render_full_map,
 )
+from vazir.context.extensions import install_extension, remove_extension
 from vazir.context.notes import add_note, load_notes
 from vazir.core.config import (
     MODEL_SELECTION_MODES,
@@ -32,6 +33,7 @@ from vazir.core.safety import SafetyManager
 from vazir.core.sessions import SessionManager, SessionRecord
 from vazir.tools.fs import grep, read_file
 from vazir.tools.lsp import LSPManager
+from vazir.tools.mcp import import_external_mcp_configs
 from vazir.tools.runner import ExecutionRunner
 from vazir.tui import (
     HAS_TEXTUAL,
@@ -95,6 +97,9 @@ _HELP_SECTIONS: List[Tuple[str, List[Tuple[str, str]]]] = [
             ("/new [title]", "создать новую сессию"),
             ("/load [id|№]", "загрузить сессию по ID или номеру (алиас: /session)"),
             ("/history [all|N]", "показать историю сообщений текущей сессии"),
+            ("/skills", "обнаруженные навыки (SKILL.md)"),
+            ("/mcp [import|reload]", "статус, импорт и перезагрузка MCP-серверов"),
+            ("/extensions [add|remove|reload]", "расширения и пользовательские команды"),
             ("/confirm-edits [on|off]", "подтверждение каждой правки перед записью"),
             ("/doctor", "диагностика конфигов, ключей, Ollama и LSP"),
             ("/cost", "статистика шагов, токенов и стоимости сессии"),
@@ -252,6 +257,26 @@ def _show_models_status(ui: VazirUI, router: ModelRouter) -> List[dict]:
         if missing_notes:
             ui.show_info("  Нет API-ключей: " + ", ".join(missing_notes))
     return ready_rows
+
+
+def _sync_ui_custom_commands(ui: VazirUI, loop: AgentLoop) -> None:
+    items = [
+        (f"/{name}", cmd.description)
+        for name, cmd in sorted(loop.extensions.commands.items())
+    ]
+    ui.set_custom_commands(items)
+
+
+def resolve_custom_command(line: str, loop: AgentLoop) -> Optional[str]:
+    """Если slash-команда объявлена в .vazir/.claude/.gemini/commands, возвращает развёрнутый промпт."""
+    cmd, _, arg = line.partition(" ")
+    name = cmd.lstrip("/").strip()
+    if not name:
+        return None
+    spec = loop.extensions.commands.get(name)
+    if spec is None:
+        return None
+    return spec.render(arg.strip())
 
 
 def _handle_slash_command(
@@ -690,6 +715,91 @@ def _handle_slash_command(
             state.last_cost_usd = 0.0
             state.last_model = ""
         ui.show_info("История диалога очищена (стек чекпоинтов /undo сохранён).")
+    elif cmd == "/skills":
+        skills = loop.extensions.skills
+        if not skills:
+            ui.show_info(
+                "Навыки (SKILL.md) не найдены. Поддерживаются: "
+                ".vazir/skills, .agents/skills, .claude/skills, .gemini/skills, .codex/skills."
+            )
+        else:
+            rows = [[s.name, s.source, s.description[:72]] for _, s in sorted(skills.items())]
+            _render_table(ui, "Навыки (Agent Skills)", [("Имя", "bold cyan"), ("Источник", "dim"), ("Описание", "")], rows)
+    elif cmd == "/mcp":
+        sub, _, _ = arg.partition(" ")
+        sub_low = sub.strip().lower()
+        if sub_low == "import":
+            count, imported, saved = import_external_mcp_configs(root, existing=cfg.mcp_servers)
+            if not count:
+                ui.show_info("Новых MCP-серверов в ~/.claude.json, ~/.gemini/settings.json, ~/.codex/config.toml не найдено.")
+            else:
+                reloaded = load_config(root)
+                cfg.mcp_servers = reloaded.mcp_servers
+                loop.config.mcp_servers = reloaded.mcp_servers
+                loop.reload_extensions()
+                ui.show_info(f"Импортировано MCP-серверов ({count}): {', '.join(imported)} -> {saved}")
+        elif sub_low == "reload":
+            reloaded = load_config(root)
+            cfg.mcp_servers = reloaded.mcp_servers
+            loop.config.mcp_servers = reloaded.mcp_servers
+            loop.reload_extensions()
+            if state is not None:
+                loop.refresh_system_prompt(state)
+            loop.mcp.discover_tools(force=True, auto_confirm=auto_confirm, confirm_fn=ui.confirm_command)
+            rows = loop.mcp.status_rows()
+            if rows:
+                _render_table(ui, "MCP-серверы", [("Имя", "bold cyan"), ("Тип", ""), ("Источник", "dim"), ("Эндпоинт", "dim"), ("Статус", "green")], rows)
+            else:
+                ui.show_info("MCP-серверы не настроены.")
+        else:
+            rows = loop.mcp.status_rows()
+            if not rows:
+                ui.show_info("MCP-серверы не настроены (.mcp.json, .vazir/mcp.json или /mcp import).")
+            else:
+                _render_table(ui, "MCP-серверы", [("Имя", "bold cyan"), ("Тип", ""), ("Источник", "dim"), ("Эндпоинт", "dim"), ("Статус", "green")], rows)
+    elif cmd == "/extensions":
+        sub, _, rest = arg.partition(" ")
+        sub_low = sub.strip().lower()
+        rest = rest.strip()
+        if sub_low in ("add", "install"):
+            ok, msg = install_extension(rest)
+            if ok:
+                loop.reload_extensions()
+                _sync_ui_custom_commands(ui, loop)
+                if state is not None:
+                    loop.refresh_system_prompt(state)
+            (ui.show_info if ok else ui.show_warning)(msg)
+        elif sub_low in ("remove", "rm", "uninstall"):
+            ok, msg = remove_extension(rest)
+            if ok:
+                loop.reload_extensions()
+                _sync_ui_custom_commands(ui, loop)
+                if state is not None:
+                    loop.refresh_system_prompt(state)
+            (ui.show_info if ok else ui.show_warning)(msg)
+        elif sub_low == "reload":
+            loop.reload_extensions()
+            _sync_ui_custom_commands(ui, loop)
+            if state is not None:
+                loop.refresh_system_prompt(state)
+            ui.show_info(
+                f"Перезагружено: навыков={len(loop.extensions.skills)}, "
+                f"команд={len(loop.extensions.commands)}, расширений={len(loop.extensions.extensions)}."
+            )
+        else:
+            exts = loop.extensions.extensions
+            cmds = loop.extensions.commands
+            if exts:
+                rows = [
+                    [e.name, e.version, e.source, "on" if e.enabled else "off", e.description[:52]]
+                    for e in exts
+                ]
+                _render_table(ui, "Расширения", [("Имя", "bold cyan"), ("Версия", "dim"), ("Источник", "dim"), ("Вкл", ""), ("Описание", "")], rows)
+            else:
+                ui.show_info("Расширения не установлены (/extensions add <path|git-url>).")
+            if cmds:
+                c_rows = [[f"/{n}", c.source, c.description[:60]] for n, c in sorted(cmds.items())]
+                _render_table(ui, "Пользовательские команды", [("Команда", "bold cyan"), ("Источник", "dim"), ("Описание", "")], c_rows)
     elif cmd == "/lsp":
         servers = lsp.available_servers()
         if not servers:
@@ -698,7 +808,16 @@ def _handle_slash_command(
             rows = [[lang, " ".join(server_cmd)] for lang, server_cmd in servers.items()]
             _render_table(ui, "LSP-серверы", [("Язык", "bold cyan"), ("Команда", "")], rows)
     else:
-        ui.show_warning(f"Неизвестная команда: {cmd}. Введите /help для списка команд.")
+        expanded = resolve_custom_command(line, loop)
+        if expanded is not None:
+            try:
+                answer, _ = loop.run(expanded, state=state)
+                ui.show_answer(answer, already_streamed=True)
+            except RouterError as e:
+                ui.end_stream()
+                ui.show_error(str(e))
+        else:
+            ui.show_warning(f"Неизвестная команда: {cmd}. Введите /help для списка команд.")
     return True
 
 
@@ -853,6 +972,7 @@ def run_interactive_tui(
         close_lsp_on_finish=False,
     )
 
+    _sync_ui_custom_commands(ui, loop)
     cfg_label = str(cfg.source_path or cfg.user_config_path or cfg.config_files.get("cli", "")) or None
     sess_mgr = SessionManager(root)
     sessions_list = sess_mgr.list_sessions()
@@ -920,23 +1040,27 @@ def run_interactive_tui(
                 continue
 
             if line.startswith("/"):
-                try:
-                    if not _handle_slash_command(
-                        line,
-                        root,
-                        cfg,
-                        router,
-                        lsp,
-                        loop,
-                        state,
-                        ui,
-                        auto_confirm=auto_confirm,
-                        session_ref=session_ref,
-                    ):
-                        return
-                except KeyboardInterrupt:
-                    ui.show_warning("Команда прервана (Ctrl+C).")
-                continue
+                expanded = resolve_custom_command(line, loop)
+                if expanded is not None:
+                    line = expanded
+                else:
+                    try:
+                        if not _handle_slash_command(
+                            line,
+                            root,
+                            cfg,
+                            router,
+                            lsp,
+                            loop,
+                            state,
+                            ui,
+                            auto_confirm=auto_confirm,
+                            session_ref=session_ref,
+                        ):
+                            return
+                    except KeyboardInterrupt:
+                        ui.show_warning("Команда прервана (Ctrl+C).")
+                    continue
 
             try:
                 answer, state = loop.run(line, state=state)
@@ -961,6 +1085,7 @@ def run_interactive_tui(
                 ui.show_error(str(e))
     finally:
         lsp.close_all()
+        loop.mcp.close_all()
 
 
 def build_parser() -> argparse.ArgumentParser:
