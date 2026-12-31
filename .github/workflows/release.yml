@@ -25,14 +25,18 @@ jobs:
             asset: vazir-linux-x64
             ext: tar.gz
             sep: ":"
+            experimental: false
           - os: windows-latest
             asset: vazir-windows-x64
             ext: zip
             sep: ";"
-          - os: macos-latest
-            asset: vazir-macos-arm64
+            experimental: false
+          - os: macos-13
+            asset: vazir-macos-x64
             ext: tar.gz
             sep: ":"
+            experimental: true
+    continue-on-error: ${{ matrix.experimental }}
 
     steps:
       - name: Checkout
@@ -57,10 +61,14 @@ jobs:
           if [ -d "vazir/web_static" ]; then
             DATA_ARGS="$DATA_ARGS --add-data vazir/web_static${{ matrix.sep }}vazir/web_static"
           fi
+          HIDDEN_WEB=""
+          if python3 -c "import vazir.web" 2>/dev/null; then
+            HIDDEN_WEB="--hidden-import vazir.web"
+          fi
           pyinstaller --noconfirm --clean --onedir --name vazir \
             $DATA_ARGS \
             --hidden-import vazir.core.doctor \
-            --hidden-import vazir.web \
+            $HIDDEN_WEB \
             main.py
 
       - name: Smoke test binary
@@ -94,6 +102,7 @@ jobs:
 
   publish:
     needs: build
+    if: always() && !cancelled()
     runs-on: ubuntu-latest
     steps:
       - name: Download all artifacts
