@@ -6,6 +6,7 @@ import atexit
 import os
 import re
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, List, Optional, Tuple
@@ -31,8 +32,10 @@ except ImportError:
 
 try:
     from rich import box
+    from rich.cells import cell_len
     from rich.console import Console
     from rich.markdown import Markdown
+    from rich.markup import escape as rich_escape
     from rich.panel import Panel
     from rich.rule import Rule
     from rich.syntax import Syntax
@@ -42,6 +45,10 @@ try:
     HAS_RICH = True
 except ImportError:
     HAS_RICH = False
+    cell_len = len  # type: ignore[assignment]
+
+    def rich_escape(text: str) -> str:  # type: ignore[misc]
+        return text
 
 VAZIR_LOGO = (
     "██╗   ██╗ █████╗ ███████╗██╗██████╗ \n"
@@ -111,6 +118,7 @@ class VazirUI:
         self.console = Console() if self.use_rich else None
         self.root = root.resolve() if root is not None else None
         self._enable_history = enable_history
+        self._lock = threading.RLock()
         self._streaming = False
         self._streamed_any = False
         self._stream_buf: List[str] = []
@@ -141,30 +149,41 @@ class VazirUI:
         session_count: int = 0,
         root: Optional[Path] = None,
     ) -> None:
-        if root is not None:
-            self.root = root.resolve()
-        self._prompt_ctx = {
-            "project_name": project_name,
-            "session_title": session_title,
-            "session_id": session_id,
-            "model_name": model_name,
-            "selection_mode": selection_mode,
-            "confirm_edits": confirm_edits,
-            "plan_mode": plan_mode,
-            "thinking_level": thinking_level,
-            "prompt_mode": prompt_mode,
-            "session_count": session_count,
-        }
+        with self._lock:
+            if root is not None:
+                new_root = root.resolve()
+                if self.root != new_root:
+                    self._file_cache.clear()
+                    self._file_cache_ts = 0.0
+                self.root = new_root
+            self._prompt_ctx = {
+                "project_name": project_name,
+                "session_title": session_title,
+                "session_id": session_id,
+                "model_name": model_name,
+                "selection_mode": selection_mode,
+                "confirm_edits": confirm_edits,
+                "plan_mode": plan_mode,
+                "thinking_level": thinking_level,
+                "prompt_mode": prompt_mode,
+                "session_count": session_count,
+            }
+
+    def invalidate_file_cache(self) -> None:
+        with self._lock:
+            self._file_cache.clear()
+            self._file_cache_ts = 0.0
 
     def _project_rel_files(self) -> List[Tuple[str, str]]:
-        if self.root is None:
-            return []
-        now = time.monotonic()
-        if not self._file_cache or (now - self._file_cache_ts) > 5.0:
-            entries, _ = collect_files(self.root, all_files=True, max_files=500)
-            self._file_cache = [(e.rel, fmt_size(e.size)) for e in entries]
-            self._file_cache_ts = now
-        return self._file_cache
+        with self._lock:
+            if self.root is None:
+                return []
+            now = time.monotonic()
+            if not self._file_cache or (now - self._file_cache_ts) > 5.0:
+                entries, _ = collect_files(self.root, all_files=True, max_files=500)
+                self._file_cache = [(e.rel, fmt_size(e.size)) for e in entries]
+                self._file_cache_ts = now
+            return list(self._file_cache)
 
     def _complete_items(self, text: str) -> List[Tuple[str, str, str]]:
         """Возвращает [(insert_text, display_label, description), ...] для меню дополнения."""
@@ -254,7 +273,7 @@ class VazirUI:
             class _ReplCompleter(Completer):
                 def get_completions(self, document, complete_event):
                     before = document.text_before_cursor
-                    m_cmd = re.match(r'^(/[^\s]*)$', before)
+                    m_cmd = re.match(r'^\s*(/[^\s]*)$', before)
                     if m_cmd:
                         word = m_cmd.group(1)
                         for insert, label, desc in ui_ref._complete_items(word):
@@ -315,80 +334,87 @@ class VazirUI:
         session_count: int = 0,
         prompt_mode: str = "default",
     ) -> None:
-        if self.console is not None:
-            info = Text()
-            info.append(f"vazir CLI v{version}\n", style="bold white")
-            info.append(f"проект: {project_name}", style="dim")
-            if model_name:
-                info.append(f" · модель: {model_name}", style="cyan")
-            info.append("\n")
-            p_label = "CLI+свой" if prompt_mode == "custom" else "CLI"
-            sess_hint = f"{session_count} (/sessions, /load)" if session_count else "0"
-            info.append(f"промпт: {p_label} · сессий: {sess_hint}", style="dim")
-            if config_path:
-                info.append(f"\nконфиг: {config_path}", style="dim")
-            if _HAS_PROMPT_TOOLKIT or os.name != "nt":
-                info.append("\nподсказки: @файл · / команды (↑↓, Tab) · /help · --tui полный экран", style="dim")
-            else:
-                info.append("\nподсказки: @файл · /help · pip install prompt_toolkit для меню /команд", style="dim")
+        with self._lock:
+            if self.console is not None:
+                info = Text()
+                info.append(f"vazir CLI v{version}\n", style="bold white")
+                info.append(f"проект: {project_name}", style="dim")
+                if model_name:
+                    info.append(f" · модель: {model_name}", style="cyan")
+                info.append("\n")
+                p_label = "CLI+свой" if prompt_mode == "custom" else "CLI"
+                sess_hint = f"{session_count} (/sessions, /load)" if session_count else "0"
+                info.append(f"промпт: {p_label} · сессий: {sess_hint}", style="dim")
+                if config_path:
+                    info.append(f"\nконфиг: {config_path}", style="dim")
+                if _HAS_PROMPT_TOOLKIT or os.name != "nt":
+                    info.append("\nподсказки: @файл · / команды (↑↓, Tab) · /help · --tui полный экран", style="dim")
+                else:
+                    info.append("\nподсказки: @файл · /help · pip install prompt_toolkit для меню /команд", style="dim")
 
-            grid = Table.grid(padding=(0, 3))
-#
-            grid.add_column()
-            grid.add_column()
-            grid.add_row(Text(VAZIR_MINI_LOGO, style="bold cyan"), info)
-            self.console.print()
-            self.console.print(grid)
-            self.console.print()
-        else:
-            subtitle = f"v{version} | проект: {project_name}"
-            if config_path:
-                subtitle += f" | конфиг: {config_path}"
-            print(VAZIR_LOGO)
-            print(f"vazir {subtitle}")
-            print("Введите задачу, @файл для контекста или /help для списка команд (/exit — выход).")
+                grid = Table.grid(padding=(0, 3))
+                grid.add_column()
+                grid.add_column()
+                grid.add_row(Text(VAZIR_MINI_LOGO, style="bold cyan"), info)
+                self.console.print()
+                self.console.print(grid)
+                self.console.print()
+            else:
+                subtitle = f"v{version} | проект: {project_name}"
+                if config_path:
+                    subtitle += f" | конфиг: {config_path}"
+                print(VAZIR_LOGO)
+                print(f"vazir {subtitle}")
+                print("Введите задачу, @файл для контекста или /help для списка команд (/exit — выход).")
 
     def prompt_input(self, prompt_text: str = "vazir> ") -> str:
-        self.stop_thinking()
+        with self._lock:
+            self.stop_thinking()
+            self.end_thinking_stream()
+            if self._streaming:
+                self.end_stream()
+            self._streamed_any = False
+            pt = None
+            if self.console is not None and prompt_text == "vazir> ":
+                ctx = self._prompt_ctx
+                project_name = str(ctx.get("project_name", "")) or "~"
+                session_title = str(ctx.get("session_title", "")) or "новая сессия"
+                session_id = str(ctx.get("session_id", ""))
+                model_name = str(ctx.get("model_name", "")) or "auto"
+                selection_mode = str(ctx.get("selection_mode", "auto"))
+                confirm_edits = bool(ctx.get("confirm_edits", False))
+                plan_mode = bool(ctx.get("plan_mode", False))
+                thinking_level = str(ctx.get("thinking_level", "auto"))
+                prompt_mode = str(ctx.get("prompt_mode", "default"))
+                session_count = int(ctx.get("session_count", 0))
+
+                p_label = "CLI+свой" if prompt_mode == "custom" else "CLI"
+                sess_label = f"{session_title[:24]} ({session_id[-6:]})" if session_id else f"новая · всего {session_count}"
+                status = Text()
+                status.append("─ ", style="bright_black")
+                if plan_mode:
+                    status.append("[PLAN] ", style="bold yellow")
+                status.append(project_name, style="bold")
+                status.append(" · ", style="dim")
+                status.append(f"{model_name} ({selection_mode})", style="cyan")
+                if thinking_level != "auto":
+                    status.append(f" · think:{thinking_level}", style="magenta")
+                status.append(" · ", style="dim")
+                status.append(sess_label, style="dim")
+                status.append(f" · промпт: {p_label}", style="dim")
+                if confirm_edits:
+                    status.append(" · confirm-edits: ON", style="yellow")
+                self.console.print()
+                self.console.print(status)
+                pt = self._ensure_pt_session()
+
         if self.console is not None and prompt_text == "vazir> ":
-            ctx = self._prompt_ctx
-            project_name = str(ctx.get("project_name", "")) or "~"
-            session_title = str(ctx.get("session_title", "")) or "новая сессия"
-            session_id = str(ctx.get("session_id", ""))
-            model_name = str(ctx.get("model_name", "")) or "auto"
-            selection_mode = str(ctx.get("selection_mode", "auto"))
-            confirm_edits = bool(ctx.get("confirm_edits", False))
-            plan_mode = bool(ctx.get("plan_mode", False))
-            thinking_level = str(ctx.get("thinking_level", "auto"))
-            prompt_mode = str(ctx.get("prompt_mode", "default"))
-            session_count = int(ctx.get("session_count", 0))
-
-            p_label = "CLI+свой" if prompt_mode == "custom" else "CLI"
-            sess_label = f"{session_title[:24]} ({session_id[-6:]})" if session_id else f"новая · всего {session_count}"
-            status = Text()
-            status.append("─ ", style="bright_black")
-            if plan_mode:
-                status.append("[PLAN] ", style="bold yellow")
-            status.append(project_name, style="bold")
-            status.append(" · ", style="dim")
-            status.append(f"{model_name} ({selection_mode})", style="cyan")
-            if thinking_level != "auto":
-                status.append(f" · think:{thinking_level}", style="magenta")
-            status.append(" · ", style="dim")
-            status.append(sess_label, style="dim")
-            status.append(f" · промпт: {p_label}", style="dim")
-            if confirm_edits:
-                status.append(" · confirm-edits: ON", style="yellow")
-            self.console.print()
-            self.console.print(status)
-
-            pt = self._ensure_pt_session()
             if pt is not None:
                 line = pt.prompt("❯ ").strip()
             else:
                 line = self.console.input("[bold cyan]❯ [/bold cyan]").strip()
         elif self.console is not None:
-            line = self.console.input(f"\n[bold cyan]{prompt_text}[/bold cyan]").strip()
+            line = self.console.input(f"\n[bold cyan]{rich_escape(prompt_text)}[/bold cyan]").strip()
         else:
             line = input(f"\n{prompt_text}").strip()
         if line:
@@ -396,21 +422,25 @@ class VazirUI:
         return line
 
     def confirm_command(self, cmd: str) -> bool:
-        self.stop_thinking()
-        if self.console is not None:
-            self.console.print()
-            self.console.print(
-                Panel(
-                    Text(cmd, style="bold"),
-                    title="⚠ Команда не входит в список доверенных",
-                    title_align="left",
-                    border_style="yellow",
-                    box=box.ROUNDED,
-                    padding=(0, 1),
+        with self._lock:
+            self.stop_thinking()
+            self.end_thinking_stream()
+            if self._streaming:
+                self.end_stream()
+            if self.console is not None:
+                self.console.print()
+                self.console.print(
+                    Panel(
+                        Text(cmd, style="bold"),
+                        title="⚠ Команда не входит в список доверенных",
+                        title_align="left",
+                        border_style="yellow",
+                        box=box.ROUNDED,
+                        padding=(0, 1),
+                    )
                 )
-            )
-        else:
-            self.show_warning(f"Команда не входит в список доверенных: '{cmd}'")
+            else:
+                self.show_warning(f"Команда не входит в список доверенных: '{cmd}'")
         try:
             if self.console is not None:
                 choice = self.console.input("[bold yellow]Разрешить запуск на вашем ПК? [y/N]: [/bold yellow]")
@@ -422,31 +452,32 @@ class VazirUI:
 
     def ask_user(self, question: str, options: List[str]) -> str:
         """Задаёт пользователю уточняющий вопрос с опциональным списком вариантов."""
-        self.stop_thinking()
-        self.end_thinking_stream()
-        if self._streaming:
-            self.end_stream()
-        if self.console is not None:
-            body = Text(question, style="bold")
-            if options:
-                body.append("\n")
-                for idx, opt in enumerate(options, 1):
-                    body.append(f"\n  {idx}. {opt}", style="cyan")
-            self.console.print()
-            self.console.print(
-                Panel(
-                    body,
-                    title="? Вопрос от агента",
-                    title_align="left",
-                    border_style="cyan",
-                    box=box.ROUNDED,
-                    padding=(0, 1),
+        with self._lock:
+            self.stop_thinking()
+            self.end_thinking_stream()
+            if self._streaming:
+                self.end_stream()
+            if self.console is not None:
+                body = Text(question, style="bold")
+                if options:
+                    body.append("\n")
+                    for idx, opt in enumerate(options, 1):
+                        body.append(f"\n  {idx}. {opt}", style="cyan")
+                self.console.print()
+                self.console.print(
+                    Panel(
+                        body,
+                        title="? Вопрос от агента",
+                        title_align="left",
+                        border_style="cyan",
+                        box=box.ROUNDED,
+                        padding=(0, 1),
+                    )
                 )
-            )
-        else:
-            print(f"\n? {question}")
-            for idx, opt in enumerate(options, 1):
-                print(f"  {idx}. {opt}")
+            else:
+                print(f"\n? {question}")
+                for idx, opt in enumerate(options, 1):
+                    print(f"  {idx}. {opt}")
         try:
             if self.console is not None:
                 ans = self.console.input("[bold cyan]Ответ: [/bold cyan]").strip()
@@ -462,10 +493,14 @@ class VazirUI:
 
     def confirm_edit(self, summary: str, diff_text: str) -> str:
         """Запрашивает подтверждение правки файла: 'allow' | 'skip' | 'allow_all'."""
-        self.stop_thinking()
-        self.show_info(f"\nПодтверждение правки: {summary}")
-        if diff_text.strip():
-            self.show_diff(diff_text)
+        with self._lock:
+            self.stop_thinking()
+            self.end_thinking_stream()
+            if self._streaming:
+                self.end_stream()
+            self.show_info(f"\nПодтверждение правки: {summary}")
+            if diff_text.strip():
+                self.show_diff(diff_text)
         try:
             if self.console is not None:
                 choice = self.console.input(
@@ -483,70 +518,76 @@ class VazirUI:
         return "skip"
 
     def start_thinking(self, message: str = "Думает...") -> None:
-        if self.console is None or not self.console.is_terminal or self._streaming:
-            return
-        if self._status is None:
-            self._status = self.console.status(f"[dim]{message}[/dim]", spinner="dots")
-            self._status.start()
+        with self._lock:
+            if self.console is None or not self.console.is_terminal or self._streaming or self._thinking_stream:
+                return
+            if self._status is None:
+                self._status = self.console.status(f"[dim]{rich_escape(message)}[/dim]", spinner="dots")
+                self._status.start()
 
     def stop_thinking(self) -> None:
-        if self._status is not None:
-            try:
-                self._status.stop()
-            except Exception:
-                pass
-            self._status = None
+        with self._lock:
+            if self._status is not None:
+                try:
+                    self._status.stop()
+                except Exception:
+                    pass
+                self._status = None
 
     def stream_thinking(self, token: str) -> None:
         if not token:
             return
-        self.stop_thinking()
-        if not self._thinking_stream:
-            self._thinking_stream = True
-            self._thinking_buf.clear()
-            if self.console is not None and self.console.is_terminal:
-                self.console.print()
-                self.console.print(Text("💭 Мысли модели", style="dim italic"))
+        with self._lock:
+            self.stop_thinking()
+            if not self._thinking_stream:
+                self._thinking_stream = True
+                self._thinking_buf.clear()
+                if self.console is not None and self.console.is_terminal:
+                    self.console.print()
+                    self.console.print(Text("💭 Мысли модели", style="dim italic"))
+                else:
+                    sys.stdout.write("\n[Мысли модели]\n")
+                    sys.stdout.flush()
+            self._thinking_buf.append(token)
+            if self.console is not None and self.console.is_terminal and not self.console.legacy_windows:
+                sys.stdout.write(f"\x1b[2;3m{token}\x1b[0m")
             else:
-                sys.stdout.write("\n[Мысли модели]\n")
-                sys.stdout.flush()
-        self._thinking_buf.append(token)
-        if self.console is not None and self.console.is_terminal:
-            sys.stdout.write(f"\x1b[2;3m{token}\x1b[0m")
-        else:
-            sys.stdout.write(token)
-        sys.stdout.flush()
+                sys.stdout.write(token)
+            sys.stdout.flush()
 
     def end_thinking_stream(self) -> None:
-        if self._thinking_stream:
-            if self._thinking_buf and not "".join(self._thinking_buf).endswith("\n"):
-                sys.stdout.write("\n")
-            sys.stdout.flush()
-        self._thinking_stream = False
-        self._thinking_buf.clear()
+        with self._lock:
+            if self._thinking_stream:
+                if self._thinking_buf and not "".join(self._thinking_buf).endswith("\n"):
+                    sys.stdout.write("\n")
+                sys.stdout.flush()
+            self._thinking_stream = False
+            self._thinking_buf.clear()
 
     def start_stream(self) -> None:
-        self.stop_thinking()
-        self.end_thinking_stream()
-        self._streaming = True
-        self._streamed_any = False
-        self._stream_buf.clear()
-        if self.console is not None and self.console.is_terminal:
-            self.console.print()
-            self.console.print(Text("◆ vazir", style="bold green"))
-        else:
-            sys.stdout.write("\n")
-            sys.stdout.flush()
+        with self._lock:
+            self.stop_thinking()
+            self.end_thinking_stream()
+            self._streaming = True
+            self._streamed_any = False
+            self._stream_buf.clear()
+            if self.console is not None and self.console.is_terminal:
+                self.console.print()
+                self.console.print(Text("◆ vazir", style="bold green"))
+            else:
+                sys.stdout.write("\n")
+                sys.stdout.flush()
 
     def stream_token(self, token: str) -> None:
         if not token:
             return
-        if not self._streaming:
-            self.start_stream()
-        self._streamed_any = True
-        self._stream_buf.append(token)
-        sys.stdout.write(token)
-        sys.stdout.flush()
+        with self._lock:
+            if not self._streaming:
+                self.start_stream()
+            self._streamed_any = True
+            self._stream_buf.append(token)
+            sys.stdout.write(token)
+            sys.stdout.flush()
 
     @staticmethod
     def _has_markdown(text: str) -> bool:
@@ -556,126 +597,113 @@ class VazirUI:
         return any(tok in text for tok in ("**", "```", "`", "\n#", "\n- ", "\n* "))
 
     def end_stream(self) -> None:
-        if self._streaming:
-            raw_text = "".join(self._stream_buf)
-            if raw_text and not raw_text.endswith("\n"):
-                sys.stdout.write("\n")
-            sys.stdout.flush()
-            if (
-                self.console is not None
-                and self.console.is_terminal
-                and raw_text.strip()
-                and self._has_markdown(raw_text)
-            ):
-                lines_printed = raw_text[:-1].split("\n") if raw_text.endswith("\n") else raw_text.split("\n")
-                width = max(20, self.console.width)
-                rows = sum(max(1, (len(ln) + width - 1) // width) if ln else 1 for ln in lines_printed)
-                if 1 <= rows <= max(4, self.console.height - 3):
-                    sys.stdout.write(f"\x1b[{rows}A\x1b[0J")
-                    sys.stdout.flush()
-                    self.console.print(Markdown(raw_text))
-        self._streaming = False
-        self._stream_buf.clear()
+        with self._lock:
+            if self._streaming:
+                raw_text = "".join(self._stream_buf)
+                if raw_text and not raw_text.endswith("\n"):
+                    sys.stdout.write("\n")
+                sys.stdout.flush()
+                if (
+                    self.console is not None
+                    and self.console.is_terminal
+                    and not self.console.legacy_windows
+                    and raw_text.strip()
+                    and self._has_markdown(raw_text)
+                ):
+                    clean_text = raw_text.replace("\r\n", "\n").replace("\r", "")
+                    lines_printed = clean_text[:-1].split("\n") if clean_text.endswith("\n") else clean_text.split("\n")
+                    width = max(20, self.console.width)
+                    rows = sum(max(1, (cell_len(ln) + width - 1) // width) if ln else 1 for ln in lines_printed)
+                    if 1 <= rows <= max(4, self.console.height - 3):
+                        sys.stdout.write(f"\x1b[{rows}A\x1b[0J")
+                        sys.stdout.flush()
+                        self.console.print(Markdown(raw_text))
+            self._streaming = False
+            self._stream_buf.clear()
 
     def show_stats(self, steps: int, in_tok: int, out_tok: int, cost_usd: float, model: str = "") -> None:
-        parts = []
-        if model:
-            parts.append(model)
-        parts.extend([
-            f"шагов {steps}",
-            f"↑{fmt_tokens(in_tok)} ↓{fmt_tokens(out_tok)}",
-            f"${cost_usd:.4f}",
-        ])
-        line = " · ".join(parts)
-        if self.console is not None:
-            self.console.print(Rule(title=line, style="dim", align="right"))
-        else:
-            print(f"[{line}]")
+        with self._lock:
+            self.stop_thinking()
+            parts = []
+            if model:
+                parts.append(model)
+            parts.extend([
+                f"шагов {steps}",
+                f"↑{fmt_tokens(in_tok)} ↓{fmt_tokens(out_tok)}",
+                f"${cost_usd:.4f}",
+            ])
+            line = " · ".join(parts)
+            if self.console is not None:
+                self.console.print(Rule(title=rich_escape(line), style="dim", align="right"))
+            else:
+                print(f"[{line}]")
 
     def show_answer(self, text: str, *, already_streamed: bool = False) -> None:
-        self.stop_thinking()
-        self.end_thinking_stream()
-        if already_streamed:
-            had_stream = self._streamed_any
-            self.end_stream()
-            self._streamed_any = False
-            if had_stream or not text:
+        with self._lock:
+            self.stop_thinking()
+            self.end_thinking_stream()
+            if already_streamed:
+                had_stream = self._streamed_any
+                self.end_stream()
+                self._streamed_any = False
+                if had_stream or not text:
+                    return
+            if not text:
                 return
-        if not text:
-            return
-        if self.console is not None:
-            self.console.print()
-            self.console.print(Text("◆ vazir", style="bold green"))
-            self.console.print(Markdown(text))
-        else:
-            print(f"\n{text}")
+            if self.console is not None:
+                self.console.print()
+                self.console.print(Text("◆ vazir", style="bold green"))
+                self.console.print(Markdown(text))
+            else:
+                print(f"\n{text}")
 
     def show_info(self, text: str) -> None:
-        self.stop_thinking()
-        if self.console is not None:
-            self.console.print(text, markup=False, highlight=False)
-        else:
-            print(text)
+        with self._lock:
+            self.stop_thinking()
+            if self.console is not None:
+                self.console.print(text, markup=False, highlight=False)
+            else:
+                print(text)
 
     def show_warning(self, text: str) -> None:
-        self.stop_thinking()
-        if self.console is not None:
-            msg = Text()
-            msg.append("! ", style="bold yellow")
-            msg.append(text, style="yellow")
-            self.console.print(msg)
-        else:
-            print(f"! {text}")
+        with self._lock:
+            self.stop_thinking()
+            if self.console is not None:
+                msg = Text()
+                msg.append("! ", style="bold yellow")
+                msg.append(text, style="yellow")
+                self.console.print(msg)
+            else:
+                print(f"! {text}")
 
     def show_error(self, text: str) -> None:
-        self.stop_thinking()
-        if self.console is not None:
-            msg = Text()
-            msg.append("✗ ", style="bold red")
-            msg.append(text, style="red")
-            self.console.print(msg)
-        else:
-            print(f"✗ {text}")
+        with self._lock:
+            self.stop_thinking()
+            if self.console is not None:
+                msg = Text()
+                msg.append("✗ ", style="bold red")
+                msg.append(text, style="red")
+                self.console.print(msg)
+            else:
+                print(f"✗ {text}")
 
     def show_diff(self, diff_text: str) -> None:
         if not diff_text.strip():
             return
-        if self.console is not None:
-            syntax = Syntax(
-                diff_text,
-                "diff",
-                theme="monokai",
-                word_wrap=False,
-                background_color="default",
-            )
-            self.console.print(
-                Panel(
-                    syntax,
-                    title="Изменения (diff)",
-                    title_align="left",
-                    border_style="blue",
-                    box=box.ROUNDED,
-                    padding=(0, 1),
+        with self._lock:
+            self.stop_thinking()
+            if self.console is not None:
+                syntax = Syntax(
+                    diff_text,
+                    "diff",
+                    theme="monokai",
+                    word_wrap=False,
+                    background_color="default",
                 )
-            )
-        else:
-            print(diff_text)
-
-    def show_code(self, text: str, language: str = "text", title: str = "") -> None:
-        if self.console is not None:
-            syntax = Syntax(
-                text,
-                language,
-                theme="monokai",
-                word_wrap=False,
-                line_numbers=True,
-                background_color="default",
-            )
-            if title:
                 self.console.print(
                     Panel(
                         syntax,
-                        title=title,
+                        title="Изменения (diff)",
                         title_align="left",
                         border_style="blue",
                         box=box.ROUNDED,
@@ -683,54 +711,138 @@ class VazirUI:
                     )
                 )
             else:
-                self.console.print(syntax)
-        else:
-            if title:
-                print(f"=== {title} ===")
-            print(text)
+                print(diff_text)
+
+    def show_code(self, text: str, language: str = "text", title: str = "") -> None:
+        with self._lock:
+            self.stop_thinking()
+            if self.console is not None:
+                syntax = Syntax(
+                    text,
+                    language,
+                    theme="monokai",
+                    word_wrap=False,
+                    line_numbers=True,
+                    background_color="default",
+                )
+                if title:
+                    self.console.print(
+                        Panel(
+                            syntax,
+                            title=rich_escape(title),
+                            title_align="left",
+                            border_style="blue",
+                            box=box.ROUNDED,
+                            padding=(0, 1),
+                        )
+                    )
+                else:
+                    self.console.print(syntax)
+            else:
+                if title:
+                    print(f"=== {title} ===")
+                print(text)
 
     def show_event(self, kind: str, message: str) -> None:
-        self.stop_thinking()
-        self.end_thinking_stream()
-        if self._streaming:
-            self.end_stream()
-        if kind == "diff":
-            self.show_diff(message)
-            return
-        if kind == "plan" and message.strip():
-            if self.console is not None:
-                self.console.print(
-                    Panel(
-                        Text(message),
-                        title="План задачи",
-                        title_align="left",
-                        border_style="cyan",
-                        box=box.ROUNDED,
-                        padding=(0, 1),
+        with self._lock:
+            if kind == "thinking_start":
+                self.start_thinking(message or "Думает...")
+                return
+            if kind == "thinking_end":
+                self.stop_thinking()
+                return
+            if kind == "thinking_stream_end":
+                self.end_thinking_stream()
+                return
+            if kind == "stream_end":
+                self.end_stream()
+                return
+
+            self.stop_thinking()
+            self.end_thinking_stream()
+            if self._streaming:
+                self.end_stream()
+
+            if kind in ("tool_call", "tool_result", "verify_retry"):
+                self._streamed_any = False
+
+            if kind == "diff":
+                self.invalidate_file_cache()
+                self.show_diff(message)
+                return
+
+            if kind == "tool_result" and any(
+                tag in message for tag in ("Готово:", "Перемещение", "Удаление")
+            ):
+                self.invalidate_file_cache()
+
+            if kind == "plan" and message.strip():
+                if self.console is not None:
+                    self.console.print(
+                        Panel(
+                            Text(message),
+                            title="План задачи",
+                            title_align="left",
+                            border_style="cyan",
+                            box=box.ROUNDED,
+                            padding=(0, 1),
+                        )
                     )
-                )
-            else:
-                print(f"[План]\n{message}")
-            return
-        if kind == "cmd_line":
+                else:
+                    print(f"[План]\n{message}")
+                return
+
+            if kind == "verify" and "\n" in message.strip():
+                if self.console is not None:
+                    self.console.print(
+                        Panel(
+                            Text(message.strip()),
+                            title="Проверка (verify)",
+                            title_align="left",
+                            border_style="magenta",
+                            box=box.ROUNDED,
+                            padding=(0, 1),
+                        )
+                    )
+                else:
+                    print(f"[verify]\n{message.strip()}")
+                return
+
+            if kind == "cmd_line":
+                if self.console is not None:
+                    self.console.print(Text(f"  │ {message}", style="dim"))
+                else:
+                    print(f"  | {message}")
+                return
+
+            if kind == "verify_retry":
+                short_msg = next((ln.strip() for ln in message.splitlines() if ln.strip()), "")
+                display_msg = f"Проверка не прошла — исправление ({short_msg[:70]})" if short_msg else "Проверка не прошла — исправление..."
+                if self.console is not None:
+                    line = Text("  ")
+                    line.append("↻ verify", style="bold yellow")
+                    line.append(f"  {display_msg}", style="dim")
+                    self.console.print(line)
+                else:
+                    print(f"  [verify_retry] {display_msg}")
+                return
+
             if self.console is not None:
-                self.console.print(Text(f"  │ {message}", style="dim"))
+                if kind == "tool_result" and (": FAIL" in message or message.endswith("FAIL")):
+                    icon, style = ("✗", "red")
+                else:
+                    icon, style = {
+                        "tool_call": ("▸", "cyan"),
+                        "tool_result": ("✓", "green"),
+                        "verify": ("⚡", "magenta"),
+                        "budget": ("!", "yellow"),
+                        "limit": ("⚠", "yellow"),
+                        "cancelled": ("!", "yellow"),
+                    }.get(kind, ("·", "dim"))
+                line = Text("  ")
+                line.append(f"{icon} {kind}", style=f"bold {style}" if style != "dim" else "dim")
+                if message:
+                    line.append(f"  {message}", style="dim")
+                self.console.print(line)
             else:
-                print(f"  | {message}")
-            return
-        if self.console is not None:
-            icon, style = {
-                "tool_call": ("▸", "cyan"),
-                "tool_result": ("✓", "green"),
-                "verify": ("⚡", "magenta"),
-                "budget": ("!", "yellow"),
-                "limit": ("⚠", "yellow"),
-                "cancelled": ("!", "yellow"),
-            }.get(kind, ("·", "dim"))
-            line = Text("  ")
-            line.append(f"{icon} {kind}", style=f"bold {style}" if style != "dim" else "dim")
-            if message:
-                line.append(f"  {message}", style="dim")
-            self.console.print(line)
-        else:
-            print(f"  [{kind}] {message}")
+                print(f"  [{kind}] {message}")

@@ -366,6 +366,15 @@ def test_router_select_model_retry_and_client_error_no_fallback(monkeypatch):
         assert False, "Expected RouterError on HTTP 400"
     except RouterError as e:
         assert "400" in str(e)
+        assert len(called_urls) == 2
+
+    called_urls.clear()
+    router.allow_fallback = False
+    try:
+        router.chat([LLMMessage(role="user", content="bad")])
+        assert False, "Expected RouterError with allow_fallback=False"
+    except RouterError as e:
+        assert "400" in str(e)
         assert len(called_urls) == 1
 
 
@@ -705,7 +714,7 @@ def test_cancel_mid_tool_calls_keeps_valid_history_and_sse_errors(tmp_path: Path
             content="Running two tools",
             tool_calls=[
                 ToolCall(id="tc_1", name="read_file", arguments={"path": "a.txt"}),
-                ToolCall(id="tc_2", name="read_file", arguments={"path": "a.txt"}),
+                ToolCall(id="tc_2", name="write_file", arguments={"path": "b.txt", "content": "B"}),
             ],
         )
     ])

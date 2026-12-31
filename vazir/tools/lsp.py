@@ -1,4 +1,4 @@
-"""Лёгкий zero-dependency LSP-клиент для pyright / tsserver / rust-analyzer / gopls."""
+"""Лёгкий zero-dependency LSP-клиент для Python / TS / Go / Rust / C++ / Java / Dart и др."""
 
 from __future__ import annotations
 
@@ -19,13 +19,59 @@ from vazir.core.security import resolve_inside
 
 # Карта: расширение файла -> (language_id, варианты команд запуска сервера)
 SERVER_SPECS: Dict[str, Tuple[str, List[List[str]]]] = {
-    '.py': ('python', [['pyright-langserver', '--stdio'], ['pylsp']]),
+    '.py': ('python', [['pyright-langserver', '--stdio'], ['basedpyright-langserver', '--stdio'], ['pylsp']]),
+    '.pyi': ('python', [['pyright-langserver', '--stdio'], ['basedpyright-langserver', '--stdio'], ['pylsp']]),
     '.ts': ('typescript', [['typescript-language-server', '--stdio']]),
+    '.mts': ('typescript', [['typescript-language-server', '--stdio']]),
+    '.cts': ('typescript', [['typescript-language-server', '--stdio']]),
     '.tsx': ('typescriptreact', [['typescript-language-server', '--stdio']]),
     '.js': ('javascript', [['typescript-language-server', '--stdio']]),
+    '.mjs': ('javascript', [['typescript-language-server', '--stdio']]),
+    '.cjs': ('javascript', [['typescript-language-server', '--stdio']]),
     '.jsx': ('javascriptreact', [['typescript-language-server', '--stdio']]),
+    '.vue': ('vue', [['vue-language-server', '--stdio'], ['vls']]),
+    '.svelte': ('svelte', [['svelteserver', '--stdio']]),
     '.rs': ('rust', [['rust-analyzer']]),
     '.go': ('go', [['gopls']]),
+    '.c': ('c', [['clangd'], ['ccls']]),
+    '.h': ('c', [['clangd'], ['ccls']]),
+    '.cpp': ('cpp', [['clangd'], ['ccls']]),
+    '.cc': ('cpp', [['clangd'], ['ccls']]),
+    '.cxx': ('cpp', [['clangd'], ['ccls']]),
+    '.hpp': ('cpp', [['clangd'], ['ccls']]),
+    '.hh': ('cpp', [['clangd'], ['ccls']]),
+    '.hxx': ('cpp', [['clangd'], ['ccls']]),
+    '.zig': ('zig', [['zls']]),
+    '.java': ('java', [['jdtls']]),
+    '.kt': ('kotlin', [['kotlin-language-server']]),
+    '.kts': ('kotlin', [['kotlin-language-server']]),
+    '.scala': ('scala', [['metals']]),
+    '.sc': ('scala', [['metals']]),
+    '.cs': ('csharp', [['csharp-ls'], ['OmniSharp', '-lsp']]),
+    '.dart': ('dart', [['dart', 'language-server', '--protocol=lsp']]),
+    '.swift': ('swift', [['sourcekit-lsp']]),
+    '.php': ('php', [['intelephense', '--stdio'], ['phpactor', 'language-server']]),
+    '.rb': ('ruby', [['ruby-lsp'], ['solargraph', 'stdio']]),
+    '.lua': ('lua', [['lua-language-server']]),
+    '.ex': ('elixir', [['elixir-ls']]),
+    '.exs': ('elixir', [['elixir-ls']]),
+    '.hs': ('haskell', [['haskell-language-server-wrapper', '--lsp']]),
+    '.sh': ('shellscript', [['bash-language-server', 'start']]),
+    '.bash': ('shellscript', [['bash-language-server', 'start']]),
+    '.html': ('html', [['vscode-html-language-server', '--stdio']]),
+    '.htm': ('html', [['vscode-html-language-server', '--stdio']]),
+    '.css': ('css', [['vscode-css-language-server', '--stdio']]),
+    '.scss': ('scss', [['vscode-css-language-server', '--stdio']]),
+    '.less': ('less', [['vscode-css-language-server', '--stdio']]),
+    '.json': ('json', [['vscode-json-language-server', '--stdio']]),
+    '.jsonc': ('jsonc', [['vscode-json-language-server', '--stdio']]),
+    '.yaml': ('yaml', [['yaml-language-server', '--stdio']]),
+    '.yml': ('yaml', [['yaml-language-server', '--stdio']]),
+    '.toml': ('toml', [['taplo', 'lsp', 'stdio']]),
+    '.sql': ('sql', [['sqls'], ['sql-language-server', 'up', '--method', 'stdio']]),
+    '.xml': ('xml', [['lemminx']]),
+    '.proto': ('proto', [['protols']]),
+    '.md': ('markdown', [['marksman', 'server']]),
 }
 
 SEVERITY_LABELS = {
@@ -53,7 +99,7 @@ class LSPDiagnostic:
 
 
 class LSPClient:
-    """Минимальный JSON-RPC stdio-клиент для получения диагностик файла."""
+    """Минимальный JSON-RPC stdio-клиент для получения диагностик и навигации по коду."""
 
     def __init__(self, command: List[str], root: Path, *, timeout: float = 5.0) -> None:
         self.command = command
@@ -83,16 +129,23 @@ class LSPClient:
         )
         self._reader = threading.Thread(target=self._reader_loop, daemon=True)
         self._reader.start()
-        self._request("initialize", {
-            "processId": None,
-            "rootUri": self.root.as_uri(),
-            "capabilities": {},
-        })
-        self._notify("initialized", {})
+        try:
+            self._request("initialize", {
+                "processId": None,
+                "rootUri": self.root.as_uri(),
+                "rootPath": str(self.root),
+                "workspaceFolders": [{"uri": self.root.as_uri(), "name": self.root.name}],
+                "capabilities": {},
+            })
+            self._notify("initialized", {})
+        except Exception:
+            self.stop()
+            raise
 
     def stop(self) -> None:
         if self._proc is None:
             return
+        proc = self._proc
         try:
             if self.is_alive():
                 self._request("shutdown", None, timeout=1.5)
@@ -100,17 +153,21 @@ class LSPClient:
         except OSError:
             pass
         finally:
-            for stream in (self._proc.stdin, self._proc.stdout):
+            for stream in (proc.stdin, proc.stdout):
                 if stream is not None:
                     try:
                         stream.close()
                     except OSError:
                         pass
             try:
-                self._proc.terminate()
-                self._proc.wait(timeout=2)
+                proc.terminate()
+                proc.wait(timeout=2)
             except (OSError, subprocess.TimeoutExpired):
-                self._proc.kill()
+                try:
+                    proc.kill()
+                    proc.wait(timeout=1)
+                except OSError:
+                    pass
             self._proc = None
             self._versions.clear()
 
@@ -165,6 +222,8 @@ class LSPClient:
         if method == "workspace/configuration":
             items = (msg.get("params") or {}).get("items") or []
             result: Any = [{} for _ in items]
+        elif method == "workspace/workspaceFolders":
+            result = [{"uri": self.root.as_uri(), "name": self.root.name}]
         else:
             result = None
         try:
@@ -197,7 +256,7 @@ class LSPClient:
         self._send({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
         wait_total = self.timeout if timeout is None else timeout
         deadline = time.monotonic() + max(0.05, wait_total)
-        for _ in range(50):
+        for _ in range(1000):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return None
@@ -208,17 +267,18 @@ class LSPClient:
                 return msg
         return None
 
-    def _ensure_document_open(self, file_path: Path, language_id: str) -> str:
+    def _ensure_document_open(self, file_path: Path, language_id: str) -> Tuple[str, int]:
+        text = file_path.read_text(encoding='utf-8', errors='replace')
         self.start()
         uri = file_path.resolve().as_uri()
-        text = file_path.read_text(encoding='utf-8', errors='replace')
         if uri not in self._versions:
-            self._versions[uri] = 1
+            ver = 1
+            self._versions[uri] = ver
             self._notify("textDocument/didOpen", {
                 "textDocument": {
                     "uri": uri,
                     "languageId": language_id,
-                    "version": 1,
+                    "version": ver,
                     "text": text,
                 }
             })
@@ -229,12 +289,12 @@ class LSPClient:
                 "textDocument": {"uri": uri, "version": ver},
                 "contentChanges": [{"text": text}],
             })
-        return uri
+        return uri, ver
 
-    def check_file(self, file_path: Path, language_id: str, max_messages: int = 200) -> List[LSPDiagnostic]:
+    def check_file(self, file_path: Path, language_id: str, max_messages: int = 500) -> List[LSPDiagnostic]:
         """Открывает или обновляет файл в LSP-сервере и ждёт publishDiagnostics."""
         self._last_timed_out = False
-        uri = self._ensure_document_open(file_path, language_id)
+        uri, expected_ver = self._ensure_document_open(file_path, language_id)
 
         rel = file_path.resolve().relative_to(self.root).as_posix()
         deadline = time.monotonic() + max(0.05, self.timeout)
@@ -248,6 +308,9 @@ class LSPClient:
             if msg.get("method") == "textDocument/publishDiagnostics":
                 params = msg.get("params", {})
                 if params.get("uri") != uri:
+                    continue
+                diag_ver = params.get("version")
+                if diag_ver is not None and int(diag_ver) != expected_ver:
                     continue
                 return [
                     LSPDiagnostic(
@@ -264,13 +327,13 @@ class LSPClient:
         return []
 
     def get_symbols(self, file_path: Path, language_id: str) -> List[Dict[str, Any]]:
-        uri = self._ensure_document_open(file_path, language_id)
+        uri, _ = self._ensure_document_open(file_path, language_id)
         resp = self._request("textDocument/documentSymbol", {"textDocument": {"uri": uri}})
         result = resp.get("result") if isinstance(resp, dict) else None
         return result if isinstance(result, list) else []
 
     def find_definition(self, file_path: Path, language_id: str, line: int, column: int) -> List[Dict[str, Any]]:
-        uri = self._ensure_document_open(file_path, language_id)
+        uri, _ = self._ensure_document_open(file_path, language_id)
         resp = self._request("textDocument/definition", {
             "textDocument": {"uri": uri},
             "position": {"line": max(0, line - 1), "character": max(0, column - 1)},
@@ -289,7 +352,7 @@ class LSPClient:
         *,
         include_declaration: bool = True,
     ) -> List[Dict[str, Any]]:
-        uri = self._ensure_document_open(file_path, language_id)
+        uri, _ = self._ensure_document_open(file_path, language_id)
         resp = self._request("textDocument/references", {
             "textDocument": {"uri": uri},
             "position": {"line": max(0, line - 1), "character": max(0, column - 1)},
@@ -300,7 +363,26 @@ class LSPClient:
 
 
 _SYMBOL_KINDS: Dict[int, str] = {
-    2: "module", 5: "class", 6: "method", 12: "function", 13: "var", 14: "const", 23: "struct",
+    1: "file",
+    2: "module",
+    3: "namespace",
+    4: "package",
+    5: "class",
+    6: "method",
+    7: "property",
+    8: "field",
+    9: "constructor",
+    10: "enum",
+    11: "interface",
+    12: "function",
+    13: "var",
+    14: "const",
+    15: "string",
+    22: "enum_member",
+    23: "struct",
+    24: "event",
+    25: "operator",
+    26: "type_param",
 }
 
 
@@ -329,7 +411,7 @@ def _format_python_symbols_ast(file_path: Path) -> Tuple[bool, str]:
 
 
 class LSPManager:
-    """Автоматически определяет доступные LSP-серверы и переиспользует клиентов по языкам."""
+    """Автоматически определяет доступные LSP-серверы и переиспользует клиентов по командам."""
 
     def __init__(self, root: Path, *, timeout: float = 5.0) -> None:
         self.root = root.resolve()
@@ -352,6 +434,10 @@ class LSPManager:
         except (OSError, ValueError):
             return raw_path
 
+    @staticmethod
+    def _client_key(cmd: List[str]) -> str:
+        return "\0".join(cmd)
+
     def _get_client_for(self, rel: str) -> Tuple[Optional[Path], Optional[str], Optional[LSPClient], str]:
         target = resolve_inside(self.root, rel)
         if target is None or not target.is_file():
@@ -360,13 +446,18 @@ class LSPManager:
         if resolved is None:
             return target, None, None, f"LSP-сервер для {target.suffix or 'файла'} не установлен."
         language_id, cmd = resolved
-        client = self._clients.get(language_id)
+        key = self._client_key(cmd)
+        client = self._clients.get(key)
         if client is None or client.command != cmd:
             if client is not None:
                 client.stop()
             client = LSPClient(cmd, self.root, timeout=self.timeout)
-            self._clients[language_id] = client
+            self._clients[key] = client
         return target, language_id, client, ""
+
+    def _drop_client(self, client: LSPClient) -> None:
+        client.stop()
+        self._clients.pop(self._client_key(client.command), None)
 
     def _format_locations(self, locs: List[Dict[str, Any]]) -> str:
         if not locs:
@@ -394,8 +485,7 @@ class LSPManager:
         try:
             raw_syms = client.get_symbols(target, language_id)
         except (OSError, ValueError, json.JSONDecodeError) as e:
-            client.stop()
-            self._clients.pop(language_id, None)
+            self._drop_client(client)
             if target.suffix.lower() == ".py":
                 return _format_python_symbols_ast(target)
             return False, f"Ошибка LSP get_symbols: {e}"
@@ -428,8 +518,7 @@ class LSPManager:
         try:
             locs = client.find_definition(target, language_id, line, column)
         except (OSError, ValueError, json.JSONDecodeError) as e:
-            client.stop()
-            self._clients.pop(language_id, None)
+            self._drop_client(client)
             return False, f"Ошибка LSP find_definition: {e}"
         return True, self._format_locations(locs)
 
@@ -440,8 +529,7 @@ class LSPManager:
         try:
             locs = client.find_references(target, language_id, line, column)
         except (OSError, ValueError, json.JSONDecodeError) as e:
-            client.stop()
-            self._clients.pop(language_id, None)
+            self._drop_client(client)
             return False, f"Ошибка LSP find_references: {e}"
         return True, self._format_locations(locs)
 
@@ -470,35 +558,27 @@ class LSPManager:
 
     def check_file(self, rel: str) -> Tuple[bool, List[LSPDiagnostic], str]:
         """Запускает проверку файла доступным LSP-сервером (graceful fallback)."""
-        target = resolve_inside(self.root, rel)
-        if target is None or not target.is_file():
+        target, language_id, client, err = self._get_client_for(rel)
+        if target is None:
             return False, [], f"Файл недоступен для LSP-проверки: {rel}"
-
-        resolved = self.resolve_server(target)
-        if resolved is None:
+        if client is None or language_id is None:
             return True, [], f"LSP-сервер для {target.suffix or 'файла'} не установлен — проверка пропущена."
-
-        language_id, cmd = resolved
-        client = self._clients.get(language_id)
-        if client is None or client.command != cmd:
-            if client is not None:
-                client.stop()
-            client = LSPClient(cmd, self.root, timeout=self.timeout)
-            self._clients[language_id] = client
 
         try:
             diagnostics = client.check_file(target, language_id)
         except (OSError, ValueError, json.JSONDecodeError) as e:
-            client.stop()
-            self._clients.pop(language_id, None)
-            return False, [], f"Ошибка LSP ({cmd[0]}): {e}"
+            self._drop_client(client)
+            return False, [], f"Ошибка LSP ({client.command[0]}): {e}"
 
         errors = [d for d in diagnostics if d.severity == "ERROR"]
         ok = not errors
         if client._last_timed_out:
-            status = f"LSP ({cmd[0]}): тайм-аут ожидания диагностик"
+            status = f"LSP ({client.command[0]}): тайм-аут ожидания диагностик"
         elif not diagnostics:
-            status = f"LSP ({cmd[0]}): OK"
+            status = f"LSP ({client.command[0]}): OK"
         else:
-            status = f"LSP ({cmd[0]}): {len(errors)} ошибок, {len(diagnostics) - len(errors)} прочих диагностик"
+            status = (
+                f"LSP ({client.command[0]}): "
+                f"{len(errors)} ошибок, {len(diagnostics) - len(errors)} прочих диагностик"
+            )
         return ok, diagnostics, status

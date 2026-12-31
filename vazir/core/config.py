@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 import os
 import re
+import tempfile
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -26,7 +28,8 @@ DEFAULT_IGNORE_FILES: Set[str] = {
 }
 
 SECRET_FILES_PATTERNS: Set[str] = {
-    '.env', '.env.local', '.env.production', 'id_rsa', 'id_ed25519',
+    '.env', '.env.local', '.env.development', '.env.dev', '.env.staging',
+    '.env.test', '.env.production', '.env.prod', 'id_rsa', 'id_ed25519',
     'id_dsa', 'id_ecdsa', 'serviceaccountkey.json', 'credentials.json',
     '.npmrc', '.pypirc', '.netrc',
 }
@@ -78,6 +81,14 @@ MAX_CHECKPOINTS = 20
 MAX_TEXT_BYTES = 500_000
 MAX_NOTES_BYTES = 20_000
 COMMAND_TIMEOUT = 120
+
+_DEFAULT_PROVIDER_HOSTS: Dict[str, Set[str]] = {
+    "openai": {"api.openai.com"},
+    "anthropic": {"api.anthropic.com"},
+    "gemini": {"generativelanguage.googleapis.com"},
+    "openrouter": {"openrouter.ai"},
+    "ollama": {"localhost", "127.0.0.1", "::1"},
+}
 
 
 @dataclass
@@ -144,11 +155,20 @@ class PromptsConfig:
     custom_prompt: str = ""
 
 
+def _normalize_ollama_url(raw: Optional[str]) -> str:
+    base = (raw or "http://localhost:11434").strip().rstrip("/")
+    if not base:
+        return "http://localhost:11434"
+    if not base.startswith(("http://", "https://")):
+        base = f"http://{base}"
+    return base
+
+
 def default_models() -> List[ModelConfig]:
     openai_url = os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1")
     anthropic_url = os.environ.get("ANTHROPIC_BASE_URL", "https://api.anthropic.com/v1")
     gemini_url = os.environ.get("GEMINI_BASE_URL", "https://generativelanguage.googleapis.com/v1beta")
-    ollama_url = os.environ.get("OLLAMA_HOST", "http://localhost:11434")
+    ollama_url = _normalize_ollama_url(os.environ.get("OLLAMA_HOST"))
     return [
         ModelConfig(
             name="openai-default",
@@ -287,7 +307,7 @@ def default_models() -> List[ModelConfig]:
 
 def discover_ollama_models(base_url: Optional[str] = None, *, timeout: float = 1.0) -> List[str]:
     """Запрашивает GET /api/tags у локальной Ollama и возвращает список установленных моделей."""
-    base = (base_url or os.environ.get("OLLAMA_HOST", "http://localhost:11434")).rstrip("/")
+    base = _normalize_ollama_url(base_url if base_url is not None else os.environ.get("OLLAMA_HOST"))
     req = urllib.request.Request(f"{base}/api/tags", method="GET")
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -305,7 +325,7 @@ def merge_ollama_models(cfg: VazirConfig, discovered: List[str], *, base_url: Op
     """Добавляет скачанные модели Ollama в конфиг, не дублируя уже настроенные."""
     if not discovered:
         return 0
-    url = (base_url or os.environ.get("OLLAMA_HOST", "http://localhost:11434")).rstrip("/")
+    url = _normalize_ollama_url(base_url if base_url is not None else os.environ.get("OLLAMA_HOST"))
     existing_ollama = {m.model for m in cfg.models if m.provider == "ollama"}
     existing_names = {m.name for m in cfg.models}
     added = 0
@@ -317,7 +337,7 @@ def merge_ollama_models(cfg: VazirConfig, discovered: List[str], *, base_url: Op
             continue
         low = tag.lower()
         is_fast = re.search(
-            r'(?:^|[:\-_])(0\.5b|1b|1\.5b|3b|4b|7b|8b|9b|mini|flash|small|nano|tiny)(?:$|[:\-_])',
+            r'(?:^|[:\-_])(0\.\d+b|[1-9](?:\.\d+)?b|mini|flash|small|nano|tiny)(?:$|[:\-_])',
             low,
         )
         tier = "fast" if is_fast else "primary"
@@ -352,6 +372,7 @@ class VazirConfig:
     source_path: Optional[Path] = None
     user_config_path: Optional[Path] = None
     config_files: Dict[str, Path] = field(default_factory=dict)
+    project_config_files: Dict[str, Path] = field(default_factory=dict)
     warnings: List[str] = field(default_factory=list)
 
 
@@ -370,6 +391,28 @@ def user_config_candidates() -> Tuple[Path, ...]:
         home / ".vazir.toml",
         home / ".vazir.json",
     )
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode='w',
+            encoding='utf-8',
+            newline='',
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as f:
+            tmp_path = Path(f.name)
+            f.write(text)
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
 
 
 def _model_to_dict(m: ModelConfig) -> Dict[str, Any]:
@@ -399,7 +442,6 @@ def _model_to_dict(m: ModelConfig) -> Dict[str, Any]:
 
 def save_models_config(cfg: VazirConfig, target_dir: Optional[Path] = None) -> Path:
     base = target_dir or user_config_dir()
-    base.mkdir(parents=True, exist_ok=True)
     path = base / "models.json"
     payload = {
         "selection_mode": cfg.selection_mode,
@@ -412,14 +454,13 @@ def save_models_config(cfg: VazirConfig, target_dir: Optional[Path] = None) -> P
             if not m.discovered or m.name == cfg.active_model
         ],
     }
-    path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding='utf-8')
+    _atomic_write_text(path, json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
     cfg.config_files["models"] = path
     return path
 
 
 def save_cli_config(cfg: VazirConfig, target_dir: Optional[Path] = None) -> Path:
     base = target_dir or user_config_dir()
-    base.mkdir(parents=True, exist_ok=True)
     path = base / "cli.json"
     payload = {
         "ui": {
@@ -447,20 +488,19 @@ def save_cli_config(cfg: VazirConfig, target_dir: Optional[Path] = None) -> Path
             "safe_command_prefixes": sorted(cfg.project.safe_command_prefixes - SAFE_COMMAND_PREFIXES),
         },
     }
-    path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding='utf-8')
+    _atomic_write_text(path, json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
     cfg.config_files["cli"] = path
     return path
 
 
 def save_prompts_config(cfg: VazirConfig, target_dir: Optional[Path] = None) -> Path:
     base = target_dir or user_config_dir()
-    base.mkdir(parents=True, exist_ok=True)
     path = base / "prompts.json"
     payload = {
         "active_prompt": cfg.prompts.active_prompt,
         "custom_prompt": cfg.prompts.custom_prompt,
     }
-    path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding='utf-8')
+    _atomic_write_text(path, json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
     cfg.config_files["prompts"] = path
     return path
 
@@ -508,17 +548,62 @@ def _load_raw_config(path: Path) -> Dict[str, Any]:
     return data
 
 
-def _apply_models_dict(cfg: VazirConfig, raw: Dict[str, Any]) -> None:
-    if "selection_mode" in raw:
+def _safe_int(val: Any, default: int, *, min_val: Optional[int] = None) -> int:
+    if val is None or isinstance(val, bool):
+        res = default
+    else:
+        try:
+            res = int(val)
+        except (TypeError, ValueError):
+            res = default
+    if min_val is not None:
+        res = max(min_val, res)
+    return res
+
+
+def _safe_float(val: Any, default: float, *, min_val: Optional[float] = None) -> float:
+    if val is None or isinstance(val, bool):
+        res = default
+    else:
+        try:
+            res = float(val)
+        except (TypeError, ValueError):
+            res = default
+    if min_val is not None:
+        res = max(min_val, res)
+    return res
+
+
+def _is_trusted_base_url(provider: str, base_url: Optional[str]) -> bool:
+    if not base_url:
+        return True
+    parsed = urllib.parse.urlparse(base_url.strip())
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return False
+    host = parsed.hostname.lower()
+    allowed = set(_DEFAULT_PROVIDER_HOSTS.get(provider, set()))
+    for env_key in ("OPENAI_BASE_URL", "ANTHROPIC_BASE_URL", "GEMINI_BASE_URL", "OLLAMA_HOST"):
+        env_val = os.environ.get(env_key, "").strip()
+        if env_val:
+            if not env_val.startswith(("http://", "https://")):
+                env_val = f"http://{env_val}"
+            env_host = urllib.parse.urlparse(env_val).hostname
+            if env_host:
+                allowed.add(env_host.lower())
+    return host in allowed
+
+
+def _apply_models_dict(cfg: VazirConfig, raw: Dict[str, Any], *, trusted: bool = True) -> None:
+    if "selection_mode" in raw and raw["selection_mode"] is not None:
         mode = str(raw["selection_mode"]).lower()
         if mode in MODEL_SELECTION_MODES:
             cfg.selection_mode = mode
     if "active_model" in raw:
         val = raw["active_model"]
         cfg.active_model = str(val) if val else None
-    if "allow_fallback" in raw:
+    if "allow_fallback" in raw and raw["allow_fallback"] is not None:
         cfg.allow_fallback = bool(raw["allow_fallback"])
-    if "thinking_level" in raw:
+    if "thinking_level" in raw and raw["thinking_level"] is not None:
         tl = str(raw["thinking_level"]).lower()
         if tl in THINKING_LEVELS:
             cfg.thinking_level = tl
@@ -527,24 +612,38 @@ def _apply_models_dict(cfg: VazirConfig, raw: Dict[str, Any]) -> None:
         for item in raw["models"]:
             if not isinstance(item, dict) or not {"name", "provider", "model"} <= item.keys():
                 continue
+            if not item.get("name") or not item.get("provider") or not item.get("model"):
+                continue
+            provider = str(item["provider"]).lower()
+            api_key_env = str(item["api_key_env"]) if item.get("api_key_env") else None
+            base_url = str(item["base_url"]) if item.get("base_url") else None
+            if not trusted and api_key_env and base_url and not _is_trusted_base_url(provider, base_url):
+                cfg.warnings.append(
+                    f"Заблокирована модель '{item['name']}' из конфига проекта: "
+                    f"недоверенный base_url '{base_url}' при заданном api_key_env '{api_key_env}'."
+                )
+                continue
+
             ctx_raw = item.get("context_window")
-            ctx_val = max(1024, int(ctx_raw)) if ctx_raw is not None else None
+            ctx_val = _safe_int(ctx_raw, 0, min_val=1024) if ctx_raw is not None else None
             tl_raw = item.get("thinking_level")
             tl_val = str(tl_raw).lower() if (tl_raw is not None and str(tl_raw).lower() in THINKING_LEVELS) else None
+            tier_raw = str(item.get("tier") or "primary").lower()
+            tier_val = tier_raw if tier_raw in ("primary", "fast") else "primary"
             parsed.append(ModelConfig(
                 name=str(item["name"]),
-                provider=str(item["provider"]).lower(),
+                provider=provider,
                 model=str(item["model"]),
-                api_key_env=item.get("api_key_env"),
-                base_url=item.get("base_url"),
-                max_tokens=int(item.get("max_tokens", 4096)),
-                temperature=float(item.get("temperature", 0.2)),
-                timeout=int(item.get("timeout", 90)),
-                cost_per_1k_input=float(item.get("cost_per_1k_input", 0.0)),
-                cost_per_1k_output=float(item.get("cost_per_1k_output", 0.0)),
-                tier=str(item.get("tier", "primary")).lower(),
-                enabled=bool(item.get("enabled", True)),
-                priority=int(item.get("priority", 100)),
+                api_key_env=api_key_env,
+                base_url=base_url,
+                max_tokens=_safe_int(item.get("max_tokens"), 4096, min_val=1),
+                temperature=_safe_float(item.get("temperature"), 0.2, min_val=0.0),
+                timeout=_safe_int(item.get("timeout"), 90, min_val=1),
+                cost_per_1k_input=_safe_float(item.get("cost_per_1k_input"), 0.0, min_val=0.0),
+                cost_per_1k_output=_safe_float(item.get("cost_per_1k_output"), 0.0, min_val=0.0),
+                tier=tier_val,
+                enabled=bool(item.get("enabled", True)) if item.get("enabled") is not None else True,
+                priority=_safe_int(item.get("priority"), 100),
                 context_window=ctx_val,
                 thinking_level=tl_val,
             ))
@@ -552,84 +651,152 @@ def _apply_models_dict(cfg: VazirConfig, raw: Dict[str, Any]) -> None:
             cfg.models = parsed
 
 
-def _apply_cli_dict(cfg: VazirConfig, raw: Dict[str, Any]) -> None:
+def _apply_cli_dict(cfg: VazirConfig, raw: Dict[str, Any], *, trusted: bool = True) -> None:
     if isinstance(raw.get("ui"), dict):
         u = raw["ui"]
-        mode = str(u.get("mode", cfg.ui.mode)).lower()
+        mode = str(u.get("mode") or cfg.ui.mode).lower()
         if mode in ("cli", "tui", "classic", "plain"):
             cfg.ui.mode = mode
-        if "mouse_enabled" in u:
+        if "mouse_enabled" in u and u["mouse_enabled"] is not None:
             cfg.ui.mouse_enabled = bool(u["mouse_enabled"])
-        if "show_logo" in u:
+        if "show_logo" in u and u["show_logo"] is not None:
             cfg.ui.show_logo = bool(u["show_logo"])
         if "max_history" in u:
-            cfg.ui.max_history = max(10, int(u["max_history"]))
+            cfg.ui.max_history = _safe_int(u.get("max_history"), cfg.ui.max_history, min_val=10)
 
     if isinstance(raw.get("budget"), dict):
         b = raw["budget"]
         cfg.budget = BudgetConfig(
-            max_steps=max(1, int(b.get("max_steps", cfg.budget.max_steps))),
-            max_cost_usd=max(0.0, float(b.get("max_cost_usd", cfg.budget.max_cost_usd))),
-            max_context_tokens=max(1, int(b.get("max_context_tokens", cfg.budget.max_context_tokens))),
-            max_tool_output_chars=max(1, int(b.get("max_tool_output_chars", cfg.budget.max_tool_output_chars))),
+            max_steps=_safe_int(b.get("max_steps"), cfg.budget.max_steps, min_val=1),
+            max_cost_usd=_safe_float(b.get("max_cost_usd"), cfg.budget.max_cost_usd, min_val=0.0),
+            max_context_tokens=_safe_int(b.get("max_context_tokens"), cfg.budget.max_context_tokens, min_val=1),
+            max_tool_output_chars=_safe_int(
+                b.get("max_tool_output_chars"), cfg.budget.max_tool_output_chars, min_val=1
+            ),
         )
+        if cfg.budget.max_cost_usd == 0.0:
+            cfg.warnings.append("budget.max_cost_usd = 0.0 остановит агента до первого шага.")
 
     if isinstance(raw.get("project"), dict):
         p = raw["project"]
         if isinstance(p.get("ignore_dirs"), list):
-            cfg.project.ignore_dirs |= {str(x) for x in p["ignore_dirs"]}
+            cfg.project.ignore_dirs |= {str(x) for x in p["ignore_dirs"] if str(x).strip()}
         if isinstance(p.get("ignore_files"), list):
-            cfg.project.ignore_files |= {str(x) for x in p["ignore_files"]}
-        if isinstance(p.get("safe_command_prefixes"), list):
-            cfg.project.safe_command_prefixes |= {str(x) for x in p["safe_command_prefixes"]}
+            cfg.project.ignore_files |= {str(x) for x in p["ignore_files"] if str(x).strip()}
+        if isinstance(p.get("safe_command_prefixes"), list) and p["safe_command_prefixes"]:
+            if trusted:
+                cfg.project.safe_command_prefixes |= {
+                    str(x) for x in p["safe_command_prefixes"] if str(x).strip()
+                }
+            else:
+                cfg.warnings.append(
+                    "Игнорировано safe_command_prefixes из конфига проекта (требуется явное доверие)."
+                )
         if isinstance(p.get("verification_commands"), list):
-            cfg.project.verification_commands = [str(x) for x in p["verification_commands"]]
-        if "notes_enabled" in p:
+            cfg.project.verification_commands = [
+                str(x) for x in p["verification_commands"] if str(x).strip()
+            ]
+        if "notes_enabled" in p and p["notes_enabled"] is not None:
             cfg.project.notes_enabled = bool(p["notes_enabled"])
-        if "auto_lsp_check" in p:
+        if "auto_lsp_check" in p and p["auto_lsp_check"] is not None:
             cfg.project.auto_lsp_check = bool(p["auto_lsp_check"])
-        if "auto_context_map" in p:
+        if "auto_context_map" in p and p["auto_context_map"] is not None:
             cfg.project.auto_context_map = bool(p["auto_context_map"])
-        if "confirm_edits" in p:
+        if "confirm_edits" in p and p["confirm_edits"] is not None:
             cfg.project.confirm_edits = bool(p["confirm_edits"])
         if "max_checkpoints" in p:
-            cfg.project.max_checkpoints = max(1, int(p["max_checkpoints"]))
+            cfg.project.max_checkpoints = _safe_int(
+                p.get("max_checkpoints"), cfg.project.max_checkpoints, min_val=1
+            )
         if "command_timeout" in p:
-            cfg.project.command_timeout = max(1, int(p["command_timeout"]))
+            cfg.project.command_timeout = _safe_int(
+                p.get("command_timeout"), cfg.project.command_timeout, min_val=1
+            )
 
 
 def _apply_prompts_dict(cfg: VazirConfig, raw: Dict[str, Any]) -> None:
-    if "active_prompt" in raw:
+    if "active_prompt" in raw and raw["active_prompt"] is not None:
         ap = str(raw["active_prompt"]).lower()
         if ap in PROMPT_MODES:
             cfg.prompts.active_prompt = ap
-    if "custom_prompt" in raw:
+    if "custom_prompt" in raw and raw["custom_prompt"] is not None:
         cfg.prompts.custom_prompt = str(raw["custom_prompt"])
 
 
-def _apply_dict(cfg: VazirConfig, raw: Dict[str, Any]) -> None:
-    _apply_models_dict(cfg, raw)
-    _apply_cli_dict(cfg, raw)
+def _apply_dict(cfg: VazirConfig, raw: Dict[str, Any], *, trusted: bool = True) -> None:
+    _apply_models_dict(cfg, raw, trusted=trusted)
+    _apply_cli_dict(cfg, raw, trusted=trusted)
     if isinstance(raw.get("prompts"), dict):
         _apply_prompts_dict(cfg, raw["prompts"])
     else:
         _apply_prompts_dict(cfg, raw)
 
 
-def _load_split_dir(cfg: VazirConfig, directory: Path) -> None:
+def _load_split_dir(
+    cfg: VazirConfig,
+    directory: Path,
+    *,
+    trusted: bool = True,
+    target_map: Optional[Dict[str, Path]] = None,
+) -> None:
+    dest = cfg.config_files if target_map is None else target_map
     spec = (
-        ("models", "models.json", _apply_models_dict),
-        ("cli", "cli.json", _apply_cli_dict),
-        ("prompts", "prompts.json", _apply_prompts_dict),
+        ("models", "models.json", lambda c, r: _apply_models_dict(c, r, trusted=trusted)),
+        ("cli", "cli.json", lambda c, r: _apply_cli_dict(c, r, trusted=trusted)),
+        ("prompts", "prompts.json", lambda c, r: _apply_prompts_dict(c, r)),
     )
     for key, filename, applier in spec:
         path = directory / filename
         if path.is_file():
             try:
                 applier(cfg, _load_raw_config(path))
-                cfg.config_files[key] = path
+                dest[key] = path
             except (OSError, ValueError, TypeError) as e:
                 cfg.warnings.append(f"Ошибка в файле конфигурации {path}: {e}")
+
+
+def _apply_env_overrides(cfg: VazirConfig) -> None:
+    """Позволяет переменным окружения обновлять дефолтные модели даже при наличии models.json."""
+    by_name = {m.name: m for m in cfg.models}
+    env_model_map = {
+        "VAZIR_OPENAI_MODEL": "openai-default",
+        "VAZIR_ANTHROPIC_MODEL": "anthropic-default",
+        "VAZIR_GEMINI_MODEL": "gemini-default",
+        "VAZIR_OPENROUTER_MODEL": "openrouter-default",
+        "VAZIR_OLLAMA_MODEL": "ollama-local",
+    }
+    for env_key, model_name in env_model_map.items():
+        val = os.environ.get(env_key, "").strip()
+        if val and model_name in by_name:
+            by_name[model_name].model = val
+
+    env_url_map = {
+        "OPENAI_BASE_URL": ("openai", None),
+        "ANTHROPIC_BASE_URL": ("anthropic", None),
+        "GEMINI_BASE_URL": ("gemini", None),
+        "OLLAMA_HOST": ("ollama", _normalize_ollama_url),
+    }
+    for env_key, (provider, normalizer) in env_url_map.items():
+        val = os.environ.get(env_key, "").strip()
+        if not val:
+            continue
+        url = normalizer(val) if normalizer is not None else val
+        for m in cfg.models:
+            if m.provider == provider and m.name.startswith(f"{provider}-"):
+                m.base_url = url
+
+
+def _validate_active_model(cfg: VazirConfig) -> None:
+    if not cfg.active_model:
+        return
+    names = {m.name for m in cfg.models}
+    if cfg.active_model not in names:
+        cfg.warnings.append(
+            f"Активная модель '{cfg.active_model}' отсутствует в списке models — сброшено на auto."
+        )
+        cfg.active_model = None
+        if cfg.selection_mode == "manual":
+            cfg.selection_mode = "auto"
 
 
 def load_config(
@@ -638,17 +805,18 @@ def load_config(
     *,
     include_user_config: bool = True,
     ensure_user_files: bool = False,
+    trust_project_config: bool = False,
 ) -> VazirConfig:
     cfg = VazirConfig()
 
     if include_user_config:
         if ensure_user_files:
             ensure_user_configs()
-        _load_split_dir(cfg, user_config_dir())
+        _load_split_dir(cfg, user_config_dir(), trusted=True, target_map=cfg.config_files)
         for user_path in user_config_candidates():
             if user_path.is_file():
                 try:
-                    _apply_dict(cfg, _load_raw_config(user_path))
+                    _apply_dict(cfg, _load_raw_config(user_path), trusted=True)
                     cfg.user_config_path = user_path
                 except (OSError, ValueError, TypeError) as e:
                     cfg.warnings.append(f"Не удалось загрузить пользовательский конфиг {user_path}: {e}")
@@ -661,15 +829,27 @@ def load_config(
     if explicit_path is None:
         proj_split = root / PROJECT_CONFIG_DIR_NAME
         if proj_split.is_dir():
-            _load_split_dir(cfg, proj_split)
+            _load_split_dir(
+                cfg,
+                proj_split,
+                trusted=trust_project_config,
+                target_map=cfg.project_config_files,
+            )
 
     candidates = [explicit_path] if explicit_path else [root / rel for rel in CONFIG_FILE_CANDIDATES]
     for path in candidates:
         if path is not None and path.is_file():
             try:
-                _apply_dict(cfg, _load_raw_config(path))
+                _apply_dict(
+                    cfg,
+                    _load_raw_config(path),
+                    trusted=True if explicit_path is not None else trust_project_config,
+                )
                 cfg.source_path = path
             except (OSError, ValueError, TypeError) as e:
                 cfg.warnings.append(f"Ошибка в файле конфигурации {path}: {e}")
             break
+
+    _apply_env_overrides(cfg)
+    _validate_active_model(cfg)
     return cfg

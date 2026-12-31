@@ -3,15 +3,21 @@
 from __future__ import annotations
 
 import os
+import re
+import shlex
+import shutil
 import signal
 import subprocess
 import threading
 import time
+from collections import deque
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Deque, Dict, Iterable, Optional, Tuple, Union
 
 from vazir.core.config import COMMAND_TIMEOUT, SAFE_COMMAND_PREFIXES, SHELL_META
+
+_WIN_UNSAFE_CHARS = re.compile(r'[%^]')
 
 
 class ExecutionRunner:
@@ -21,6 +27,8 @@ class ExecutionRunner:
     def is_trusted(cmd: str, extra_prefixes: Optional[Iterable[str]] = None) -> bool:
         clean = cmd.strip()
         if not clean or SHELL_META.search(clean):
+            return False
+        if os.name == "nt" and _WIN_UNSAFE_CHARS.search(clean):
             return False
         prefixes = set(SAFE_COMMAND_PREFIXES)
         if extra_prefixes:
@@ -35,34 +43,67 @@ class ExecutionRunner:
         extra_prefixes: Optional[Iterable[str]] = None,
         auto_confirm: bool = False,
         confirm_fn: Optional[Callable[[str], bool]] = None,
-    ) -> Tuple[bool, str]:
-        if auto_confirm or cls.is_trusted(cmd, extra_prefixes):
-            return True, ""
+    ) -> Tuple[bool, str, bool]:
+        trusted = cls.is_trusted(cmd, extra_prefixes)
+        if auto_confirm or trusted:
+            return True, "", trusted
         if confirm_fn is None:
-            return False, f"Execution denied: untrusted command '{cmd}' requires confirmation."
+            return False, f"Execution denied: untrusted command '{cmd}' requires confirmation.", False
         if not confirm_fn(cmd):
-            return False, "Execution cancelled by user."
-        return True, ""
+            return False, "Execution cancelled by user.", False
+        return True, "", False
+
+    @staticmethod
+    def _prepare_exec(cmd: str, *, trusted: bool) -> Tuple[Union[str, List[str]], bool]:
+        """Возвращает (popen_target, use_shell). Для доверенных команд предпочитает shell=False."""
+        if not trusted:
+            return cmd, True
+        if os.name != "nt":
+            try:
+                args = shlex.split(cmd, posix=True)
+            except ValueError:
+                return cmd, True
+            return (args, False) if args else (cmd, True)
+
+        if "\\" not in cmd:
+            try:
+                args = shlex.split(cmd, posix=True)
+            except ValueError:
+                args = []
+            if args:
+                exe = shutil.which(args[0])
+                if exe and not exe.lower().endswith((".bat", ".cmd")):
+                    args[0] = exe
+                    return args, False
+        return cmd, True
 
     @staticmethod
     def _terminate_process_tree(proc: Optional[subprocess.Popen[Any]]) -> None:
-        if proc is None or proc.poll() is not None:
+        if proc is None:
             return
         try:
             if os.name == "nt":
-                subprocess.run(
-                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                    capture_output=True,
-                    timeout=5,
-                )
+                if proc.poll() is None:
+                    subprocess.run(
+                        ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                        capture_output=True,
+                        timeout=5,
+                    )
             else:
                 os.killpg(proc.pid, signal.SIGKILL)
         except (OSError, subprocess.SubprocessError):
             pass
         try:
-            proc.kill()
+            if proc.poll() is None:
+                proc.kill()
         except OSError:
             pass
+
+    @staticmethod
+    def _with_tail(header: str, collected: Deque[str]) -> str:
+        if not collected:
+            return header
+        return "\n".join([header, "\n--- COMMAND OUTPUT (TAIL) ---", *collected])
 
     @classmethod
     def run_command(
@@ -108,7 +149,7 @@ class ExecutionRunner:
         if cancel_event is not None and cancel_event.is_set():
             return False, "❌ CANCELLED: Выполнение команды прервано пользователем."
 
-        allowed, reason = cls._authorize(
+        allowed, reason, trusted = cls._authorize(
             cmd,
             extra_prefixes=extra_prefixes,
             auto_confirm=auto_confirm,
@@ -117,30 +158,42 @@ class ExecutionRunner:
         if not allowed:
             return False, reason
 
+        popen_target, use_shell = cls._prepare_exec(cmd, trusted=trusted)
+        env: Dict[str, str] = os.environ.copy()
+        env.setdefault("PYTHONIOENCODING", "utf-8")
+        env.setdefault("PYTHONUTF8", "1")
+
         start = datetime.now()
         deadline = time.monotonic() + max(0.1, float(timeout))
-        collected: List[str] = []
+        collected: Deque[str] = deque(maxlen=40)
         timed_out = threading.Event()
         cancelled = threading.Event()
         done_ev = threading.Event()
+        proc_lock = threading.Lock()
+        proc_reaped = False
         proc: Optional[subprocess.Popen[str]] = None
         watcher: Optional[threading.Thread] = None
+
+        def _kill_unreaped() -> None:
+            with proc_lock:
+                if proc is not None and not proc_reaped:
+                    cls._terminate_process_tree(proc)
 
         def _watchdog() -> None:
             while not done_ev.is_set():
                 if cancel_event is not None and cancel_event.is_set():
                     cancelled.set()
-                    cls._terminate_process_tree(proc)
+                    _kill_unreaped()
                     return
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     timed_out.set()
-                    cls._terminate_process_tree(proc)
+                    _kill_unreaped()
                     return
                 wait_step = min(0.1, remaining) if cancel_event is not None else remaining
                 done_ev.wait(wait_step)
 
-        popen_kwargs: dict[str, Any] = {}
+        popen_kwargs: Dict[str, Any] = {}
         if os.name == "nt":
             popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
         else:
@@ -148,14 +201,16 @@ class ExecutionRunner:
 
         try:
             proc = subprocess.Popen(
-                cmd,
+                popen_target,
                 cwd=root,
-                shell=True,
+                shell=use_shell,
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 encoding='utf-8',
                 errors='replace',
                 bufsize=1,
+                env=env,
                 **popen_kwargs,
             )
             watcher = threading.Thread(target=_watchdog, daemon=True)
@@ -172,35 +227,51 @@ class ExecutionRunner:
                         on_line(line)
             rem_wait = max(0.1, deadline - time.monotonic())
             proc.wait(timeout=rem_wait)
+            with proc_lock:
+                proc_reaped = True
             returncode = proc.returncode
         except subprocess.TimeoutExpired:
-            cls._terminate_process_tree(proc)
+            _kill_unreaped()
             if cancelled.is_set():
-                return False, "❌ CANCELLED: Выполнение команды прервано пользователем."
-            return False, f"❌ TIMEOUT: Превышен лимит времени выполнения ({timeout}с)."
+                return False, cls._with_tail(
+                    "❌ CANCELLED: Выполнение команды прервано пользователем.", collected
+                )
+            return False, cls._with_tail(
+                f"❌ TIMEOUT: Превышен лимит времени выполнения ({timeout}с).", collected
+            )
         except OSError as e:
             return False, f"❌ SYSTEM ERROR: {e}"
         finally:
             done_ev.set()
             if watcher is not None:
                 watcher.join(timeout=0.5)
-            if proc is not None and proc.stdout is not None:
-                try:
-                    proc.stdout.close()
-                except OSError:
-                    pass
+            if proc is not None:
+                if proc.stdout is not None:
+                    try:
+                        proc.stdout.close()
+                    except OSError:
+                        pass
+                with proc_lock:
+                    if not proc_reaped:
+                        cls._terminate_process_tree(proc)
+                        try:
+                            proc.wait(timeout=1)
+                        except (OSError, subprocess.TimeoutExpired):
+                            pass
+                        proc_reaped = True
 
         if cancelled.is_set():
-            return False, "❌ CANCELLED: Выполнение команды прервано пользователем."
+            return False, cls._with_tail(
+                "❌ CANCELLED: Выполнение команды прервано пользователем.", collected
+            )
         if timed_out.is_set():
-            return False, f"❌ TIMEOUT: Превышен лимит времени выполнения ({timeout}с)."
+            return False, cls._with_tail(
+                f"❌ TIMEOUT: Превышен лимит времени выполнения ({timeout}с).", collected
+            )
 
         duration = (datetime.now() - start).total_seconds()
         ok = returncode == 0
         status = "✅ SUCCESS" if ok else "❌ FAILED"
-        summary = [
-            f"{status} (Completed in {duration:.1f}s, Exit Code: {returncode})",
-            "\n--- COMMAND OUTPUT (TAIL) ---",
-            *collected[-40:],
-        ]
-        return ok, "\n".join(summary)
+        return ok, cls._with_tail(
+            f"{status} (Completed in {duration:.1f}s, Exit Code: {returncode})", collected
+        )

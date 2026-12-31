@@ -7,6 +7,7 @@ import difflib
 import os
 import re
 import shutil
+import tempfile
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
@@ -24,19 +25,30 @@ def read_text(path: Path, strict: bool = False) -> Tuple[str, str]:
 
 
 def write_text(path: Path, text: str, eol: str = '\n') -> None:
-    """Запись через временный файл: сбой посреди записи не оставит обрезанный исходник."""
+    """Атомарная запись через временный файл в той же директории."""
     path.parent.mkdir(parents=True, exist_ok=True)
     normalized = text.replace('\r\n', '\n')
     data = normalized.replace('\n', eol) if eol != '\n' else normalized
-    tmp = path.with_name(path.name + ".ai_tmp")
+    tmp_path: Optional[Path] = None
     try:
-        with open(tmp, 'w', encoding='utf-8', newline='') as f:
+        with tempfile.NamedTemporaryFile(
+            mode='w',
+            encoding='utf-8',
+            newline='',
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".ai_tmp",
+            delete=False,
+        ) as f:
+            tmp_path = Path(f.name)
             f.write(data)
         if path.exists():
-            shutil.copymode(path, tmp)
-        os.replace(tmp, path)
+            shutil.copymode(path, tmp_path)
+        os.replace(tmp_path, path)
+        tmp_path = None
     finally:
-        tmp.unlink(missing_ok=True)
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
 
 
 def read_source(p: Path) -> str:
@@ -117,13 +129,19 @@ def write_file(
     target = resolve_inside(root, rel)
     if target is None:
         return False, f"Заблокировано (вне проекта, секрет или пустой путь): {rel}"
+    if target.is_dir():
+        return False, f"Путь является директорией: {rel}"
 
     try:
         if checkpoint:
             SafetyManager.create_checkpoint(
                 root, [target], label=f"write {rel}", max_checkpoints=max_checkpoints
             )
-        eol = '\r\n' if target.is_file() and b'\r\n' in target.read_bytes()[:65536] else '\n'
+        eol = '\n'
+        if target.is_file():
+            with open(target, 'rb') as f:
+                if b'\r\n' in f.read(65536):
+                    eol = '\r\n'
         write_text(target, content, eol)
     except OSError as e:
         return False, f"Ошибка записи {rel}: {e}"
@@ -172,10 +190,22 @@ def move_file(
         return False, f"Заблокировано (вне проекта, секрет или пустой путь): {dst_rel}"
     if not src.is_file():
         return False, f"Файл не найден: {src_rel}"
-    if src == dst:
+
+    src_posix = src.relative_to(root).as_posix()
+    dst_posix = dst.relative_to(root).as_posix()
+    if src_posix == dst_posix:
         return False, "Исходный и целевой пути совпадают."
-    if dst.exists():
-        return False, f"Целевой путь уже существует: {dst_rel}"
+
+    dst_exists = dst.exists() or dst.is_symlink()
+    case_only_rename = False
+    if dst_exists:
+        try:
+            case_only_rename = dst.exists() and os.path.samefile(src, dst)
+        except OSError:
+            case_only_rename = False
+        if not case_only_rename:
+            return False, f"Целевой путь уже существует: {dst_rel}"
+
     try:
         if checkpoint:
             SafetyManager.create_checkpoint(
@@ -185,7 +215,16 @@ def move_file(
                 max_checkpoints=max_checkpoints,
             )
         dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(src), str(dst))
+        if case_only_rename:
+            with tempfile.NamedTemporaryFile(
+                dir=dst.parent, prefix=f".{dst.name}.", suffix=".mv_tmp", delete=False
+            ) as tmp:
+                tmp_path = Path(tmp.name)
+            tmp_path.unlink(missing_ok=True)
+            shutil.move(str(src), str(tmp_path))
+            shutil.move(str(tmp_path), str(dst))
+        else:
+            shutil.move(str(src), str(dst))
     except OSError as e:
         return False, f"Ошибка перемещения {src_rel} -> {dst_rel}: {e}"
     return True, f"Файл перемещён: {src_rel} -> {dst_rel}"
@@ -196,21 +235,27 @@ def _indent_of(line: str) -> str:
 
 
 def _adapt_indent(line_indent: str, search_indent: str, file_indent: str) -> str:
-    if line_indent.startswith(search_indent):
-        return file_indent + line_indent[len(search_indent):]
-    if search_indent.startswith(line_indent):
-        dedent_len = min(len(file_indent), len(search_indent) - len(line_indent))
-        return file_indent[:len(file_indent) - dedent_len]
+    ref_indent = search_indent or line_indent
+    same_style = (
+        not (("\t" in file_indent and " " in file_indent) or ("\t" in ref_indent and " " in ref_indent))
+        and (("\t" in file_indent) == ("\t" in ref_indent) or not file_indent or not ref_indent)
+    )
+    if same_style and (not file_indent or not ref_indent or ("\t" in file_indent) == ("\t" in ref_indent)):
+        if line_indent.startswith(search_indent):
+            return file_indent + line_indent[len(search_indent):]
+        if search_indent.startswith(line_indent):
+            dedent_len = min(len(file_indent), len(search_indent) - len(line_indent))
+            return file_indent[:len(file_indent) - dedent_len]
 
-    # Смешанные табы и пробелы: считаем относительный сдвиг по ширине отступа.
+    # Смешанные или отличающиеся стили отступов (табы vs пробелы): сдвиг по ширине.
     delta = len(line_indent.expandtabs(4)) - len(search_indent.expandtabs(4))
-    unit = "\t" if "\t" in file_indent else " "
+    use_tabs = "\t" in file_indent or (not file_indent and "\t" in line_indent)
     if delta > 0:
-        step = "\t" * max(1, delta // 4) if unit == "\t" else " " * delta
+        step = "\t" * max(1, round(delta / 4)) if use_tabs else " " * delta
         return file_indent + step
     if delta < 0:
-        if unit == "\t":
-            cut = min(len(file_indent), max(1, (-delta) // 4))
+        if use_tabs:
+            cut = min(len(file_indent), max(1, round((-delta) / 4)))
             return file_indent[:-cut] if cut else file_indent
         return file_indent[:max(0, len(file_indent) + delta)]
     return file_indent
@@ -227,23 +272,23 @@ def _snippet_around(text: str, start_line_0: int, span_lines: int, pad: int = 3)
 def _closest_snippet_hint(content: str, search: str, *, max_hits: int = 2) -> str:
     """Находит наиболее похожие фрагменты файла через difflib, чтобы агент поправил search за 1 шаг."""
     lines = content.split('\n')
-    search_lines = [l.strip() for l in search.split('\n') if l.strip()]
-    if not lines or not search_lines:
+    raw_search_lines = search.split('\n')
+    non_empty_search = [(idx, l.strip()) for idx, l in enumerate(raw_search_lines) if l.strip()]
+    if not lines or not non_empty_search:
         return ""
-    needle = "\n".join(search_lines)
-    win = max(1, len(search.split('\n')))
-    if len(lines) > 2500:
-        # На очень больших файлах сужаем поиск по первой непустой строке.
-        first = search_lines[0]
+    needle = "\n".join(text for _, text in non_empty_search)
+    win = max(1, len(raw_search_lines))
+    if len(lines) > 400:
+        anchor_offset, anchor_line = max(non_empty_search, key=lambda pair: len(pair[1]))
         scored_starts = sorted(
             (
-                (difflib.SequenceMatcher(None, first, l.strip()).ratio(), i)
+                (difflib.SequenceMatcher(None, anchor_line, l.strip()).ratio(), max(0, i - anchor_offset))
                 for i, l in enumerate(lines)
                 if l.strip()
             ),
             reverse=True,
-        )[:12]
-        candidates = [i for _, i in scored_starts]
+        )[:16]
+        candidates = list(dict.fromkeys(start for _, start in scored_starts))
     else:
         candidates = list(range(max(1, len(lines) - win + 1)))
 
@@ -314,6 +359,10 @@ def _patch_in_memory(content: str, search: str, replace: str) -> Tuple[bool, str
         return False, (f"{base_msg}\n\n{hint}" if hint else base_msg), content, 0, 0
 
     start = hits[0]
+    if raw_replace == "":
+        new_content = '\n'.join(lines[:start] + lines[start + n:])
+        return True, "Патч успешно применен (smart tabs/indent match)", new_content, start, 0
+
     anchor = next(i for i, l in enumerate(search_lines) if l.strip())
     file_indent = _indent_of(lines[start + anchor])
     search_indent = _indent_of(search_lines[anchor])
@@ -324,7 +373,7 @@ def _patch_in_memory(content: str, search: str, replace: str) -> Tuple[bool, str
             adapted.append("")
             continue
         adapted_indent = _adapt_indent(_indent_of(line), search_indent, file_indent)
-        adapted.append(adapted_indent + line.strip())
+        adapted.append(adapted_indent + line.lstrip())
 
     new_content = '\n'.join(lines[:start] + adapted + lines[start + n:])
     return True, "Патч успешно применен (smart tabs/indent match)", new_content, start, len(adapted)
@@ -449,6 +498,10 @@ def preview_patch(
         return False, "", f"Заблокировано (вне проекта, секрет или пустой путь): {rel}"
     if not target.is_file():
         return False, "", f"Файл не найден: {rel}"
+    if target.stat().st_size > MAX_TEXT_BYTES:
+        return False, "", f"Файл больше {MAX_TEXT_BYTES // 1000} KB — предпросмотр пропущен."
+    if (start_line is None) != (end_line is None):
+        return False, "", "Укажите оба параметра: start_line и end_line."
     try:
         content, _ = read_text(target, strict=True)
     except (OSError, UnicodeDecodeError) as e:
@@ -489,6 +542,8 @@ def patch_file(
     target = resolve_inside(root, rel)
     if target is None:
         return False, f"Заблокировано (вне проекта, секрет или пустой путь): {rel}"
+    if (start_line is None) != (end_line is None):
+        return False, "Укажите оба параметра: start_line и end_line."
 
     def _make_cp() -> None:
         if checkpoint and target.is_file():
@@ -510,7 +565,7 @@ def read_files(
     max_lines_each: int = 400,
 ) -> Tuple[bool, str]:
     """Пакетно читает несколько файлов/диапазонов за один вызов."""
-    if not items:
+    if not isinstance(items, list) or not items:
         return False, "Список files пуст."
     blocks: List[str] = []
     any_ok = False
@@ -590,19 +645,29 @@ def replace_symbol(
     decs = getattr(node, "decorator_list", None) or []
     start_ln = decs[0].lineno if decs else node.lineno  # type: ignore[attr-defined]
     end_ln = getattr(node, "end_lineno", start_ln) or start_ln
-    col = getattr(node, "col_offset", 0) or 0
     lines = content.split("\n")
+    target_indent = _indent_of(lines[start_ln - 1])
 
     rep_norm = replacement.replace("\r\n", "\n")
-    if rep_norm.endswith("\n"):
-        rep_norm = rep_norm[:-1]
-    rep_lines = rep_norm.split("\n")
-    non_empty = [l for l in rep_lines if l.strip()]
-    if col > 0 and non_empty:
-        first_indent = len(_indent_of(non_empty[0]))
-        if first_indent < col:
-            pad = " " * (col - first_indent)
-            rep_lines = [f"{pad}{l}" if l.strip() else "" for l in rep_lines]
+    if rep_norm == "":
+        rep_lines: List[str] = []
+    else:
+        if rep_norm.endswith("\n"):
+            rep_norm = rep_norm[:-1]
+        rep_lines = rep_norm.split("\n")
+        non_empty = [l for l in rep_lines if l.strip()]
+        if target_indent and non_empty:
+            first_ws = _indent_of(non_empty[0])
+            style_mismatch = ("\t" in target_indent) != ("\t" in first_ws)
+            if first_ws != target_indent and (
+                not first_ws
+                or len(first_ws.expandtabs(4)) < len(target_indent.expandtabs(4))
+                or style_mismatch
+            ):
+                rep_lines = [
+                    f"{_adapt_indent(_indent_of(l), first_ws, target_indent)}{l.lstrip()}" if l.strip() else ""
+                    for l in rep_lines
+                ]
 
     new_content = "\n".join(lines[:start_ln - 1] + rep_lines + lines[end_ln:])
     try:
@@ -615,8 +680,20 @@ def replace_symbol(
             root, [target], label=f"replace_symbol {rel}:{symbol}", max_checkpoints=max_checkpoints
         )
     write_text(target, new_content, eol)
-    snippet = _snippet_around(new_content, start_ln - 1, len(rep_lines))
+    snippet = _snippet_around(new_content, start_ln - 1, max(1, len(rep_lines)))
     return True, f"Символ '{symbol}' заменён (lines {start_ln}-{end_ln})\n{snippet}"
+
+
+def _format_grep_line(line: str, match: re.Match[str], max_len: int = 300) -> str:
+    if len(line) <= max_len:
+        return line
+    start = max(0, match.start() - max_len // 3)
+    end = min(len(line), start + max_len)
+    if end == len(line):
+        start = max(0, end - max_len)
+    prefix = "..." if start > 0 else ""
+    suffix = "..." if end < len(line) else ""
+    return f"{prefix}{line[start:end]}{suffix}"
 
 
 def grep(
@@ -630,6 +707,8 @@ def grep(
     ignore_files: Optional[Set[str]] = None,
 ) -> Tuple[bool, str]:
     """Ищет регулярное выражение по текстовым файлам проекта с учётом фильтров безопасности."""
+    if not pattern:
+        return False, "Паттерн поиска пуст."
     flags = re.IGNORECASE if ignore_case else 0
     try:
         regex = re.compile(pattern, flags)
@@ -652,13 +731,16 @@ def grep(
     hits: List[str] = []
     truncated = False
     for entry in entries:
+        if resolve_inside(root, entry.rel) is None:
+            continue
         try:
             text = read_source(entry.path)
         except (OSError, ValueError):
             continue
         for line_no, line in enumerate(text.splitlines(), 1):
-            if regex.search(line):
-                hits.append(f"{entry.rel}:{line_no}: {line}")
+            match = regex.search(line)
+            if match:
+                hits.append(f"{entry.rel}:{line_no}: {_format_grep_line(line, match)}")
                 if len(hits) >= max_matches:
                     truncated = True
                     break

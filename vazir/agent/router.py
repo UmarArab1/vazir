@@ -25,6 +25,9 @@ _ANTHROPIC_THINKING_BUDGETS: Dict[str, int] = {
     "medium": 4096,
     "high": 12288,
 }
+_GEMINI_DROP_SCHEMA_KEYS = frozenset({
+    "default", "additionalProperties", "$schema", "title", "$defs", "definitions", "examples",
+})
 
 
 class RouterError(RuntimeError):
@@ -42,8 +45,9 @@ class _ProviderHTTPError(RuntimeError):
         super().__init__(message)
         self.status_code = status_code
         self.retriable = status_code in (429, 500, 502, 503, 504, 529)
-        # 404 (удалённая/недоступная модель) не должен блокировать переход к следующей модели каскада.
-        self.allow_fallback = status_code in (401, 403, 404, 429, 500, 502, 503, 504, 529)
+        self.allow_fallback = status_code in (
+            400, 401, 402, 403, 404, 408, 413, 422, 429, 500, 502, 503, 504, 529
+        )
 
 
 @dataclass
@@ -126,7 +130,13 @@ class ModelRouter:
         self.thinking_level = norm
         return True, f"Глубина рассуждений (/think): {norm}"
 
-    def _effective_thinking_level(self, cfg: ModelConfig) -> str:
+    def _effective_thinking_level(
+        self,
+        cfg: ModelConfig,
+        thinking_override: Optional[str] = None,
+    ) -> str:
+        if thinking_override is not None:
+            return thinking_override
         if self.thinking_level != "auto":
             return self.thinking_level
         if cfg.thinking_level in THINKING_LEVELS:
@@ -142,7 +152,7 @@ class ModelRouter:
     def _find_model(self, query: str) -> Optional[ModelConfig]:
         q = query.strip().lower()
         for cfg in self.models:
-            if cfg.name.lower() == q or cfg.model.lower() == q:
+            if cfg.enabled and (cfg.name.lower() == q or cfg.model.lower() == q):
                 return cfg
         matches = self._find_partial_models(q)
         if len(matches) == 1:
@@ -207,7 +217,7 @@ class ModelRouter:
             names = ", ".join(m.name for m in ambiguous)
             return False, f"Неоднозначное совпадение '{target}': {names}. Уточните имя."
 
-        known = ", ".join(m.name for m in self.models) or "(пусто)"
+        known = ", ".join(m.name for m in self.models if m.enabled) or "(пусто)"
         return False, f"Модель или провайдер '{target}' не найдены. Доступные: {known}"
 
     def available_models(self) -> List[ModelConfig]:
@@ -292,7 +302,7 @@ class ModelRouter:
         ]
         for cfg in candidates:
             try:
-                resp = self._call_provider(cfg, msgs, None)
+                resp = self._call_provider(cfg, msgs, None, thinking_override="off")
                 if resp.content.strip():
                     return resp.content.strip()
             except Exception:
@@ -530,15 +540,17 @@ class ModelRouter:
         cfg: ModelConfig,
         messages: List[LLMMessage],
         tools: Optional[List[Dict[str, Any]]] = None,
+        *,
+        thinking_override: Optional[str] = None,
     ) -> LLMResponse:
         if cfg.provider in ("openai", "openrouter"):
-            return self._call_openai_compat(cfg, messages, tools)
+            return self._call_openai_compat(cfg, messages, tools, thinking_override=thinking_override)
         if cfg.provider == "anthropic":
-            return self._call_anthropic(cfg, messages, tools)
+            return self._call_anthropic(cfg, messages, tools, thinking_override=thinking_override)
         if cfg.provider == "gemini":
-            return self._call_gemini(cfg, messages, tools)
+            return self._call_gemini(cfg, messages, tools, thinking_override=thinking_override)
         if cfg.provider == "ollama":
-            return self._call_ollama(cfg, messages, tools)
+            return self._call_ollama(cfg, messages, tools, thinking_override=thinking_override)
         raise ValueError(f"Неизвестный провайдер: {cfg.provider}")
 
     def _call_provider_stream(
@@ -550,22 +562,47 @@ class ModelRouter:
         *,
         on_thinking: Optional[Callable[[str], None]] = None,
         cancel_event: Optional[threading.Event] = None,
+        thinking_override: Optional[str] = None,
     ) -> LLMResponse:
         if cfg.provider in ("openai", "openrouter"):
             return self._call_openai_compat_stream(
-                cfg, messages, tools, on_token, on_thinking=on_thinking, cancel_event=cancel_event
+                cfg,
+                messages,
+                tools,
+                on_token,
+                on_thinking=on_thinking,
+                cancel_event=cancel_event,
+                thinking_override=thinking_override,
             )
         if cfg.provider == "anthropic":
             return self._call_anthropic_stream(
-                cfg, messages, tools, on_token, on_thinking=on_thinking, cancel_event=cancel_event
+                cfg,
+                messages,
+                tools,
+                on_token,
+                on_thinking=on_thinking,
+                cancel_event=cancel_event,
+                thinking_override=thinking_override,
             )
         if cfg.provider == "gemini":
             return self._call_gemini_stream(
-                cfg, messages, tools, on_token, on_thinking=on_thinking, cancel_event=cancel_event
+                cfg,
+                messages,
+                tools,
+                on_token,
+                on_thinking=on_thinking,
+                cancel_event=cancel_event,
+                thinking_override=thinking_override,
             )
         if cfg.provider == "ollama":
             return self._call_ollama_stream(
-                cfg, messages, tools, on_token, on_thinking=on_thinking, cancel_event=cancel_event
+                cfg,
+                messages,
+                tools,
+                on_token,
+                on_thinking=on_thinking,
+                cancel_event=cancel_event,
+                thinking_override=thinking_override,
             )
         raise ValueError(f"Неизвестный провайдер: {cfg.provider}")
 
@@ -598,7 +635,7 @@ class ModelRouter:
         return (in_tok / 1000.0) * cfg.cost_per_1k_input + (out_tok / 1000.0) * cfg.cost_per_1k_output
 
     @staticmethod
-    def _parse_tool_args(raw_args: Any, tool_name: str) -> Dict[str, Any]:
+    def _parse_tool_args(raw_args: Any, tool_name: str, *, truncated: bool = False) -> Dict[str, Any]:
         if isinstance(raw_args, dict):
             return dict(raw_args)
         if isinstance(raw_args, str):
@@ -608,6 +645,10 @@ class ModelRouter:
             try:
                 parsed = json.loads(stripped)
             except json.JSONDecodeError as e:
+                if truncated:
+                    raise ValueError(
+                        f"Вызов инструмента {tool_name} оборвался по лимиту max_tokens (незавершённый JSON)."
+                    ) from e
                 raise ValueError(f"Некорректный JSON аргументов {tool_name}: {e}") from e
             if isinstance(parsed, dict):
                 return parsed
@@ -621,6 +662,7 @@ class ModelRouter:
         tools: Optional[List[Dict[str, Any]]],
         *,
         stream: bool,
+        thinking_override: Optional[str] = None,
     ) -> tuple[str, Dict[str, Any], Dict[str, str]]:
         api_key = cfg.resolve_api_key()
         if cfg.api_key_env and not api_key:
@@ -637,7 +679,7 @@ class ModelRouter:
         }
         if stream and cfg.provider in ("openai", "openrouter"):
             payload["stream_options"] = {"include_usage": True}
-        tl = self._effective_thinking_level(cfg)
+        tl = self._effective_thinking_level(cfg, thinking_override)
         if tl in ("low", "medium", "high"):
             payload["reasoning_effort"] = tl
         if tools:
@@ -650,19 +692,26 @@ class ModelRouter:
         cfg: ModelConfig,
         messages: List[LLMMessage],
         tools: Optional[List[Dict[str, Any]]] = None,
+        *,
+        thinking_override: Optional[str] = None,
     ) -> LLMResponse:
-        url, payload, headers = self._openai_request(cfg, messages, tools, stream=False)
+        url, payload, headers = self._openai_request(
+            cfg, messages, tools, stream=False, thinking_override=thinking_override
+        )
         data = self._post_json(url, payload, headers, cfg.timeout)
 
         choices = data.get("choices") or []
         if not choices:
             raise ValueError("Пустой список choices в ответе API.")
         choice = choices[0].get("message", {})
+        finish_reason = str(choices[0].get("finish_reason") or "")
         tcalls: List[ToolCall] = []
         for idx, tc in enumerate(choice.get("tool_calls") or []):
             fn = tc.get("function", {})
             fn_name = str(fn.get("name", ""))
-            args = self._parse_tool_args(fn.get("arguments", "{}"), fn_name)
+            args = self._parse_tool_args(
+                fn.get("arguments", "{}"), fn_name, truncated=(finish_reason == "length")
+            )
             tcalls.append(ToolCall(id=tc.get("id", f"call_{idx}"), name=fn_name, arguments=args))
 
         usage = data.get("usage", {})
@@ -693,11 +742,15 @@ class ModelRouter:
         *,
         on_thinking: Optional[Callable[[str], None]] = None,
         cancel_event: Optional[threading.Event] = None,
+        thinking_override: Optional[str] = None,
     ) -> LLMResponse:
-        url, payload, headers = self._openai_request(cfg, messages, tools, stream=True)
+        url, payload, headers = self._openai_request(
+            cfg, messages, tools, stream=True, thinking_override=thinking_override
+        )
         content_parts: List[str] = []
         thought_parts: List[str] = []
         tc_acc: Dict[int, Dict[str, Any]] = {}
+        slot_map: Dict[int, int] = {}
         in_tok = 0
         out_tok = 0
         cached = 0
@@ -738,10 +791,17 @@ class ModelRouter:
                     content_parts.append(text)
                     on_token(text)
                 for tc in delta.get("tool_calls") or []:
-                    idx = int(tc.get("index", 0))
-                    entry = tc_acc.setdefault(idx, {"id": f"call_{idx}", "name": "", "args": []})
-                    if tc.get("id"):
-                        entry["id"] = tc["id"]
+                    raw_idx = int(tc.get("index", 0))
+                    tc_id = str(tc.get("id") or "")
+                    slot = slot_map.get(raw_idx, raw_idx)
+                    if tc_id and slot in tc_acc and tc_acc[slot]["id"] != tc_id and (
+                        tc_acc[slot]["name"] or tc_acc[slot]["args"]
+                    ):
+                        slot = (max(tc_acc.keys()) + 1) if tc_acc else 0
+                    slot_map[raw_idx] = slot
+                    entry = tc_acc.setdefault(slot, {"id": tc_id or f"call_{slot}", "name": "", "args": []})
+                    if tc_id:
+                        entry["id"] = tc_id
                     fn = tc.get("function") or {}
                     if fn.get("name"):
                         entry["name"] += str(fn["name"])
@@ -757,7 +817,9 @@ class ModelRouter:
             ToolCall(
                 id=entry["id"],
                 name=entry["name"],
-                arguments=self._parse_tool_args("".join(entry["args"]), entry["name"]),
+                arguments=self._parse_tool_args(
+                    "".join(entry["args"]), entry["name"], truncated=(finish_reason == "length")
+                ),
             )
             for _, entry in sorted(tc_acc.items())
         ]
@@ -774,6 +836,17 @@ class ModelRouter:
             cost_usd=self._estimate_cost(cfg, in_tok, out_tok),
         )
 
+    @staticmethod
+    def _append_anthropic_user_block(anthropic_msgs: List[Dict[str, Any]], block: Dict[str, Any]) -> None:
+        if anthropic_msgs and anthropic_msgs[-1]["role"] == "user":
+            prev_content = anthropic_msgs[-1]["content"]
+            if isinstance(prev_content, list):
+                prev_content.append(block)
+            else:
+                anthropic_msgs[-1]["content"] = [{"type": "text", "text": str(prev_content)}, block]
+        else:
+            anthropic_msgs.append({"role": "user", "content": [block]})
+
     def _anthropic_request(
         self,
         cfg: ModelConfig,
@@ -781,6 +854,7 @@ class ModelRouter:
         tools: Optional[List[Dict[str, Any]]],
         *,
         stream: bool,
+        thinking_override: Optional[str] = None,
     ) -> tuple[str, Dict[str, Any], Dict[str, str]]:
         api_key = cfg.resolve_api_key()
         if not api_key:
@@ -792,35 +866,35 @@ class ModelRouter:
         anthropic_msgs: List[Dict[str, Any]] = []
         for m in messages:
             if m.role == "system":
-                system_parts.append(m.content)
+                if m.content:
+                    system_parts.append(m.content)
             elif m.role == "tool":
                 block = {
                     "type": "tool_result",
                     "tool_use_id": m.tool_call_id or "",
                     "content": m.content,
                 }
-                if (
-                    anthropic_msgs
-                    and anthropic_msgs[-1]["role"] == "user"
-                    and isinstance(anthropic_msgs[-1]["content"], list)
-                ):
-                    anthropic_msgs[-1]["content"].append(block)
-                else:
-                    anthropic_msgs.append({"role": "user", "content": [block]})
-            elif m.role == "assistant" and m.tool_calls:
-                blocks: List[Dict[str, Any]] = []
-                if m.content:
-                    blocks.append({"type": "text", "text": m.content})
-                for tc in m.tool_calls:
-                    blocks.append({
-                        "type": "tool_use",
-                        "id": tc.id,
-                        "name": tc.name,
-                        "input": tc.arguments,
-                    })
-                anthropic_msgs.append({"role": "assistant", "content": blocks})
+                self._append_anthropic_user_block(anthropic_msgs, block)
+            elif m.role == "assistant":
+                if m.tool_calls:
+                    blocks: List[Dict[str, Any]] = []
+                    if m.content:
+                        blocks.append({"type": "text", "text": m.content})
+                    for tc in m.tool_calls:
+                        blocks.append({
+                            "type": "tool_use",
+                            "id": tc.id,
+                            "name": tc.name,
+                            "input": tc.arguments,
+                        })
+                    anthropic_msgs.append({"role": "assistant", "content": blocks})
+                elif m.content:
+                    anthropic_msgs.append({"role": "assistant", "content": m.content})
             else:
-                anthropic_msgs.append({"role": m.role, "content": m.content})
+                if anthropic_msgs and anthropic_msgs[-1]["role"] == "user":
+                    self._append_anthropic_user_block(anthropic_msgs, {"type": "text", "text": m.content})
+                else:
+                    anthropic_msgs.append({"role": "user", "content": m.content})
 
         payload: Dict[str, Any] = {
             "model": cfg.model,
@@ -829,7 +903,7 @@ class ModelRouter:
             "messages": anthropic_msgs,
             "stream": stream,
         }
-        tl = self._effective_thinking_level(cfg)
+        tl = self._effective_thinking_level(cfg, thinking_override)
         if tl in _ANTHROPIC_THINKING_BUDGETS:
             budget = _ANTHROPIC_THINKING_BUDGETS[tl]
             payload["thinking"] = {"type": "enabled", "budget_tokens": budget}
@@ -866,8 +940,12 @@ class ModelRouter:
         cfg: ModelConfig,
         messages: List[LLMMessage],
         tools: Optional[List[Dict[str, Any]]] = None,
+        *,
+        thinking_override: Optional[str] = None,
     ) -> LLMResponse:
-        url, payload, headers = self._anthropic_request(cfg, messages, tools, stream=False)
+        url, payload, headers = self._anthropic_request(
+            cfg, messages, tools, stream=False, thinking_override=thinking_override
+        )
         data = self._post_json(url, payload, headers, cfg.timeout)
 
         text_parts: List[str] = []
@@ -887,6 +965,10 @@ class ModelRouter:
                     arguments=dict(block.get("input") or {}),
                 ))
 
+        content = "\n".join(text_parts)
+        if data.get("stop_reason") == "max_tokens":
+            content += "\n\n[Ответ обрезан по лимиту max_tokens]"
+
         usage = data.get("usage", {})
         in_tok = int(usage.get("input_tokens", 0))
         out_tok = int(usage.get("output_tokens", 0))
@@ -895,7 +977,7 @@ class ModelRouter:
             model_name=cfg.name,
             provider=cfg.provider,
             model=cfg.model,
-            content="\n".join(text_parts),
+            content=content,
             thinking="\n".join(thought_parts),
             tool_calls=tcalls,
             input_tokens=in_tok,
@@ -914,14 +996,18 @@ class ModelRouter:
         *,
         on_thinking: Optional[Callable[[str], None]] = None,
         cancel_event: Optional[threading.Event] = None,
+        thinking_override: Optional[str] = None,
     ) -> LLMResponse:
-        url, payload, headers = self._anthropic_request(cfg, messages, tools, stream=True)
+        url, payload, headers = self._anthropic_request(
+            cfg, messages, tools, stream=True, thinking_override=thinking_override
+        )
         text_parts: List[str] = []
         thought_parts: List[str] = []
         tool_blocks: Dict[int, Dict[str, Any]] = {}
         in_tok = 0
         out_tok = 0
         cached = 0
+        stop_reason = ""
 
         with self._open_stream(url, payload, headers, cfg.timeout) as resp:
             for raw_line in resp:
@@ -968,16 +1054,26 @@ class ModelRouter:
                     elif delta.get("type") == "input_json_delta" and idx in tool_blocks:
                         tool_blocks[idx]["json_parts"].append(delta.get("partial_json", ""))
                 elif ev_type == "message_delta":
+                    delta = ev.get("delta") or {}
+                    if delta.get("stop_reason"):
+                        stop_reason = str(delta["stop_reason"])
                     usage = ev.get("usage") or {}
                     out_tok = int(usage.get("output_tokens", out_tok))
                 elif ev_type == "message_stop":
                     break
 
+        if stop_reason == "max_tokens":
+            note = "\n\n[Ответ обрезан по лимиту max_tokens]"
+            text_parts.append(note)
+            on_token(note)
+
         tcalls = [
             ToolCall(
                 id=entry["id"],
                 name=entry["name"],
-                arguments=self._parse_tool_args("".join(entry["json_parts"]), entry["name"]),
+                arguments=self._parse_tool_args(
+                    "".join(entry["json_parts"]), entry["name"], truncated=(stop_reason == "max_tokens")
+                ),
             )
             for _, entry in sorted(tool_blocks.items())
         ]
@@ -994,6 +1090,42 @@ class ModelRouter:
             cost_usd=self._estimate_cost(cfg, in_tok, out_tok),
         )
 
+    @classmethod
+    def _sanitize_gemini_schema(cls, schema: Any, *, is_root: bool = False) -> Optional[Dict[str, Any]]:
+        if not isinstance(schema, dict):
+            return None
+        cleaned: Dict[str, Any] = {}
+        for k, v in schema.items():
+            if k in _GEMINI_DROP_SCHEMA_KEYS:
+                continue
+            if k == "properties" and isinstance(v, dict):
+                sub_props: Dict[str, Any] = {}
+                for pk, pv in v.items():
+                    sub = cls._sanitize_gemini_schema(pv, is_root=False)
+                    if sub is not None:
+                        sub_props[pk] = sub
+                if sub_props:
+                    cleaned["properties"] = sub_props
+            elif k == "items" and isinstance(v, dict):
+                sub_items = cls._sanitize_gemini_schema(v, is_root=False)
+                if sub_items is not None:
+                    cleaned["items"] = sub_items
+            else:
+                cleaned[k] = v
+
+        if cleaned.get("type") == "object" and not cleaned.get("properties"):
+            if is_root:
+                return None
+            cleaned.pop("required", None)
+        elif "required" in cleaned and isinstance(cleaned.get("properties"), dict):
+            valid_keys = set(cleaned["properties"].keys())
+            req = [r for r in cleaned["required"] if r in valid_keys]
+            if req:
+                cleaned["required"] = req
+            else:
+                cleaned.pop("required", None)
+        return cleaned
+
     def _gemini_request(
         self,
         cfg: ModelConfig,
@@ -1001,6 +1133,7 @@ class ModelRouter:
         tools: Optional[List[Dict[str, Any]]],
         *,
         stream: bool,
+        thinking_override: Optional[str] = None,
     ) -> tuple[str, Dict[str, Any], Dict[str, str]]:
         api_key = cfg.resolve_api_key()
         if not api_key:
@@ -1048,13 +1181,16 @@ class ModelRouter:
                 if parts:
                     contents.append({"role": "model", "parts": parts})
             else:
-                contents.append({"role": "user", "parts": [{"text": m.content}]})
+                if contents and contents[-1]["role"] == "user":
+                    contents[-1]["parts"].append({"text": m.content})
+                else:
+                    contents.append({"role": "user", "parts": [{"text": m.content}]})
 
         gen_cfg: Dict[str, Any] = {
             "temperature": cfg.temperature,
             "maxOutputTokens": cfg.max_tokens,
         }
-        tl = self._effective_thinking_level(cfg)
+        tl = self._effective_thinking_level(cfg, thinking_override)
         if tl in _GEMINI_THINKING_BUDGETS:
             budget = _GEMINI_THINKING_BUDGETS[tl]
             thinking_cfg: Dict[str, Any] = {"thinkingBudget": budget}
@@ -1068,15 +1204,19 @@ class ModelRouter:
         if system_parts:
             payload["systemInstruction"] = {"parts": [{"text": "\n\n".join(system_parts)}]}
         if tools:
-            decls = [
-                {
-                    "name": t["function"]["name"],
-                    "description": t["function"].get("description", ""),
-                    "parameters": t["function"].get("parameters", {"type": "object", "properties": {}}),
+            decls: List[Dict[str, Any]] = []
+            for t in tools:
+                if "function" not in t:
+                    continue
+                fn = t["function"]
+                decl: Dict[str, Any] = {
+                    "name": fn["name"],
+                    "description": fn.get("description", ""),
                 }
-                for t in tools
-                if "function" in t
-            ]
+                sanitized_params = self._sanitize_gemini_schema(fn.get("parameters"), is_root=True)
+                if sanitized_params:
+                    decl["parameters"] = sanitized_params
+                decls.append(decl)
             if decls:
                 payload["tools"] = [{"functionDeclarations": decls}]
 
@@ -1138,8 +1278,12 @@ class ModelRouter:
         cfg: ModelConfig,
         messages: List[LLMMessage],
         tools: Optional[List[Dict[str, Any]]] = None,
+        *,
+        thinking_override: Optional[str] = None,
     ) -> LLMResponse:
-        url, payload, headers = self._gemini_request(cfg, messages, tools, stream=False)
+        url, payload, headers = self._gemini_request(
+            cfg, messages, tools, stream=False, thinking_override=thinking_override
+        )
         data = self._post_json(url, payload, headers, cfg.timeout)
 
         text_parts: List[str] = []
@@ -1179,8 +1323,11 @@ class ModelRouter:
         *,
         on_thinking: Optional[Callable[[str], None]] = None,
         cancel_event: Optional[threading.Event] = None,
+        thinking_override: Optional[str] = None,
     ) -> LLMResponse:
-        url, payload, headers = self._gemini_request(cfg, messages, tools, stream=True)
+        url, payload, headers = self._gemini_request(
+            cfg, messages, tools, stream=True, thinking_override=thinking_override
+        )
         text_parts: List[str] = []
         thought_parts: List[str] = []
         tcalls: List[ToolCall] = []
@@ -1203,6 +1350,11 @@ class ModelRouter:
                     if text_parts or thought_parts or tcalls:
                         break
                     raise
+                if chunk.get("error"):
+                    err_obj = chunk["error"]
+                    msg = err_obj.get("message", str(err_obj)) if isinstance(err_obj, dict) else str(err_obj)
+                    code = int(err_obj.get("code", 503)) if isinstance(err_obj, dict) and str(err_obj.get("code", "")).isdigit() else 503
+                    raise _ProviderHTTPError(code, f"SSE error: {msg}")
                 self._parse_gemini_parts(
                     chunk,
                     text_parts,
@@ -1242,12 +1394,12 @@ class ModelRouter:
 
     def _ollama_request(
         self,
-
         cfg: ModelConfig,
         messages: List[LLMMessage],
         tools: Optional[List[Dict[str, Any]]],
         *,
         stream: bool,
+        thinking_override: Optional[str] = None,
     ) -> tuple[str, Dict[str, Any]]:
         base = (cfg.base_url or "http://localhost:11434").rstrip('/')
         url = f"{base}/api/chat"
@@ -1260,7 +1412,7 @@ class ModelRouter:
             },
             "messages": [self._to_ollama_msg(m) for m in messages],
         }
-        tl = self._effective_thinking_level(cfg)
+        tl = self._effective_thinking_level(cfg, thinking_override)
         if tl == "off":
             payload["think"] = False
         elif tl in ("low", "medium", "high"):
@@ -1274,9 +1426,15 @@ class ModelRouter:
         cfg: ModelConfig,
         messages: List[LLMMessage],
         tools: Optional[List[Dict[str, Any]]] = None,
+        *,
+        thinking_override: Optional[str] = None,
     ) -> LLMResponse:
-        url, payload = self._ollama_request(cfg, messages, tools, stream=False)
+        url, payload = self._ollama_request(
+            cfg, messages, tools, stream=False, thinking_override=thinking_override
+        )
         data = self._post_json(url, payload, {}, cfg.timeout)
+        if data.get("error"):
+            raise _ProviderHTTPError(502, f"Ollama error: {data['error']}")
         msg = data.get("message", {})
         tcalls: List[ToolCall] = []
         for idx, tc in enumerate(msg.get("tool_calls") or []):
@@ -1309,8 +1467,11 @@ class ModelRouter:
         *,
         on_thinking: Optional[Callable[[str], None]] = None,
         cancel_event: Optional[threading.Event] = None,
+        thinking_override: Optional[str] = None,
     ) -> LLMResponse:
-        url, payload = self._ollama_request(cfg, messages, tools, stream=True)
+        url, payload = self._ollama_request(
+            cfg, messages, tools, stream=True, thinking_override=thinking_override
+        )
         content_parts: List[str] = []
         thought_parts: List[str] = []
         tcalls: List[ToolCall] = []
@@ -1324,6 +1485,8 @@ class ModelRouter:
                 if not line:
                     continue
                 obj = json.loads(line)
+                if obj.get("error"):
+                    raise _ProviderHTTPError(502, f"Ollama error: {obj['error']}")
                 msg = obj.get("message") or {}
                 t_chunk = msg.get("thinking") or ""
                 if t_chunk:
@@ -1335,11 +1498,11 @@ class ModelRouter:
                 if chunk:
                     content_parts.append(chunk)
                     on_token(chunk)
-                for idx, tc in enumerate(msg.get("tool_calls") or []):
+                for tc in msg.get("tool_calls") or []:
                     fn = tc.get("function", {})
                     fn_name = str(fn.get("name", ""))
                     args = self._parse_tool_args(fn.get("arguments") or {}, fn_name)
-                    tcalls.append(ToolCall(id=f"ollama_{len(tcalls) + idx}", name=fn_name, arguments=args))
+                    tcalls.append(ToolCall(id=f"ollama_{len(tcalls)}", name=fn_name, arguments=args))
                 if obj.get("done"):
                     in_tok = int(obj.get("prompt_eval_count", in_tok))
                     out_tok = int(obj.get("eval_count", out_tok))
@@ -1362,7 +1525,7 @@ class ModelRouter:
         payload: Dict[str, Any] = {"role": m.role, "content": m.content}
         if m.role == "tool" and m.tool_call_id:
             payload["tool_call_id"] = m.tool_call_id
-        if m.name:
+        if m.name and m.role != "tool":
             payload["name"] = m.name
         if m.tool_calls:
             payload["tool_calls"] = [

@@ -15,6 +15,14 @@ CONTROL_KEYWORDS = frozenset({
     "sizeof", "typeof", "synchronized", "when", "match",
 })
 
+_CONTAINER_ALWAYS_KEYWORDS = re.compile(
+    r'\b(?:class|interface|trait|impl|namespace|module|extension|mixin|protocol)\b'
+)
+_CONTAINER_HEAD_RE = re.compile(
+    r'^(?:[A-Za-z_]\w*\s+)*(?:struct|enum|record|object)\s+[A-Za-z_]\w*(?:<[^>]*>)?\s*$'
+)
+_FUNC_DECL_KEYWORDS = re.compile(r'\b(?:fn|func|function|def|fun)\b')
+
 
 @dataclass
 class _LexState:
@@ -38,7 +46,14 @@ def _is_rust_char_literal(line: str, pos: int) -> bool:
     return line[pos + 2] == "'"
 
 
-def _strip_comments_and_strings(line: str, state: _LexState, *, is_rust: bool = False) -> str:
+def _strip_comments_and_strings(
+    line: str,
+    state: _LexState,
+    *,
+    is_rust: bool = False,
+    is_go: bool = False,
+    allow_triple_quotes: bool = False,
+) -> str:
     """Возвращает код строки без комментариев и содержимого строковых/символьных литералов."""
     chars: List[str] = []
     i = 0
@@ -58,7 +73,21 @@ def _strip_comments_and_strings(line: str, state: _LexState, *, is_rust: bool = 
             continue
 
         if state.in_quote is not None:
-            if ch == "\\":
+            if state.in_quote in ('"""', "'''"):
+                if ch == "\\":
+                    chars.extend((" ", " ") if i + 1 < n else (" ",))
+                    i += 2
+                    continue
+                if line[i:i + 3] == state.in_quote:
+                    state.in_quote = None
+                    chars.extend((" ", " ", " "))
+                    i += 3
+                    continue
+                chars.append(" ")
+                i += 1
+                continue
+
+            if ch == "\\" and not (is_go and state.in_quote == "`"):
                 chars.extend((" ", " ") if i + 1 < n else (" ",))
                 i += 2
                 continue
@@ -76,6 +105,11 @@ def _strip_comments_and_strings(line: str, state: _LexState, *, is_rust: bool = 
             chars.extend((" ", " "))
             i += 2
             continue
+        if allow_triple_quotes and line[i:i + 3] in ('"""', "'''"):
+            state.in_quote = line[i:i + 3]
+            chars.extend((" ", " ", " "))
+            i += 3
+            continue
         if ch == "'" and is_rust and not _is_rust_char_literal(line, i):
             chars.append(ch)
             i += 1
@@ -89,7 +123,7 @@ def _strip_comments_and_strings(line: str, state: _LexState, *, is_rust: bool = 
         chars.append(ch)
         i += 1
 
-    # Обычные кавычки в C-family не переносятся без \ (в отличие от JS/TS backtick).
+    # Обычные одиночные/двойные кавычки в C-family не переносятся через конец строки.
     if state.in_quote in ('"', "'"):
         state.in_quote = None
     return "".join(chars)
@@ -154,8 +188,19 @@ def _extract_signature_span(kept: List[Tuple[str, str]], prefix_code: str) -> Op
     while start_offset < lparen and joined[start_offset] in ("\n", " ", "\t"):
         start_offset += 1
 
+    # Не сворачиваем целиком классы/трейты/impl, даже если у них есть `(...)` в заголовке.
+    stmt_head = joined[start_offset:lparen]
+    if not _FUNC_DECL_KEYWORDS.search(stmt_head):
+        if _CONTAINER_ALWAYS_KEYWORDS.search(stmt_head) or _CONTAINER_HEAD_RE.match(stmt_head.strip()):
+            return None
+
     line_idx = joined[:start_offset].count("\n")
     return min(line_idx, len(kept))
+
+
+def _slice_utf8_col(line: str, byte_col: int) -> str:
+    raw = line.encode("utf-8")
+    return raw[:max(0, byte_col)].decode("utf-8", errors="replace")
 
 
 class UniversalSkeletonExtractor:
@@ -172,7 +217,7 @@ class UniversalSkeletonExtractor:
             header = f"# [SyntaxError at line {e.lineno or '?'}: {e.msg} — показан фрагмент без сжатия]"
             return "\n".join([header, *preview]) + tail
 
-        def _collect_func_spans(nodes: List[ast.stmt], out: List[Tuple[int, int, int, str]]) -> None:
+        def _collect_func_spans(nodes: List[ast.stmt], out: List[Tuple[int, int, int, int, str]]) -> None:
             for node in nodes:
                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     start = node.lineno
@@ -186,19 +231,27 @@ class UniversalSkeletonExtractor:
                         and isinstance(first_stmt.value.value, str)
                     )
                     if is_doc and len(node.body) > 1:
-                        body_cut_start = node.body[1].lineno
+                        target_stmt = node.body[1]
                     elif is_doc:
                         # Функция состоит только из docstring: тело не схлопываем, но помечаем диапазон.
-                        out.append((start, end, end + 1, ""))
+                        out.append((start, end, end + 1, 0, ""))
                         continue
                     else:
-                        body_cut_start = first_stmt.lineno
-                    indent = " " * (node.col_offset + 4)
-                    out.append((start, end, body_cut_start, indent))
+                        target_stmt = first_stmt
+
+                    cut_start = target_stmt.lineno
+                    cut_col = target_stmt.col_offset
+                    if 1 <= cut_start <= len(lines):
+                        raw_line = lines[cut_start - 1]
+                        ws_len = len(raw_line) - len(raw_line.lstrip(" \t"))
+                        indent = raw_line[:ws_len] if ws_len > 0 else (" " * (node.col_offset + 4))
+                    else:
+                        indent = " " * (node.col_offset + 4)
+                    out.append((start, end, cut_start, cut_col, indent))
                 elif isinstance(node, ast.ClassDef):
                     _collect_func_spans(node.body, out)
 
-        spans: List[Tuple[int, int, int, str]] = []
+        spans: List[Tuple[int, int, int, int, str]] = []
         _collect_func_spans(tree.body, spans)
         if not spans:
             return source_code
@@ -206,18 +259,19 @@ class UniversalSkeletonExtractor:
         skip_lines: Set[int] = set()
         replacements: dict[int, str] = {}
         annotations: dict[int, str] = {}
-        for fn_start, fn_end, cut_start, indent in spans:
+        for fn_start, fn_end, cut_start, cut_col, indent in spans:
             if cut_start > fn_end:
                 annotations[fn_start] = f"L{fn_start}-{fn_end}"
                 continue
+            range_tag = f"L{fn_start}" if fn_start == fn_end else f"L{fn_start}-{fn_end}"
             if cut_start == fn_start:
-                # Однострочная функция вроде `def f(x): return x`
                 line = lines[fn_start - 1]
-                colon_idx = line.find(":")
-                if colon_idx != -1:
-                    replacements[fn_start] = f"{line[:colon_idx + 1]} ...  # L{fn_start}"
+                prefix = _slice_utf8_col(line, cut_col).rstrip()
+                replacements[fn_start] = f"{prefix} ...  # {range_tag}"
+                for ln in range(fn_start + 1, fn_end + 1):
+                    skip_lines.add(ln)
                 continue
-            replacements[cut_start] = f"{indent}...  # L{fn_start}-{fn_end}"
+            replacements[cut_start] = f"{indent}...  # {range_tag}"
             for ln in range(cut_start + 1, fn_end + 1):
                 skip_lines.add(ln)
 
@@ -234,7 +288,13 @@ class UniversalSkeletonExtractor:
         return "\n".join(out_lines)
 
     @staticmethod
-    def extract_c_family(source_code: str, *, is_rust: bool = False) -> str:
+    def extract_c_family(
+        source_code: str,
+        *,
+        is_rust: bool = False,
+        is_go: bool = False,
+        allow_triple_quotes: bool = False,
+    ) -> str:
         """Срез тел функций для языков с фигурными скобками с учётом строк, комментариев и номеров строк."""
         kept: List[Tuple[str, str, int]] = []
         state = _LexState()
@@ -246,7 +306,13 @@ class UniversalSkeletonExtractor:
         lines = source_code.splitlines()
 
         for line_no, line in enumerate(lines, 1):
-            code_only = _strip_comments_and_strings(line, state, is_rust=is_rust)
+            code_only = _strip_comments_and_strings(
+                line,
+                state,
+                is_rust=is_rust,
+                is_go=is_go,
+                allow_triple_quotes=allow_triple_quotes,
+            )
             opens = code_only.count("{")
             closes = code_only.count("}")
 
@@ -304,21 +370,94 @@ class UniversalSkeletonExtractor:
     @classmethod
     def extract(cls, source_code: str, file_path: Path) -> str:
         ext = file_path.suffix.lower()
-        if ext == '.py':
+        if ext in {'.py', '.pyi'}:
             return cls.extract_python(source_code)
         if ext in {
-            '.dart', '.ts', '.tsx', '.js', '.jsx', '.java', '.kt', '.go', '.rs',
-            '.cpp', '.c', '.h', '.hpp', '.cc', '.cs',
+            '.dart', '.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs',
+            '.java', '.kt', '.kts', '.go', '.rs', '.swift',
+            '.cpp', '.c', '.h', '.hpp', '.cc', '.cxx', '.hh', '.hxx', '.cs',
         }:
-            return cls.extract_c_family(source_code, is_rust=(ext == '.rs'))
+            return cls.extract_c_family(
+                source_code,
+                is_rust=(ext == '.rs'),
+                is_go=(ext == '.go'),
+                allow_triple_quotes=(ext in {'.dart', '.java', '.kt', '.kts', '.cs', '.swift'}),
+            )
         return source_code
 
 
 class UniversalImportTracer:
-    """Лёгкий статический поиск локальных зависимостей по import / #include."""
+    """Лёгкий статический поиск локальных зависимостей по import / #include / mod."""
 
     @staticmethod
-    def trace(file_path: Path, root_path: Path) -> Set[Path]:
+    def _trace_python(content: str, file_path: Path, root_path: Path) -> Set[Path]:
+        deps: Set[Path] = set()
+        try:
+            tree = ast.parse(content)
+        except SyntaxError:
+            py_re = r"^(?:from\s+(\.*)([\w\.]*)\s+import\s+([^\n#]+)|import\s+([\w\.]+))"
+            for m in re.finditer(py_re, content, re.MULTILINE):
+                dots = len(m.group(1) or '')
+                mod = (m.group(2) or m.group(4) or '').strip('.')
+                rel_p = mod.replace('.', '/')
+                if dots > 0:
+                    anchor = file_path.parent
+                    for _ in range(dots - 1):
+                        anchor = anchor.parent
+                    bases = [anchor / rel_p] if rel_p else [anchor]
+                else:
+                    if not rel_p:
+                        continue
+                    bases = [root_path / rel_p, file_path.parent / rel_p]
+                for base in bases:
+                    if rel_p:
+                        for cand in (base.with_suffix('.py'), base / '__init__.py'):
+                            if cand.is_file():
+                                deps.add(cand.resolve())
+                    if m.group(3):
+                        for item in m.group(3).split(','):
+                            sub = item.strip().split()[0] if item.strip() else ''
+                            if sub and sub != '*':
+                                for sub_cand in ((base / sub).with_suffix('.py'), base / sub / '__init__.py'):
+                                    if sub_cand.is_file():
+                                        deps.add(sub_cand.resolve())
+            return deps
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    rel_p = alias.name.replace('.', '/')
+                    for base in (root_path / rel_p, file_path.parent / rel_p):
+                        for cand in (base.with_suffix('.py'), base / '__init__.py'):
+                            if cand.is_file():
+                                deps.add(cand.resolve())
+            elif isinstance(node, ast.ImportFrom):
+                rel_p = (node.module or '').replace('.', '/')
+                if node.level > 0:
+                    anchor = file_path.parent
+                    for _ in range(node.level - 1):
+                        anchor = anchor.parent
+                    bases = [anchor / rel_p] if rel_p else [anchor]
+                else:
+                    if not rel_p:
+                        continue
+                    bases = [root_path / rel_p, file_path.parent / rel_p]
+
+                for base in bases:
+                    if rel_p:
+                        for cand in (base.with_suffix('.py'), base / '__init__.py'):
+                            if cand.is_file():
+                                deps.add(cand.resolve())
+                    for alias in node.names:
+                        if alias.name == '*':
+                            continue
+                        for sub_cand in ((base / alias.name).with_suffix('.py'), base / alias.name / '__init__.py'):
+                            if sub_cand.is_file():
+                                deps.add(sub_cand.resolve())
+        return deps
+
+    @classmethod
+    def trace(cls, file_path: Path, root_path: Path) -> Set[Path]:
         deps: Set[Path] = set()
         if not file_path.is_file():
             return deps
@@ -329,9 +468,21 @@ class UniversalImportTracer:
 
         ext = file_path.suffix.lower()
 
-        if ext in {'.ts', '.tsx', '.js', '.jsx'}:
-            for m in re.finditer(r"(?:import|require)\s*\(?['\"]([^'\"]+)['\"]", content):
-                raw = m.group(1)
+        if ext in {'.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs'}:
+            specifiers: List[str] = []
+            for m in re.finditer(
+                r"""(?:import|export)\s+(?:[^;'"]*?\s+from\s+)?['"]([^'"]+)['"]""",
+                content,
+            ):
+                specifiers.append(m.group(1))
+            for m in re.finditer(r"""(?:import|require)\s*\(\s*['"]([^'"]+)['"]\s*\)""", content):
+                specifiers.append(m.group(1))
+
+            js_exts = (
+                '', '.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs',
+                '/index.ts', '/index.tsx', '/index.js', '/index.jsx',
+            )
+            for raw in specifiers:
                 candidates: List[Path] = []
                 if raw.startswith(('@/', '~/')):
                     clean = raw[2:]
@@ -340,38 +491,43 @@ class UniversalImportTracer:
                     candidates = [(file_path.parent / raw).resolve()]
 
                 for base in candidates:
-                    for test_ext in ['', '.ts', '.tsx', '.js', '.jsx', '/index.ts', '/index.js']:
+                    matched = False
+                    for test_ext in js_exts:
                         cand = Path(f"{base}{test_ext}")
                         if cand.is_file():
                             deps.add(cand.resolve())
+                            matched = True
                             break
+                    if not matched and base.suffix.lower() in {'.js', '.jsx', '.mjs', '.cjs'}:
+                        for ts_ext in ('.ts', '.tsx', '.mts', '.cts'):
+                            cand = base.with_suffix(ts_ext)
+                            if cand.is_file():
+                                deps.add(cand.resolve())
+                                break
 
-        elif ext == '.py':
-            py_re = r"^(?:from\s+([\w\.]+)\s+import\s+([^\n#]+)|import\s+([\w\.]+))"
-            for m in re.finditer(py_re, content, re.MULTILINE):
-                mod = (m.group(1) or m.group(3) or '').lstrip('.')
-                if not mod:
-                    continue
-                rel_p = mod.replace('.', '/')
-                bases = [root_path / rel_p, file_path.parent / rel_p]
-                for base in bases:
-                    for cand in (base.with_suffix('.py'), base / '__init__.py'):
+        elif ext in {'.py', '.pyi'}:
+            deps.update(cls._trace_python(content, file_path, root_path))
+
+        elif ext in {'.c', '.cpp', '.cc', '.cxx', '.h', '.hpp', '.hh', '.hxx'}:
+            for m in re.finditer(r'#include\s+["\']([^"\']+)["\']', content):
+                inc = m.group(1)
+                for base_dir in (file_path.parent, root_path, root_path / 'include'):
+                    cand = (base_dir / inc).resolve()
+                    if cand.is_file():
+                        deps.add(cand)
+                        break
+
+        elif ext == '.rs':
+            for m in re.finditer(r'^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_]\w*)\s*;', content, re.MULTILINE):
+                mod_name = m.group(1)
+                search_dirs = [file_path.parent]
+                if file_path.stem not in ('mod', 'lib', 'main'):
+                    search_dirs.append(file_path.with_suffix(''))
+                for base_dir in search_dirs:
+                    for cand in (base_dir / f"{mod_name}.rs", base_dir / mod_name / "mod.rs"):
                         if cand.is_file():
                             deps.add(cand.resolve())
-                if m.group(1) and m.group(2):
-                    for item in m.group(2).split(','):
-                        sub = item.strip().split()[0] if item.strip() else ''
-                        if sub and sub != '*':
-                            for base in bases:
-                                sub_cand = base / f"{sub}.py"
-                                if sub_cand.is_file():
-                                    deps.add(sub_cand.resolve())
-
-        elif ext in {'.c', '.cpp', '.h', '.hpp'}:
-            for m in re.finditer(r'#include\s+["\']([^"\']+)["\']', content):
-                cand = (file_path.parent / m.group(1)).resolve()
-                if cand.is_file():
-                    deps.add(cand)
+                            break
 
         elif ext == '.dart':
             for m in re.finditer(r"import\s+['\"]([^'\"]+)['\"]", content):
@@ -385,4 +541,5 @@ class UniversalImportTracer:
                 if cand.is_file():
                     deps.add(cand.resolve())
 
-        return {d for d in deps if is_allowed(root_path, d)}
+        self_resolved = file_path.resolve()
+        return {d for d in deps if d != self_resolved and is_allowed(root_path, d)}

@@ -298,7 +298,7 @@ def test_patch_no_checkpoint_on_fail_read_pagination_rust_lifetimes_and_cancel(t
             pass
 
     lsp.resolve_server = lambda p: ("python", ["pyright-langserver", "--stdio"])  # type: ignore[method-assign]
-    lsp._clients["python"] = _TimeoutClient()  # type: ignore[assignment]
+    lsp._clients[LSPManager._client_key(["pyright-langserver", "--stdio"])] = _TimeoutClient()  # type: ignore[assignment]
     ok_lsp, diags_lsp, status_lsp = lsp.check_file("mod.py")
     assert ok_lsp and diags_lsp == []
     assert "тайм-аут" in status_lsp
@@ -375,7 +375,7 @@ def test_new_tools_repo_rules_fuzzy_patch_replace_symbol_and_lsp_semantic(tmp_pa
             pass
 
     lsp.resolve_server = lambda p: ("python", ["pyright-langserver", "--stdio"])  # type: ignore[method-assign]
-    lsp._clients["python"] = _FakeSemanticClient()  # type: ignore[assignment]
+    lsp._clients[LSPManager._client_key(["pyright-langserver", "--stdio"])] = _FakeSemanticClient()  # type: ignore[assignment]
     ok_def, out_def = lsp.find_definition("svc.py", 2, 5)
     ok_ref, out_ref = lsp.find_references("svc.py", 2, 5)
     assert ok_def and "svc.py:2:5" in out_def
