@@ -1,0 +1,279 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>vazir — Настройки</title>
+  <link rel="icon" type="image/x-icon" href="vazir_logo/favicon.ico" />
+  <link id="favicon" rel="icon" type="image/svg+xml" href="vazir_logo/vazir_app_icon.svg" />
+  <link rel="stylesheet" href="vazir_logo/animations/animations.css" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="settings-shell">
+    <header class="settings-header">
+      <div class="settings-brand">
+        <a class="btn btn-ghost btn-sm" id="link-back-chat" href="index.html">
+          <svg class="ui-svg" width="14" height="14" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-arrow-left"/></svg>
+          <span>Чат</span>
+        </a>
+        <span class="settings-anim-logo" aria-label="vazir"><!-- include:vazir_logo/animations/vazir_cli_logo_animated_transparent.svg --></span>
+        <span class="settings-subtitle">Настройки и диагностика</span>
+      </div>
+      <div class="settings-header-actions">
+        <button class="btn-icon" id="btn-theme" title="Переключить тему">
+          <svg class="ui-svg" width="16" height="16" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-theme-sun"/></svg>
+        </button>
+        <label class="persist-toggle">
+          <input type="checkbox" id="chk-persist" checked />
+          <span>Сохранять в конфиг</span>
+        </label>
+        <button class="btn btn-primary btn-sm" id="btn-save-settings">
+          <svg class="ui-svg" width="14" height="14" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-check"/></svg>
+          <span>Применить</span>
+        </button>
+      </div>
+    </header>
+
+    <div class="settings-body">
+      <nav class="settings-nav" id="settings-nav">
+        <button class="settings-tab active" data-tab="models">
+          <svg class="ui-svg" width="15" height="15" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-cpu"/></svg>
+          <span>Модели и роутинг</span>
+        </button>
+        <button class="settings-tab" data-tab="agent">
+          <svg class="ui-svg" width="15" height="15" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-gauge"/></svg>
+          <span>Агент и бюджет</span>
+        </button>
+        <button class="settings-tab" data-tab="prompts">
+          <svg class="ui-svg" width="15" height="15" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-file-text"/></svg>
+          <span>Промпты и заметки</span>
+        </button>
+        <button class="settings-tab" data-tab="ui">
+          <svg class="ui-svg" width="15" height="15" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-layout"/></svg>
+          <span>Интерфейс</span>
+        </button>
+        <button class="settings-tab" data-tab="tools">
+          <svg class="ui-svg" width="15" height="15" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-plug"/></svg>
+          <span>MCP, Skills, LSP и Doctor</span>
+        </button>
+      </nav>
+
+      <main class="settings-content">
+        <section class="settings-pane active" data-pane="models">
+          <div class="pane-head">
+            <div>
+              <h2>Модели и каскад роутинга</h2>
+              <p class="pane-desc">Выбор активной модели, режима каскада, глубины рассуждений и локальных моделей Ollama.</p>
+            </div>
+            <button class="btn btn-sm" id="btn-discover-ollama">
+              <svg class="ui-svg" width="14" height="14" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-refresh"/></svg>
+              <span>Найти модели Ollama</span>
+            </button>
+          </div>
+
+          <div class="form-grid">
+            <label class="field">
+              <span>Активная модель</span>
+              <select id="set-active-model" class="select"></select>
+            </label>
+            <label class="field">
+              <span>Режим автовыбора</span>
+              <select id="set-selection-mode" class="select"></select>
+            </label>
+            <label class="field">
+              <span>Глубина мышления (thinking)</span>
+              <select id="set-thinking-level" class="select"></select>
+            </label>
+            <label class="field">
+              <span>Cooldown при сбое (сек)</span>
+              <input id="set-cooldown-sec" class="input" type="number" min="0" />
+            </label>
+            <label class="field-check">
+              <input id="set-allow-fallback" type="checkbox" />
+              <span>Разрешить переключение на резервные модели (allow_fallback)</span>
+            </label>
+          </div>
+
+          <h3>Доступные модели</h3>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr><th>Имя</th><th>Провайдер</th><th>Модель</th><th>Tier</th><th>Контекст</th><th>Ключ</th><th>Cooldown</th></tr>
+              </thead>
+              <tbody id="models-table-body"></tbody>
+            </table>
+          </div>
+          <div id="models-missing-box" class="empty-hint"></div>
+        </section>
+
+        <section class="settings-pane" data-pane="agent">
+          <h2>Агент, бюджет и безопасность</h2>
+          <p class="pane-desc">Ограничения шагов и стоимости, уровень доступа к системе и команды автопроверки.</p>
+
+          <div class="form-grid">
+            <label class="field">
+              <span>Уровень доступа (/access)</span>
+              <select id="set-access-level" class="select"></select>
+            </label>
+            <label class="field">
+              <span>Макс. шагов (max_steps)</span>
+              <input id="set-max-steps" class="input" type="number" min="1" />
+            </label>
+            <label class="field">
+              <span>Бюджет сессии USD (max_cost_usd)</span>
+              <input id="set-max-cost" class="input" type="number" min="0" step="0.1" />
+            </label>
+            <label class="field">
+              <span>Порог предупреждения (0..1)</span>
+              <input id="set-warn-ratio" class="input" type="number" min="0" max="1" step="0.05" />
+            </label>
+            <label class="field">
+              <span>Лимит контекста (токены)</span>
+              <input id="set-max-ctx" class="input" type="number" min="4000" step="1000" />
+            </label>
+            <label class="field">
+              <span>Макс. вывод tool (символов)</span>
+              <input id="set-max-tool-out" class="input" type="number" min="500" step="500" />
+            </label>
+            <label class="field">
+              <span>Таймаут команд (сек)</span>
+              <input id="set-cmd-timeout" class="input" type="number" min="5" />
+            </label>
+          </div>
+
+          <div class="checks-stack">
+            <label class="field-check"><input id="set-plan-mode" type="checkbox" /><span>Режим планирования (PLAN — только чтение)</span></label>
+            <label class="field-check"><input id="set-confirm-edits" type="checkbox" /><span>Запрашивать подтверждение перед правками файлов</span></label>
+            <label class="field-check"><input id="set-auto-lsp" type="checkbox" /><span>Автоматически проверять изменённые файлы через LSP</span></label>
+            <label class="field-check"><input id="set-auto-map" type="checkbox" /><span>Добавлять карту проекта в новый диалог</span></label>
+            <label class="field-check"><input id="set-notes-enabled" type="checkbox" /><span>Подключать .ai/NOTES.md в системный промпт</span></label>
+            <label class="field-check"><input id="set-allow-local-net" type="checkbox" /><span>Разрешить локальные адреса в сетевых инструментах</span></label>
+          </div>
+
+          <label class="field field-full">
+            <span>Команды автопроверки после правок (по одной на строке)</span>
+            <textarea id="set-verify-cmds" class="input" rows="3" placeholder="pytest -q"></textarea>
+          </label>
+        </section>
+
+        <section class="settings-pane" data-pane="prompts">
+          <h2>Системный промпт и заметки проекта</h2>
+          <p class="pane-desc">Настройка пользовательских инструкций поверх базового промпта и редактирование .ai/NOTES.md.</p>
+
+          <div class="form-grid">
+            <label class="field">
+              <span>Режим промпта</span>
+              <select id="set-active-prompt" class="select"></select>
+            </label>
+          </div>
+
+          <label class="field field-full">
+            <span>Пользовательский промпт (custom_prompt)</span>
+            <textarea id="set-custom-prompt" class="input mono-area" rows="5" placeholder="Дополнительные инструкции для агента..."></textarea>
+          </label>
+
+          <details class="effective-prompt-box">
+            <summary>
+              <svg class="ui-svg chevron-icon" width="14" height="14" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-chevron-right"/></svg>
+              <span>Показать итоговый системный промпт</span>
+            </summary>
+            <pre class="modal-code" id="effective-prompt-preview"></pre>
+          </details>
+
+          <div class="notes-editor-block">
+            <div class="pane-head">
+              <h3>Заметки проекта (.ai/NOTES.md)</h3>
+              <button class="btn btn-sm" id="btn-save-notes">
+                <svg class="ui-svg" width="14" height="14" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-check"/></svg>
+                <span>Сохранить заметки</span>
+              </button>
+            </div>
+            <textarea id="notes-editor" class="input mono-area" rows="8" placeholder="# Заметки проекта..."></textarea>
+          </div>
+        </section>
+
+        <section class="settings-pane" data-pane="ui">
+          <h2>Настройки интерфейса</h2>
+          <p class="pane-desc">Поведение Web UI, отправки сообщений и уведомлений браузера.</p>
+
+          <div class="form-grid">
+            <label class="field">
+              <span>Клавиша отправки в Web UI (локально)</span>
+              <select id="set-web-submit" class="select">
+                <option value="ctrl+enter">Ctrl+Enter</option>
+                <option value="enter">Enter (Shift+Enter — перенос)</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Клавиша отправки CLI (submit_key)</span>
+              <select id="set-cli-submit" class="select">
+                <option value="enter">enter</option>
+                <option value="ctrl+enter">ctrl+enter</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Порог уведомления (сек)</span>
+              <input id="set-notify-threshold" class="input" type="number" min="0" />
+            </label>
+          </div>
+
+          <div class="checks-stack">
+            <label class="field-check"><input id="set-web-auto-expand-think" type="checkbox" /><span>Автоматически разворачивать блок «Мысли модели»</span></label>
+            <label class="field-check"><input id="set-web-notifications" type="checkbox" /><span>Показывать браузерные уведомления, если вкладка в фоне</span></label>
+            <label class="field-check"><input id="set-auto-save-model" type="checkbox" /><span>Автосохранение выбранной модели</span></label>
+            <label class="field-check"><input id="set-show-logo" type="checkbox" /><span>Показывать логотип на старте CLI</span></label>
+          </div>
+        </section>
+
+        <section class="settings-pane" data-pane="tools">
+          <div class="pane-head">
+            <div>
+              <h2>MCP, Skills, LSP и диагностика</h2>
+              <p class="pane-desc">Статус подключённых серверов инструментов, навыков и проверка доступности провайдеров.</p>
+            </div>
+            <div class="pane-head-actions">
+              <button class="btn btn-sm" id="btn-reload-mcp">
+                <svg class="ui-svg" width="14" height="14" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-refresh"/></svg>
+                <span>Перезагрузить MCP/Skills</span>
+              </button>
+              <button class="btn btn-primary btn-sm" id="btn-run-doctor">
+                <svg class="ui-svg" width="14" height="14" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-activity"/></svg>
+                <span>Doctor --ping</span>
+              </button>
+            </div>
+          </div>
+
+          <h3>Диагностика (Doctor)</h3>
+          <pre class="modal-code" id="doctor-output">Нажмите «Doctor --ping» для проверки моделей, ключей и окружения.</pre>
+
+          <h3>MCP-серверы</h3>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead><tr><th>Имя</th><th>Тип</th><th>Источник</th><th>Эндпоинт</th><th>Статус</th></tr></thead>
+              <tbody id="mcp-table-body"></tbody>
+            </table>
+          </div>
+
+          <div class="tools-two-col">
+            <div>
+              <h3>LSP-серверы</h3>
+              <div class="list-stack" id="lsp-list"></div>
+            </div>
+            <div>
+              <h3>Навыки и команды</h3>
+              <div class="list-stack" id="skills-list"></div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <div class="toast-container" id="toast-container"></div>
+
+  <script src="render.js"></script>
+  <script src="common.js"></script>
+  <script src="settings.js"></script>
+</body>
+</html>

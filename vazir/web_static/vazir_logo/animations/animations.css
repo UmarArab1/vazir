@@ -1,0 +1,79 @@
+/* Микро-анимации интерфейса vazir CLI (Часть 7.8) */
+@keyframes vazirFadeSlideUp {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes vazirCursorBlink {
+  0%, 45% {
+    opacity: 1;
+  }
+  55%, 100% {
+    opacity: 0.15;
+  }
+}
+
+@keyframes vazirCopyPop {
+  0% {
+    transform: scale(0.92);
+  }
+  50% {
+    transform: scale(1.1);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+.vazir-enter,
+.message,
+.toast,
+.modal-card,
+.autocomplete-menu {
+  animation: vazirFadeSlideUp 180ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.chevron-icon {
+  transition: transform 180ms ease;
+}
+
+details[open] > summary .chevron-icon,
+.is-open > .chevron-icon {
+  transform: rotate(90deg);
+}
+
+.copy-btn.copied {
+  color: #61D6D6;
+  animation: vazirCopyPop 240ms ease;
+}
+
+.streaming-cursor {
+  display: inline-block;
+  width: 8px;
+  height: 14px;
+  vertical-align: text-bottom;
+  background-color: #61D6D6;
+  animation: vazirCursorBlink 950ms steps(2, end) infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .vazir-enter,
+  .message,
+  .toast,
+  .modal-card,
+  .autocomplete-menu,
+  .copy-btn.copied,
+  .streaming-cursor {
+    animation: none !important;
+  }
+
+  .chevron-icon {
+    transition: none !important;
+  }
+}

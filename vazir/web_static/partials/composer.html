@@ -1,0 +1,38 @@
+<footer class="composer-wrap" id="drop-zone">
+  <div class="drop-overlay hidden" id="drop-overlay">
+    <img class="drop-anim-icon" src="vazir_logo/animations/drop-zone-anim.svg" alt="" width="36" height="36" />
+    <span>Отпустите файлы (@path) или скриншот</span>
+  </div>
+  <div class="autocomplete-menu hidden" id="autocomplete-menu"></div>
+  <div class="attachments-bar hidden" id="attachments-bar"></div>
+  <div class="composer">
+    <textarea id="chat-input" rows="2" placeholder="Опишите задачу... (@файл, /команда, Ctrl+V — скриншот)"></textarea>
+    <div class="composer-footer">
+      <div class="composer-left-tools">
+        <label class="btn btn-ghost btn-sm" for="file-picker" title="Прикрепить изображение">
+          <svg class="ui-svg" width="14" height="14" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-paperclip"/></svg>
+          <span>Фото</span>
+        </label>
+        <input id="file-picker" type="file" accept="image/*" class="hidden" multiple />
+        <button class="btn btn-ghost btn-sm" id="btn-submit-mode" type="button" title="Переключить клавишу отправки">
+          <svg class="ui-svg" width="14" height="14" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-corner-down-left"/></svg>
+          <span id="submit-mode-label">Ctrl+Enter</span>
+        </button>
+      </div>
+      <div class="composer-actions">
+        <button class="btn btn-ghost btn-sm hidden" id="btn-retry" title="Повторить последний запрос (/retry)">
+          <svg class="ui-svg" width="14" height="14" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-retry"/></svg>
+          <span>Повторить</span>
+        </button>
+        <button class="btn btn-danger hidden" id="btn-cancel" title="Остановить задачу (Esc)">
+          <svg class="ui-svg" width="14" height="14" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-stop"/></svg>
+          <span>Стоп</span>
+        </button>
+        <button class="btn btn-primary" id="btn-send" title="Отправить">
+          <svg class="ui-svg" width="14" height="14" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-send"/></svg>
+          <span>Отправить</span>
+        </button>
+      </div>
+    </div>
+  </div>
+</footer>

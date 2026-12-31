@@ -91,6 +91,10 @@ _HELP_SECTIONS: List[Tuple[str, List[Tuple[str, str]]]] = [
             ("/access [repo|host-read|full-control]", "уровень доступа к ПК"),
             ("/settings [key val]", "интерактивное табовое меню настроек"),
             ("/doctor [--ping]", "диагностика конфигов, ключей, Ollama, LSP и пинг моделей"),
+            ("/copy", "скопировать последний ответ модели в буфер обмена"),
+            ("/tasks [stop|logs] [id]", "активные фоновые задачи и управление ими"),
+            ("/untaint", "сбросить флаг недоверенного веб-контента [TAINT]"),
+            ("/web [port]", "запустить локальный Web UI и открыть браузер"),
             ("/cost", "статистика шагов, токенов и стоимости по моделям"),
             ("/clear", "очистить историю диалога (/undo сохраняются)"),
             ("/config", "пути к раздельным конфигам"),
@@ -200,6 +204,9 @@ def show_session_history(ui: VazirUI, state: Optional[AgentState], *, limit: Opt
         ui.show_info(f"... показаны последние {len(shown)} из {total} сообщений (/history all — показать все)")
     for kind, text in shown:
         if kind == "user":
+            u_lines = text.splitlines()
+            if len(u_lines) > 15:
+                text = "\n".join(u_lines[:5]) + f"\n... (+{len(u_lines) - 5} строк)"
             if _HAS_RICH and ui.console is not None:
                 ui.console.print()
                 ui.console.print(Text(f"▸ Вы: {text}", style="bold cyan"))

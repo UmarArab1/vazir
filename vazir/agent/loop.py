@@ -947,6 +947,23 @@ class AgentLoop:
             return f"Вопрос: {str(args.get('question', ''))[:60]}"
         if name == "load_skill":
             return f"Навык {args.get('name', '')}"
+        if name == "http_request":
+            method = str(args.get("method", "GET") or "GET").upper()
+            return f"HTTP {method} {args.get('url', '')}"
+        if name == "web_fetch":
+            return f"Загрузка веб-страницы: {args.get('url', '')}"
+        if name == "start_background":
+            return f"Старт процесса: {args.get('command', '')}"
+        if name == "task_output":
+            return f"Логи {args.get('task_id', '')}"
+        if name == "port_probe":
+            return f"Проверка TCP {args.get('host', '')}:{args.get('port', '')}"
+        if name == "listening_ports":
+            return "Слушаемые порты"
+        if name == "screen_capture":
+            return "Снимок экрана"
+        if name == "ui_tree":
+            return "UI-дерево окон"
         if name.startswith("mcp_"):
             return f"MCP {name}"
         return f"{name}({args})"
@@ -985,6 +1002,48 @@ class AgentLoop:
             return "Ответ получен"
         if tc.name == "load_skill":
             return f"Навык загружен: {args.get('name', '')}"
+        if tc.name == "http_request":
+            m_st = re.search(r'(?:HTTP(?:/\d\.\d)?|status|код)[\s:=]*([1-5]\d{2})', result.output, re.IGNORECASE)
+            if not m_st:
+                m_st = re.search(r'\b([1-5]\d{2})\b', result.output[:120])
+            status_str = m_st.group(1) if m_st else "OK"
+            m_ms = re.search(r'(\d+(?:\.\d+)?)\s*(?:ms|мс)', result.output, re.IGNORECASE)
+            ms_str = f" ({m_ms.group(1)} мс)" if m_ms else ""
+            return f"HTTP {status_str}{ms_str}"
+        if tc.name == "web_fetch":
+            words = len(result.output.split())
+            if words >= 1000:
+                w_label = f"{words / 1000:.1f}k"
+            else:
+                w_label = str(words)
+            return f"Страница прочитана ({w_label} слов)"
+        if tc.name == "start_background":
+            cmd_txt = str(args.get("command", ""))
+            m_id = re.search(r'(bg_\w+|task_\w+)', result.output)
+            if not m_id:
+                m_id = re.search(r'id[=:\s]+([A-Za-z0-9_\-]+)', result.output, re.IGNORECASE)
+            m_pid = re.search(r'pid[=:\s]+(\d+)', result.output, re.IGNORECASE)
+            tid = m_id.group(1) if m_id else "?"
+            pid_s = f" (pid={m_pid.group(1)})" if m_pid else ""
+            return f"Фон: {cmd_txt} -> id={tid}{pid_s}"
+        if tc.name == "task_output":
+            return "Логи получены"
+        if tc.name == "port_probe":
+            return f"TCP {args.get('host', '')}:{args.get('port', '')} -> OK"
+        if tc.name == "listening_ports":
+            p_lines = [ln for ln in result.output.splitlines() if ln.strip() and re.search(r'\d+', ln)]
+            count = len(p_lines)
+            if count > 0 and any(h in p_lines[0].lower() for h in ("proto", "local", "порт", "listening", "найдено")):
+                count = max(0, count - 1)
+            return f"Найдено {count} портов"
+        if tc.name == "screen_capture":
+            m_dim = re.search(r'(\d{2,5})\s*[xх×]\s*(\d{2,5})', result.output)
+            if m_dim:
+                return f"Скриншот сделан ({m_dim.group(1)} x {m_dim.group(2)})"
+            return "Скриншот сделан"
+        if tc.name == "ui_tree":
+            w_lines = [ln for ln in result.output.splitlines() if ln.strip() and not ln.startswith((" ", "\t"))]
+            return f"Найдено {len(w_lines)} окон"
         if tc.name.startswith("mcp_"):
             return f"MCP {tc.name}: OK"
         return f"{tc.name}: OK"
@@ -1061,8 +1120,6 @@ class AgentLoop:
             parts.append(f"[ACCESS LEVEL: {self.access_level}]")
         if self._is_plan_mode(state):
             parts.append(DEFAULT_PLAN_MODE_INSTRUCTIONS)
-        if state is not None and state.plan_items:
-            parts.append("[CURRENT PLAN]\n" + self._format_plan_items(state.plan_items))
         return "\n\n".join(parts)
 
     def refresh_system_prompt(self, state: AgentState) -> None:
@@ -1811,10 +1868,22 @@ class AgentLoop:
                         if st_val not in ("pending", "in_progress", "done"):
                             st_val = "pending"
                         cleaned.append({"text": str(it["text"]).strip(), "status": st_val})
+                had_plan = bool(state is not None and state.plan_items)
                 if state is not None:
                     state.plan_items = cleaned
                 formatted = self._format_plan_items(cleaned) or "(план пуст)"
-                self._emit("plan", formatted)
+                done_count = sum(1 for it in cleaned if it.get("status") == "done")
+                total_count = len(cleaned)
+                all_done = total_count > 0 and done_count == total_count
+                if not had_plan or all_done or total_count == 0:
+                    self._emit("plan", formatted)
+                else:
+                    active = next((it for it in cleaned if it.get("status") == "in_progress"), None)
+                    if active is None:
+                        active = next((it for it in cleaned if it.get("status") == "pending"), cleaned[-1])
+                    icons = {"done": "[x]", "in_progress": "[~]", "pending": "[ ]"}
+                    icon = icons.get(active.get("status", "pending"), "[ ]")
+                    self._emit("plan", f"✓ План {done_count}/{total_count}: {icon} {active.get('text', '')}")
                 ok, out = True, f"План обновлён ({len(cleaned)} шагов):\n{formatted}"
         elif name == "ask_user":
             question = str(args.get("question", "")).strip()
@@ -1900,6 +1969,7 @@ class AgentLoop:
             if ok and state is not None:
                 with self._state_lock:
                     state.untrusted_external = True
+                self._emit("taint", "1")
         elif name == "web_search":
             ok, out = web_search(
                 str(args.get("query", "")),
@@ -1910,6 +1980,7 @@ class AgentLoop:
             if ok and state is not None:
                 with self._state_lock:
                     state.untrusted_external = True
+                self._emit("taint", "1")
         elif name == "http_request":
             ok, out, is_ext = http_request(
                 str(args.get("method", "GET")),
@@ -1924,6 +1995,7 @@ class AgentLoop:
             if ok and is_ext and state is not None:
                 with self._state_lock:
                     state.untrusted_external = True
+                self._emit("taint", "1")
         elif name == "port_probe":
             try:
                 p_num = int(args.get("port", 0))
@@ -1958,6 +2030,7 @@ class AgentLoop:
                 if ok and state is not None:
                     with self._state_lock:
                         state.untrusted_external = True
+                    self._emit("taint", "1")
         elif name == "ssh_exec":
             ok, out = ssh_exec(
                 str(args.get("host", "")),
@@ -2238,10 +2311,18 @@ class AgentLoop:
                         streamed_thinking = True
                         thinking_cb(chunk)
 
+                # Подставляем актуальный чеклист перед вызовом модели, не мутируя messages[0] (Prompt Cache).
+                req_messages = list(st.messages)
+                if st.plan_items:
+                    req_messages.append(LLMMessage(
+                        role="user",
+                        content="[CURRENT PLAN]\n" + self._format_plan_items(st.plan_items),
+                    ))
+
                 self._emit("thinking_start", "")
                 try:
                     resp = self.router.chat_stream(
-                        st.messages,
+                        req_messages,
                         tools=active_tools,
                         on_token=_token_hook if token_cb is not None else None,
                         on_thinking=_thinking_hook if thinking_cb is not None else None,
@@ -2255,6 +2336,12 @@ class AgentLoop:
                     self._emit("stream_end", "")
                 if cancel_event is not None and cancel_event.is_set():
                     raise TaskCancelled("Задача остановлена пользователем.")
+
+                # Скриншот уже передан и просмотрен моделью — очищаем base64, чтобы не слать его повторно.
+                for prev_msg in st.messages:
+                    if prev_msg.images:
+                        prev_msg.images = []
+                        prev_msg.content = f"[Скриншот экрана просмотрен на шаге {step_idx}]"
 
                 task_steps += 1
                 last_model = resp.model or resp.model_name

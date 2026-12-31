@@ -1,0 +1,48 @@
+<header class="topbar">
+  <div class="topbar-left">
+    <button class="btn-icon mobile-only" id="btn-mobile-menu" title="Открыть меню">
+      <svg class="ui-svg" width="16" height="16" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-menu"/></svg>
+    </button>
+    <span class="session-heading" id="session-heading">Новая сессия</span>
+    <span class="badge badge-model hidden" id="badge-model">auto</span>
+    <span class="badge badge-access" id="badge-access">REPO</span>
+    <span class="badge badge-plan hidden" id="badge-plan">PLAN</span>
+    <span class="badge badge-taint hidden" id="badge-taint" title="Нажмите для сброса (/untaint)">TAINT</span>
+  </div>
+  <div class="topbar-right">
+    <span class="status-pill" id="status-pill">
+      <svg class="ui-svg status-thinking-svg hidden" width="15" height="15" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-vazir-thinking-mark"/></svg>
+      <img class="status-confirm-svg hidden" src="vazir_logo/animations/confirm-pulse.svg" alt="" width="15" height="15" />
+      <span class="status-dot"></span>
+      <span id="status-text">ready</span>
+    </span>
+    <button class="btn btn-ghost btn-sm" id="btn-search-chat" title="Поиск по диалогу">
+      <svg class="ui-svg" width="14" height="14" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-search"/></svg>
+      <span>Поиск</span>
+    </button>
+    <button class="btn btn-ghost btn-sm" id="btn-diff" title="Git diff и коммит">
+      <svg class="ui-svg" width="14" height="14" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-git-branch"/></svg>
+      <span>Git</span>
+    </button>
+    <button class="btn btn-ghost btn-sm hidden" id="btn-undo-top" title="Откатить последнюю задачу (/undo)">
+      <svg class="ui-svg" width="14" height="14" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-undo"/></svg>
+      <span>Undo</span>
+    </button>
+    <button class="btn btn-ghost btn-sm" id="btn-palette" title="Командная палитра (Ctrl+K)">
+      <svg class="ui-svg" width="14" height="14" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-command"/></svg>
+      <span>K</span>
+    </button>
+    <button class="btn btn-ghost btn-sm" id="btn-toggle-right" title="Скрыть/показать инспектор">
+      <svg class="ui-svg" width="14" height="14" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-panel-right"/></svg>
+      <span>Панель</span>
+    </button>
+  </div>
+</header>
+
+<div class="chat-search-bar hidden" id="chat-search-bar">
+  <input id="chat-search-input" class="input input-sm" type="search" placeholder="Найти текст в текущем диалоге..." />
+  <span class="chat-search-count" id="chat-search-count"></span>
+  <button class="btn btn-ghost btn-sm" id="btn-chat-search-close" title="Закрыть поиск">
+    <svg class="ui-svg" width="14" height="14" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-close"/></svg>
+  </button>
+</div>

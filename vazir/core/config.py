@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 import tempfile
 import urllib.error
 import urllib.parse
@@ -13,7 +14,17 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-_DEFAULTS_DIR = Path(__file__).resolve().parent.parent / "defaults"
+
+def _resolve_defaults_dir() -> Path:
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        bundled = Path(meipass) / "vazir" / "defaults"
+        if bundled.is_dir():
+            return bundled
+    return Path(__file__).resolve().parent.parent / "defaults"
+
+
+_DEFAULTS_DIR = _resolve_defaults_dir()
 
 
 def _load_default_text(filename: str, fallback: str) -> str:

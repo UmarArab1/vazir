@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import json
+import os
 import queue
 import shutil
 import subprocess
@@ -80,6 +81,29 @@ SEVERITY_LABELS = {
     3: "INFO",
     4: "HINT",
 }
+
+_ORIG_WHICH = shutil.which
+
+
+def _path_binary_names() -> Optional[set[str]]:
+    raw_path = os.environ.get("PATH", "")
+    if not raw_path:
+        return set()
+    names: set[str] = set()
+    is_win = os.name == "nt"
+    for directory in raw_path.split(os.pathsep):
+        if not directory:
+            continue
+        try:
+            with os.scandir(directory) as it:
+                for entry in it:
+                    low = entry.name.lower()
+                    names.add(low)
+                    if is_win and "." in low:
+                        names.add(low.rsplit(".", 1)[0])
+        except OSError:
+            continue
+    return names
 
 
 @dataclass
@@ -537,11 +561,20 @@ class LSPManager:
     def available_servers() -> Dict[str, List[str]]:
         """Возвращает карту language_id -> найденная команда запуска."""
         found: Dict[str, List[str]] = {}
+        path_names = _path_binary_names() if shutil.which is _ORIG_WHICH else None
+        which_cache: Dict[str, bool] = {}
         for language_id, candidates in SERVER_SPECS.values():
             if language_id in found:
                 continue
             for cmd in candidates:
-                if shutil.which(cmd[0]) is not None:
+                exe = cmd[0]
+                if path_names is not None and exe.lower() not in path_names:
+                    continue
+                ok = which_cache.get(exe)
+                if ok is None:
+                    ok = shutil.which(exe) is not None
+                    which_cache[exe] = ok
+                if ok:
                     found[language_id] = cmd
                     break
         return found

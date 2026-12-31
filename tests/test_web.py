@@ -1,0 +1,268 @@
+"""Тесты для локального Web UI, оптимизаций AgentLoop, CLI-полировки и backlog."""
+
+from __future__ import annotations
+
+import json
+import threading
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+from vazir.agent.loop import AgentLoop, AgentState
+from vazir.agent.router import LLMMessage, LLMResponse, ModelRouter, ToolCall
+from vazir.backlog import _list_tickets, _slugify, run_backlog
+from vazir.core.config import ModelConfig, VazirConfig
+from vazir.tools.lsp import LSPManager
+from vazir.ui import VazirUI
+from vazir.web import create_web_server
+
+
+def _http_get(url: str, headers: dict[str, str] | None = None) -> tuple[int, str]:
+    req = urllib.request.Request(url, headers=headers or {}, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return resp.status, resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read().decode("utf-8", errors="replace")
+
+
+def _http_post(url: str, payload: dict, headers: dict[str, str] | None = None) -> tuple[int, dict]:
+    data = json.dumps(payload).encode("utf-8")
+    hdrs = {"Content-Type": "application/json", **(headers or {})}
+    req = urllib.request.Request(url, data=data, headers=hdrs, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        return exc.code, json.loads(exc.read().decode("utf-8") or "{}")
+
+
+def test_web_server_auth_static_and_api(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path / "home"))
+    (tmp_path / "home").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "hello.py").write_text("print('hi')\n", encoding="utf-8")
+
+    cfg = VazirConfig(models=[ModelConfig(name="local", provider="ollama", model="qwen2.5-coder:7b")])
+    router = ModelRouter(cfg.models)
+    lsp = LSPManager(tmp_path)
+    loop = AgentLoop(tmp_path, cfg, router=router, lsp=lsp)
+
+    server, app, url = create_web_server(tmp_path, cfg, router, lsp, loop, host="127.0.0.1", port=0)
+    port = server.server_address[1]
+    base = f"http://127.0.0.1:{port}"
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        # 1. Без токена — 403
+        code, _ = _http_get(f"{base}/api/sessions")
+        assert code in (401, 403)
+        code_root, _ = _http_get(f"{base}/")
+        assert code_root in (401, 403)
+
+        # 2. Чужой Origin — 403 даже с валидным токеном
+        code_csrf, _ = _http_get(
+            f"{base}/api/sessions?token={app.token}",
+            headers={"Origin": "https://evil.example"},
+        )
+        assert code_csrf == 403
+
+        # 3. Статика с валидным токеном
+        hdr = {"X-Vazir-Token": app.token}
+        for asset, marker in (
+            ("/index.html", "vazir_logo/vazir_mark.svg"),
+            ("/index.html", "composer-wrap"),
+            ("/settings.html", 'viewBox="0 0 740 200"'),
+            ("/settings.html", "settings-nav"),
+            ("/vazir_logo/icons.svg", "icon-settings"),
+            ("/vazir_logo/animations/animations.css", "vazirFadeSlideUp"),
+            ("/common.js", "VazirCommon"),
+            ("/settings.js", "settings-tab"),
+            ("/styles.css", "--bg-base"),
+            ("/render.js", "VazirRender"),
+            ("/app.js", "EventSource"),
+            ("/vazir_logo/vazir_mark.svg", "<svg"),
+            ("/vazir_logo/vazir_app_icon.svg", "<svg"),
+            ("/vazir_logo/vazir_banner.svg", "<svg"),
+            ("/vazir_logo/vazir_cli_logo_animated.svg", "<svg"),
+        ):
+            st, body = _http_get(f"{base}{asset}", headers=hdr)
+            assert st == 200, asset
+            assert marker in body
+
+        req_ico = urllib.request.Request(f"{base}/vazir_logo/favicon.ico", headers=hdr, method="GET")
+        with urllib.request.urlopen(req_ico, timeout=5) as resp_ico:
+            assert resp_ico.status == 200
+            assert "icon" in (resp_ico.headers.get("Content-Type") or "").lower()
+
+        st_root, body_root = _http_get(url)
+        assert st_root == 200 and "chat-feed" in body_root
+
+        # 4. Основные REST эндпоинты
+        st_sess, body_sess = _http_get(f"{base}/api/sessions", headers=hdr)
+        assert st_sess == 200 and json.loads(body_sess)["ok"] is True
+
+        st_set, body_set = _http_get(f"{base}/api/settings", headers=hdr)
+        assert st_set == 200 and json.loads(body_set)["settings"]["access_level"] == "repo"
+
+        st_mod, body_mod = _http_get(f"{base}/api/models", headers=hdr)
+        assert st_mod == 200 and json.loads(body_mod)["ok"] is True
+
+        st_file, body_file = _http_get(f"{base}/api/file?path=hello.py", headers=hdr)
+        assert st_file == 200 and "print('hi')" in json.loads(body_file)["content"]
+
+        st_post_set, data_post_set = _http_post(
+            f"{base}/api/settings",
+            {"access_level": "host-read", "plan_mode": True, "thinking_level": "low", "persist": False},
+            headers=hdr,
+        )
+        assert st_post_set == 200 and data_post_set["status"]["access_level"] == "host-read"
+        assert data_post_set["status"]["plan_mode"] is True
+        assert data_post_set["status"]["thinking_level"] == "low"
+
+        # 5. Fork сессии, /api/messages, export, /api/compact, /api/undo и busy-guard
+        app.state.messages.append(LLMMessage(role="user", content="первый шаг"))
+        app.state.messages.append(LLMMessage(role="assistant", content="ответ 1"))
+        st_msgs, body_msgs = _http_get(f"{base}/api/messages", headers=hdr)
+        assert st_msgs == 200 and len(json.loads(body_msgs)["messages"]) == 2
+
+        st_fork, data_fork = _http_post(f"{base}/api/sessions/fork", {"message_index": 1}, headers=hdr)
+        assert st_fork == 200 and data_fork["ok"] is True
+        assert data_fork["session"]["title"].startswith("Fork:")
+
+        st_exp, body_exp = _http_get(
+            f"{base}/api/sessions/{data_fork['session']['id']}/export?format=md",
+            headers=hdr,
+        )
+        assert st_exp == 200 and "первый шаг" in json.loads(body_exp)["content"]
+
+        st_cmp, data_cmp = _http_post(f"{base}/api/compact", {}, headers=hdr)
+        assert st_cmp == 200 and data_cmp["ok"] is True
+
+        st_undo, data_undo = _http_post(f"{base}/api/undo", {}, headers=hdr)
+        assert st_undo == 400 and data_undo["ok"] is False
+
+        # 6. Расширенные настройки, заметки, переименование сессии (PATCH) и git status
+        st_full, body_full = _http_get(f"{base}/api/settings/full", headers=hdr)
+        assert st_full == 200 and json.loads(body_full)["budget"]["max_steps"] >= 1
+
+        st_full_p, data_full_p = _http_post(
+            f"{base}/api/settings/full",
+            {"max_steps": 33, "custom_prompt": "Always verify", "persist": False},
+            headers=hdr,
+        )
+        assert st_full_p == 200 and data_full_p["ok"] is True
+        assert cfg.budget.max_steps == 33
+
+        st_note_p, data_note_p = _http_post(f"{base}/api/notes", {"note": "Web UI note"}, headers=hdr)
+        assert st_note_p == 200 and "Web UI note" in data_note_p["content"]
+
+        st_notes, body_notes = _http_get(f"{base}/api/notes", headers=hdr)
+        assert st_notes == 200 and "Web UI note" in json.loads(body_notes)["content"]
+
+        req_patch = urllib.request.Request(
+            f"{base}/api/sessions/{data_fork['session']['id']}",
+            data=json.dumps({"title": "Renamed Web Session"}).encode("utf-8"),
+            headers={"Content-Type": "application/json", **hdr},
+            method="PATCH",
+        )
+        with urllib.request.urlopen(req_patch, timeout=5) as resp_patch:
+            assert resp_patch.status == 200
+            assert json.loads(resp_patch.read().decode("utf-8"))["session"]["title"] == "Renamed Web Session"
+
+        app._busy = True
+        st_busy, _ = _http_post(f"{base}/api/sessions/new", {}, headers=hdr)
+        assert st_busy == 409
+        app._busy = False
+    finally:
+        app.close_streams()
+        app.restore_loop_hooks()
+        server.shutdown()
+        server.server_close()
+
+
+def test_prompt_cache_static_system_and_screenshot_cleanup(tmp_path: Path):
+    captured_calls: list[list[LLMMessage]] = []
+
+    class _SeqRouter(ModelRouter):
+        def __init__(self) -> None:
+            super().__init__([])
+            self._n = 0
+
+        def chat(self, messages, tools=None, **kw):
+            captured_calls.append([LLMMessage(role=m.role, content=m.content, images=list(m.images)) for m in messages])
+            self._n += 1
+            if self._n == 1:
+                return LLMResponse(
+                    model_name="m",
+                    provider="ollama",
+                    model="m",
+                    tool_calls=[ToolCall(id="t1", name="update_plan", arguments={"items": [{"text": "Шаг 1", "status": "in_progress"}, {"text": "Шаг 2", "status": "pending"}]})],
+                )
+            if self._n == 2:
+                return LLMResponse(
+                    model_name="m",
+                    provider="ollama",
+                    model="m",
+                    tool_calls=[ToolCall(id="t2", name="update_plan", arguments={"items": [{"text": "Шаг 1", "status": "done"}, {"text": "Шаг 2", "status": "in_progress"}]})],
+                )
+            return LLMResponse(model_name="m", provider="ollama", model="m", content="готово")
+
+    cfg = VazirConfig(models=[ModelConfig(name="m", provider="ollama", model="m")])
+    cfg.project.auto_context_map = False
+    cfg.project.auto_lsp_check = False
+    events: list[tuple[str, str]] = []
+    loop = AgentLoop(tmp_path, cfg, router=_SeqRouter(), on_event=lambda k, m: events.append((k, m)))
+    st = AgentState(messages=[
+        LLMMessage(role="system", content=loop._build_system_prompt()),
+        LLMMessage(role="user", content="[Скриншот экрана]", images=[{"mime_type": "image/png", "data": "QUJD"}]),
+    ])
+    ans, st = loop.run("сделай план", state=st)
+    assert ans == "готово"
+
+    # System prompt (messages[0]) должен оставаться статичным без [CURRENT PLAN].
+    assert "[CURRENT PLAN]" not in st.messages[0].content
+    assert "[CURRENT PLAN]" not in captured_calls[1][0].content
+    # Но модель всё равно получает [CURRENT PLAN] в хвосте запроса.
+    assert any("[CURRENT PLAN]" in m.content for m in captured_calls[1][1:])
+    # Base64 скриншот очищен после первого ответа модели.
+    assert all(not m.images for m in st.messages)
+    assert any("Скриншот экрана просмотрен на шаге" in m.content for m in st.messages)
+    # Второй update_plan должен быть компактной строкой.
+    plan_events = [m for k, m in events if k == "plan"]
+    assert len(plan_events) == 2
+    assert "\n" in plan_events[0]
+    assert plan_events[1].startswith("✓ План 1/2:")
+
+
+def test_ui_confirm_session_trust_taint_and_diff_truncation(monkeypatch):
+    ui = VazirUI(force_plain=True, enable_history=False)
+    ui.set_prompt_context(access_level="repo", untrusted_external=False)
+    answers = iter(["s"])
+    monkeypatch.setattr("builtins.input", lambda _: next(answers))
+    assert ui.confirm_command("echo test-session") is True
+    # Повторный вызов той же команды должен пройти без запроса input().
+    monkeypatch.setattr("builtins.input", lambda _: (_ for _ in ()).throw(AssertionError("should not prompt")))
+    assert ui.confirm_command("echo test-session") is True
+
+    # При активном TAINT опция [s] блокируется.
+    ui.set_prompt_context(access_level="repo", untrusted_external=True)
+    monkeypatch.setattr("builtins.input", lambda _: "s")
+    assert ui.confirm_command("echo test-session") is False
+
+    long_new_diff = "\n".join(
+        ["--- /dev/null", "+++ b/new_mod.py", "@@ -0,0 +1,40 @@"]
+        + [f"+line_{i}" for i in range(40)]
+    )
+    trunc = ui._truncate_new_file_diff(long_new_diff)
+    assert "... ещё 20 строк (см. /read new_mod.py)" in trunc
+
+
+def test_backlog_helpers_and_empty_dir(tmp_path: Path):
+    assert _slugify("Fix Login Bug #42!") == "fix-login-bug-42"
+    assert _list_tickets(tmp_path / "missing") == []
+    cfg = VazirConfig(models=[ModelConfig(name="m", provider="ollama", model="m")])
+    router = ModelRouter(cfg.models)
+    lsp = LSPManager(tmp_path)
+    loop = AgentLoop(tmp_path, cfg, router=router, lsp=lsp)
+    ui = VazirUI(force_plain=True, enable_history=False)
+    assert run_backlog(tmp_path, cfg, router, lsp, loop, ui) == 0

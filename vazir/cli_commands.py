@@ -56,6 +56,7 @@ from vazir.tools.fs import grep, read_file
 from vazir.tools.lsp import LSPManager
 from vazir.tools.mcp import import_external_mcp_configs
 from vazir.tools.runner import ExecutionRunner
+from vazir.tools.system import clipboard_write
 from vazir.ui import VazirUI
 
 try:
@@ -969,6 +970,93 @@ def handle_slash_command(
             show_session_history(ui, state, limit=max(1, int(arg)))
         else:
             show_session_history(ui, state, limit=12)
+    elif cmd == "/copy":
+        if state is None:
+            ui.show_warning("Нет активной сессии для копирования.")
+            return True
+        last_answer = next(
+            (m.content for m in reversed(state.messages) if m.role == "assistant" and m.content.strip()),
+            "",
+        )
+        if not last_answer:
+            ui.show_warning("В сессии пока нет ответа модели для копирования.")
+            return True
+        ok_c, msg_c = clipboard_write(last_answer)
+        (ui.show_info if ok_c else ui.show_warning)(msg_c)
+    elif cmd == "/tasks":
+        parts = arg.split(maxsplit=1) if arg else []
+        sub = parts[0].lower() if parts else ""
+        if sub == "stop":
+            if len(parts) < 2 or not parts[1].strip():
+                ui.show_warning("Использование: /tasks stop <id>")
+                return True
+            ok_t, msg_t = loop.bg_tasks.stop_task(parts[1].strip(), root, access_level=loop.access_level)
+            (ui.show_info if ok_t else ui.show_warning)(msg_t)
+        elif sub == "logs":
+            if len(parts) < 2 or not parts[1].strip():
+                ui.show_warning("Использование: /tasks logs <id>")
+                return True
+            ok_t, out_t = loop.bg_tasks.task_output(parts[1].strip())
+            (ui.show_info if ok_t else ui.show_warning)(out_t)
+        else:
+            tasks = loop.bg_tasks.list_tasks()
+            if not tasks:
+                ui.show_info("Активных фоновых задач нет.")
+            else:
+                rows = [
+                    [
+                        str(t["id"]),
+                        str(t["status"]),
+                        str(t["pid"]),
+                        f"{t['uptime_sec']:.1f}s",
+                        str(t["command"])[:60],
+                    ]
+                    for t in tasks
+                ]
+                render_table(
+                    ui,
+                    "Фоновые задачи (/tasks stop <id> · /tasks logs <id>)",
+                    [("ID", "bold cyan"), ("Статус", "green"), ("PID", "dim"), ("Время", "dim"), ("Команда", "")],
+                    rows,
+                )
+    elif cmd == "/untaint":
+        if state is None:
+            ui.show_warning("Нет активной сессии.")
+            return True
+        if not state.untrusted_external:
+            ui.show_info("Флаг [TAINT] не активен.")
+        else:
+            state.untrusted_external = False
+            ui.show_event("taint", "0")
+            ui.show_warning(
+                "Флаг [TAINT] сброшен вручную. Будьте осторожны: в контексте всё ещё могут быть данные из непроверенных внешних источников."
+            )
+    elif cmd == "/web":
+        port = 8765
+        if arg:
+            if not arg.isdigit() or not (1 <= int(arg) <= 65535):
+                ui.show_warning("Использование: /web [port]")
+                return True
+            port = int(arg)
+        from vazir.web import start_web_server
+
+        try:
+            _, url, _ = start_web_server(
+                root,
+                cfg,
+                router,
+                lsp,
+                loop,
+                state,
+                host="127.0.0.1",
+                port=port,
+                open_browser=True,
+                session_ref=session_ref,
+                daemon=True,
+            )
+            ui.show_info(f"Локальный Web UI запущен: {url}")
+        except OSError as exc:
+            ui.show_error(f"Не удалось запустить Web UI на порту {port}: {exc}")
     elif cmd == "/cost":
         steps_count = state.total_steps or len(state.steps) if state is not None else 0
         if state is None or (

@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>vazir — ✓ ready</title>
+  <link rel="icon" type="image/x-icon" href="vazir_logo/favicon.ico" />
+  <link rel="icon" type="image/png" sizes="16x16" href="vazir_logo/vazir_16.png" />
+  <link rel="icon" type="image/png" sizes="32x32" href="vazir_logo/vazir_32.png" />
+  <link rel="apple-touch-icon" sizes="256x256" href="vazir_logo/vazir_256.png" />
+  <link id="favicon" rel="icon" type="image/svg+xml" href="vazir_logo/vazir_app_icon.svg" />
+  <link rel="stylesheet" href="vazir_logo/animations/animations.css" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="drawer-backdrop hidden" id="drawer-backdrop"></div>
+  <div class="app-shell" id="app-shell">
+    <!-- include:partials/sidebar-left.html -->
+
+    <main class="chat-main">
+      <!-- include:partials/topbar.html -->
+
+      <section class="plan-bar hidden" id="plan-bar">
+        <div class="plan-top">
+          <div class="plan-header">План задачи</div>
+          <div class="plan-summary" id="plan-summary">0/0</div>
+        </div>
+        <div class="plan-track"><div class="plan-progress" id="plan-progress"></div></div>
+        <div class="plan-items" id="plan-items"></div>
+      </section>
+
+      <div class="feed-stage">
+        <section class="chat-feed" id="chat-feed"></section>
+        <button class="scroll-bottom-btn hidden" id="btn-scroll-bottom" title="Прокрутить вниз">
+          <svg class="ui-svg" width="14" height="14" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-arrow-down"/></svg>
+          <span>Вниз</span>
+        </button>
+      </div>
+
+      <template id="tpl-welcome-logo">
+        <!-- include:vazir_logo/animations/vazir_cli_logo_animated_transparent.svg -->
+      </template>
+
+      <!-- include:partials/composer.html -->
+    </main>
+
+    <!-- include:partials/sidebar-right.html -->
+  </div>
+
+  <!-- include:partials/modals.html -->
+
+  <script src="render.js"></script>
+  <script src="common.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

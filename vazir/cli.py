@@ -463,6 +463,8 @@ def run_interactive_tui(
             thinking_level=router.thinking_level,
             prompt_mode=state.prompt_mode or cfg.prompts.active_prompt,
             session_count=len(sess_mgr.list_sessions()),
+            access_level=loop.access_level,
+            untrusted_external=state.untrusted_external,
             root=root,
         )
 
@@ -498,6 +500,8 @@ def run_interactive_tui(
                 thinking_level=router.thinking_level,
                 prompt_mode=state.prompt_mode or cfg.prompts.active_prompt,
                 session_count=len(sess_mgr.list_sessions()),
+                access_level=loop.access_level,
+                untrusted_external=state.untrusted_external,
                 root=root,
             )
             try:
@@ -615,6 +619,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--resume", type=str, help="Возобновить сессию по ID или номеру")
     p.add_argument("--json", dest="json_output", action="store_true", help="Машиночитаемый JSON-вывод для одноразового запуска")
     p.add_argument("--ping", action="store_true", help="Проверить доступность моделей реальным запросом (для doctor)")
+    p.add_argument("--port", type=int, default=8765, help="Порт для vazir web (по умолчанию 8765)")
+    p.add_argument("--host", type=str, default="127.0.0.1", help="Хост для vazir web (по умолчанию 127.0.0.1)")
+    p.add_argument("--no-browser", action="store_true", help="Не открывать браузер автоматически для vazir web")
+    p.add_argument("--tickets-dir", type=str, default=".ai/tickets", help="Папка с тикетами для vazir backlog")
     p.add_argument("--plain", action="store_true", help="Отключить rich-оформление (чистый текст)")
     p.add_argument("--classic", action="store_true", help="Минималистичный inline CLI (режим по умолчанию)")
     return p
@@ -654,6 +662,72 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
 
     if task_text.lower() == "init":
         sys.exit(run_init(root, ui))
+
+    if task_text.lower() == "web":
+        from vazir.web import run_web_server
+
+        cfg = load_config(root, explicit_path=explicit)
+        if args.prompt_mode in PROMPT_MODES:
+            cfg.prompts.active_prompt = args.prompt_mode
+        if _should_discover_ollama(cfg, args.model):
+            ollama_cfg = next((m for m in cfg.models if m.provider == "ollama"), None)
+            merge_ollama_models(cfg, discover_ollama_models(ollama_cfg.base_url if ollama_cfg else None, timeout=0.4))
+        router = _init_router(cfg, ui, model=args.model, selection_mode=args.mode, allow_fallback=allow_fallback)
+        lsp = LSPManager(root)
+        loop = _create_loop(
+            root,
+            cfg,
+            router,
+            lsp,
+            ui,
+            auto_confirm=args.yes,
+            confirm_edits=confirm_edits,
+            plan_mode=args.plan,
+            access_level=access_level,
+            close_lsp_on_finish=False,
+        )
+        state = AgentState(
+            messages=[LLMMessage(role="system", content=loop._build_system_prompt())],
+            prompt_mode=cfg.prompts.active_prompt,
+        )
+        sys.exit(
+            run_web_server(
+                root,
+                cfg,
+                router,
+                lsp,
+                loop,
+                state,
+                host=args.host,
+                port=args.port,
+                open_browser=not args.no_browser,
+            )
+        )
+
+    if task_text.lower() == "backlog":
+        from vazir.backlog import run_backlog
+
+        cfg = load_config(root, explicit_path=explicit)
+        if args.prompt_mode in PROMPT_MODES:
+            cfg.prompts.active_prompt = args.prompt_mode
+        if _should_discover_ollama(cfg, args.model):
+            ollama_cfg = next((m for m in cfg.models if m.provider == "ollama"), None)
+            merge_ollama_models(cfg, discover_ollama_models(ollama_cfg.base_url if ollama_cfg else None, timeout=0.4))
+        router = _init_router(cfg, ui, model=args.model, selection_mode=args.mode, allow_fallback=allow_fallback)
+        lsp = LSPManager(root)
+        loop = _create_loop(
+            root,
+            cfg,
+            router,
+            lsp,
+            ui,
+            auto_confirm=args.yes,
+            confirm_edits=confirm_edits,
+            plan_mode=args.plan,
+            access_level=access_level,
+            close_lsp_on_finish=False,
+        )
+        sys.exit(run_backlog(root, cfg, router, lsp, loop, ui, tickets_dir=args.tickets_dir))
 
     piped_stdin = ""
     if not sys.stdin.isatty():

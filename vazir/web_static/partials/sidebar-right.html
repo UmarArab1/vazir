@@ -1,0 +1,90 @@
+<aside class="sidebar-right" id="sidebar-right">
+  <div class="panel-card">
+    <div class="panel-head-row">
+      <div class="panel-title panel-title-icon">
+        <svg class="ui-svg" width="14" height="14" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-gauge"/></svg>
+        <span>Контекст и бюджет</span>
+      </div>
+      <span class="panel-pill" id="steps-label">0 шагов</span>
+    </div>
+    <div class="metric-row">
+      <span id="ctx-label">ctx 0 / 120k</span>
+      <span id="cost-label">$0.0000</span>
+    </div>
+    <div class="progress-track">
+      <div class="progress-fill" id="ctx-progress"></div>
+    </div>
+    <div class="metric-sub" id="tokens-label">↑0 ↓0 tok</div>
+    <div class="panel-actions-row">
+      <button class="btn btn-ghost btn-sm" id="btn-compact" title="Сжать историю диалога (/compact)">
+        <svg class="ui-svg" width="13" height="13" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-compress"/></svg>
+        <span>Сжать</span>
+      </button>
+      <button class="btn btn-ghost btn-sm" id="btn-undo" title="Откатить последнюю задачу (/undo)">
+        <svg class="ui-svg" width="13" height="13" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-undo"/></svg>
+        <span>Откат</span>
+      </button>
+      <button class="btn btn-ghost btn-sm" id="btn-export-md" title="Экспорт в Markdown">
+        <svg class="ui-svg" width="13" height="13" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-download"/></svg>
+        <span>.md</span>
+      </button>
+    </div>
+  </div>
+
+  <div class="panel-card">
+    <div class="panel-title panel-title-icon">
+      <svg class="ui-svg" width="14" height="14" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-list-todo"/></svg>
+      <span>Запросы диалога</span>
+    </div>
+    <div class="list-stack" id="prompt-outline">
+      <div class="empty-hint">Пока нет запросов</div>
+    </div>
+  </div>
+
+  <div class="panel-card">
+    <div class="panel-head-row">
+      <div class="panel-title panel-title-icon">
+        <svg class="ui-svg" width="14" height="14" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-file-code"/></svg>
+        <span>Затронутые файлы</span>
+      </div>
+      <button class="btn btn-ghost btn-sm" id="btn-git-panel" title="Статус Git и коммит">
+        <svg class="ui-svg" width="13" height="13" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-git-branch"/></svg>
+        <span>Git</span>
+      </button>
+    </div>
+    <div class="list-stack" id="files-list">
+      <div class="empty-hint">Файлы пока не затрагивались</div>
+    </div>
+  </div>
+
+  <div class="panel-card">
+    <div class="panel-title panel-title-icon">
+      <svg class="ui-svg" width="14" height="14" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-search"/></svg>
+      <span>Файлы проекта</span>
+    </div>
+    <input id="repo-files-filter" class="input input-sm" type="search" placeholder="Фильтр файлов..." />
+    <div class="list-stack list-stack-files" id="repo-files-list">
+      <div class="empty-hint">Загрузка...</div>
+    </div>
+  </div>
+
+  <div class="panel-card">
+    <div class="panel-title panel-title-icon">
+      <svg class="ui-svg" width="14" height="14" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-terminal"/></svg>
+      <span>Фоновые задачи</span>
+    </div>
+    <div class="list-stack" id="tasks-list">
+      <div class="empty-hint">Нет активных процессов</div>
+    </div>
+  </div>
+
+  <div class="panel-card">
+    <div class="panel-title panel-title-icon">
+      <svg class="ui-svg" width="14" height="14" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-history"/></svg>
+      <span>Чекпоинты</span>
+    </div>
+    <div class="list-stack" id="checkpoints-list">
+      <div class="empty-hint">Чекпоинтов нет</div>
+    </div>
+  </div>
+</aside>

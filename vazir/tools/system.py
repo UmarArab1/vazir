@@ -148,6 +148,28 @@ class BackgroundTaskManager:
             log_system_action(root, "stop_task", f"{task.id}: {task.command}", access_level=access_level)
         return True, f"Задача {task.id} остановлена (exit={task.proc.returncode})."
 
+    def list_tasks(self) -> list[Dict[str, Any]]:
+        """Возвращает снимок активных и завершённых фоновых задач."""
+        with self._lock:
+            tasks = list(self._tasks.values())
+        now = time.monotonic()
+        items: list[Dict[str, Any]] = []
+        for task in tasks:
+            rc = task.proc.poll()
+            with task.lock:
+                tail = list(task.lines)[-10:]
+            items.append({
+                "id": task.id,
+                "command": task.command,
+                "pid": task.proc.pid,
+                "status": "running" if rc is None else f"exited ({rc})",
+                "running": rc is None,
+                "returncode": rc,
+                "uptime_sec": round(max(0.0, now - task.started_at), 1),
+                "tail": tail,
+            })
+        return items
+
     def stop_all(self) -> None:
         with self._lock:
             tasks = list(self._tasks.values())

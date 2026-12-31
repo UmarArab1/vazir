@@ -107,6 +107,10 @@ _REPL_COMMAND_ITEMS: Tuple[Tuple[str, str], ...] = (
     ("/mcp", "Статус, перезагрузка или импорт MCP-серверов"),
     ("/extensions", "Управление расширениями и пользовательскими командами"),
     ("/doctor", "Диагностика конфигов, ключей, Ollama и LSP"),
+    ("/copy", "Скопировать последний ответ модели в буфер обмена"),
+    ("/tasks", "Активные фоновые задачи (stop/logs)"),
+    ("/untaint", "Сбросить флаг недоверенного веб-контента [TAINT]"),
+    ("/web", "Запустить локальный Web UI и открыть в браузере"),
     ("/cost", "Статистика шагов, токенов и стоимости по моделям"),
     ("/clear", "Очистить историю диалога (/undo сохраняются)"),
     ("/config", "Пути к конфигурационным файлам"),
@@ -153,6 +157,7 @@ class VazirUI:
         self._on_shift_tab: Optional[Callable[[], None]] = None
         self._completer_matches: List[str] = []
         self._prompt_ctx: dict[str, Any] = {}
+        self._trusted_commands: set[str] = set()
         self._history_path = Path.home() / ".vazir_history"
         if enable_history:
             self._init_readline()
@@ -212,6 +217,8 @@ class VazirUI:
         thinking_level: str = "auto",
         prompt_mode: str = "default",
         session_count: int = 0,
+        access_level: str = "repo",
+        untrusted_external: bool = False,
         root: Optional[Path] = None,
     ) -> None:
         with self._lock:
@@ -232,6 +239,8 @@ class VazirUI:
                 "thinking_level": thinking_level,
                 "prompt_mode": prompt_mode,
                 "session_count": session_count,
+                "access_level": access_level,
+                "untrusted_external": untrusted_external,
             }
             if project_name:
                 self.set_terminal_title("ready", project_name=project_name, model_name=model_name)
@@ -506,11 +515,20 @@ class VazirUI:
                     mode_tag = "CONFIRM-EDITS"
                 else:
                     mode_tag = "NORMAL"
+                access_raw = str(ctx.get("access_level", "repo") or "repo").upper()
+                access_tag = f"[{access_raw}]"
                 if ui_ref.submit_key == "ctrl+enter":
                     keys_hint = "Ctrl+Enter/Alt+Enter — отправить · Enter — новая строка"
                 else:
                     keys_hint = "Enter — отправить · Alt+Enter / \\ — новая строка"
-                return f" [{mode_tag}] (Shift+Tab) · {keys_hint} · !cmd — shell "
+                frags: List[Tuple[str, str]] = [
+                    ("", f" [{mode_tag}] "),
+                    ("class:toolbar-access", f"{access_tag} "),
+                ]
+                if ctx.get("untrusted_external"):
+                    frags.append(("class:toolbar-taint", "[TAINT] "))
+                frags.append(("", f"(Shift+Tab) · {keys_hint} · !cmd — shell "))
+                return frags
 
             pt_style = Style.from_dict({
                 "completion-menu": "bg:default",
@@ -521,6 +539,8 @@ class VazirUI:
                 "scrollbar.background": "bg:default",
                 "scrollbar.button": "bg:#565f89",
                 "bottom-toolbar": "bg:default #6b7280",
+                "toolbar-access": "bg:default #7dcfff bold",
+                "toolbar-taint": "bg:default #f7768e bold",
             })
 
             self._pt_session = PromptSession(
@@ -529,7 +549,7 @@ class VazirUI:
                 complete_style=CompleteStyle.COLUMN,
                 complete_while_typing=True,
                 multiline=True,
-                reserve_space_for_menu=9,
+                reserve_space_for_menu=0,
                 bottom_toolbar=_bottom_toolbar,
                 key_bindings=kb,
                 style=pt_style,
@@ -610,10 +630,16 @@ class VazirUI:
 
                 p_label = "CLI+свой" if prompt_mode == "custom" else "CLI"
                 sess_label = f"{session_title[:24]} ({session_id[-6:]})" if session_id else f"новая · всего {session_count}"
+                access_level = str(ctx.get("access_level", "repo") or "repo").upper()
+                untrusted = bool(ctx.get("untrusted_external", False))
                 status = Text()
                 status.append("─ ", style="bright_black")
                 if plan_mode:
                     status.append("[PLAN] ", style="bold yellow")
+                access_style = "bold red" if access_level == "FULL-CONTROL" else ("bold yellow" if access_level == "HOST-READ" else "bold cyan")
+                status.append(f"[{access_level}] ", style=access_style)
+                if untrusted:
+                    status.append("[TAINT] ", style="bold red")
                 status.append(project_name, style="bold")
                 status.append(" · ", style="dim")
                 status.append(f"{model_name} ({selection_mode})", style="cyan")
@@ -642,6 +668,10 @@ class VazirUI:
         return line
 
     def confirm_command(self, cmd: str) -> bool:
+        cmd_key = cmd.strip()
+        tainted = bool(self._prompt_ctx.get("untrusted_external", False))
+        if not tainted and cmd_key in self._trusted_commands:
+            return True
         with self._lock:
             self.stop_thinking()
             self.end_thinking_stream()
@@ -654,21 +684,44 @@ class VazirUI:
                         Text(cmd, style="bold"),
                         title="⚠ Команда не входит в список доверенных",
                         title_align="left",
-                        border_style="yellow",
+                        border_style="red" if tainted else "yellow",
                         box=box.ROUNDED,
                         padding=(0, 1),
                     )
                 )
             else:
                 self.show_warning(f"Команда не входит в список доверенных: '{cmd}'")
+            if tainted:
+                self.show_warning(
+                    "Сессионное доверие отключено: обнаружен внешний непроверенный веб-контент"
+                )
+        prompt_rich = (
+            "[bold yellow]Разрешить запуск? \\[y] да / \\[n] нет: [/bold yellow]"
+            if tainted
+            else "[bold yellow]Разрешить запуск? \\[y] да / \\[n] нет / \\[s] всегда для этой команды в сессии: [/bold yellow]"
+        )
+        prompt_plain = (
+            "Разрешить запуск? [y] да / [n] нет: "
+            if tainted
+            else "Разрешить запуск? [y] да / [n] нет / [s] всегда для этой команды в сессии: "
+        )
         try:
             if self.console is not None:
-                choice = self.console.input("[bold yellow]Разрешить запуск на вашем ПК? \\[y/N]: [/bold yellow]")
+                choice = self.console.input(prompt_rich)
             else:
-                choice = input("Разрешить запуск на вашем ПК? [y/N]: ")
+                choice = input(prompt_plain)
         except (EOFError, KeyboardInterrupt):
             return False
-        return choice.strip().lower() in ("y", "yes", "д", "да")
+        val = choice.strip().lower()
+        if val in ("s", "session", "всегда"):
+            if tainted:
+                self.show_warning(
+                    "Сессионное доверие отключено: обнаружен внешний непроверенный веб-контент"
+                )
+                return False
+            self._trusted_commands.add(cmd_key)
+            return True
+        return val in ("y", "yes", "д", "да")
 
     def ask_user(self, question: str, options: List[str]) -> str:
         """Задаёт пользователю уточняющий вопрос с опциональным списком вариантов."""
@@ -923,14 +976,50 @@ class VazirUI:
             else:
                 print(f"✗ {text}")
 
+    @staticmethod
+    def _truncate_new_file_diff(diff_text: str) -> str:
+        lines = diff_text.splitlines()
+        if len(lines) <= 30:
+            return diff_text
+        is_new = any(ln.startswith("new file mode") or ln.strip() == "--- /dev/null" for ln in lines[:10])
+        target_file = ""
+        for ln in lines[:10]:
+            if ln.startswith("+++ "):
+                raw_p = ln[4:].strip()
+                if raw_p.startswith("b/"):
+                    raw_p = raw_p[2:]
+                if raw_p and raw_p != "/dev/null":
+                    target_file = raw_p
+                    break
+        if not is_new:
+            # Для compute_diff(old="", new=..., path) заголовок может быть '--- a/file' без единой '-' строки тела.
+            body_lines = [ln for ln in lines if not ln.startswith(("---", "+++", "@@", "diff ", "index "))]
+            is_new = bool(body_lines) and all(ln.startswith("+") for ln in body_lines)
+        if not is_new:
+            return diff_text
+        header: List[str] = []
+        body: List[str] = []
+        for ln in lines:
+            if not body and ln.startswith(("diff ", "index ", "new file mode", "---", "+++", "@@")):
+                header.append(ln)
+            else:
+                body.append(ln)
+        if len(body) <= 30:
+            return diff_text
+        remaining = len(body) - 20
+        hint_file = target_file or "<file>"
+        shown = header + body[:20] + [f"... ещё {remaining} строк (см. /read {hint_file})"]
+        return "\n".join(shown)
+
     def show_diff(self, diff_text: str) -> None:
         if not diff_text.strip():
             return
+        display_diff = self._truncate_new_file_diff(diff_text)
         with self._lock:
             self.stop_thinking()
             if self.console is not None:
                 syntax = Syntax(
-                    diff_text,
+                    display_diff,
                     "diff",
                     theme="monokai",
                     word_wrap=False,
@@ -947,7 +1036,7 @@ class VazirUI:
                     )
                 )
             else:
-                print(diff_text)
+                print(display_diff)
 
     def show_code(self, text: str, language: str = "text", title: str = "") -> None:
         with self._lock:
@@ -993,6 +1082,9 @@ class VazirUI:
             if kind == "stream_end":
                 self.end_stream()
                 return
+            if kind == "taint":
+                self._prompt_ctx["untrusted_external"] = (message.strip() not in ("0", "false", "off", ""))
+                return
 
             self.stop_thinking()
             self.end_thinking_stream()
@@ -1013,6 +1105,12 @@ class VazirUI:
                 self.invalidate_file_cache()
 
             if kind == "plan" and message.strip():
+                if "\n" not in message.strip():
+                    if self.console is not None:
+                        self.console.print(Text(f"  {message.strip()}", style="cyan"))
+                    else:
+                        print(f"  {message.strip()}")
+                    return
                 if self.console is not None:
                     self.console.print(
                         Panel(

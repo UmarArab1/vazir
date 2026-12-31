@@ -1,0 +1,98 @@
+<div class="modal-backdrop hidden" id="confirm-modal">
+  <div class="modal modal-card">
+    <div class="modal-title modal-title-icon">
+      <img class="confirm-pulse-icon" src="vazir_logo/animations/confirm-pulse.svg" alt="" width="20" height="20" />
+      <span id="confirm-title">Подтверждение действия</span>
+    </div>
+    <div class="modal-warn hidden" id="confirm-taint-warn">
+      <svg class="ui-svg" width="15" height="15" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-warning-triangle"/></svg>
+      <span>Сессионное доверие отключено: обнаружен внешний непроверенный веб-контент.</span>
+    </div>
+    <pre class="modal-code" id="confirm-detail"></pre>
+    <div class="modal-actions">
+      <button class="btn btn-ghost" id="btn-confirm-deny">Отклонить</button>
+      <button class="btn btn-primary" id="btn-confirm-allow">Разрешить</button>
+      <button class="btn btn-accent" id="btn-confirm-allow-all">Всегда в сессии</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal-backdrop hidden" id="palette-modal">
+  <div class="modal modal-card">
+    <div class="modal-title modal-title-icon">
+      <svg class="ui-svg" width="16" height="16" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-command"/></svg>
+      <span>Командная палитра (Ctrl+K)</span>
+    </div>
+    <input id="palette-input" class="input" type="text" placeholder="Поиск команды..." />
+    <div class="palette-list" id="palette-list"></div>
+  </div>
+</div>
+
+<div class="modal-backdrop hidden" id="viewer-modal">
+  <div class="modal modal-wide modal-card">
+    <div class="modal-head">
+      <div class="modal-title modal-title-icon">
+        <svg class="ui-svg" width="15" height="15" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-file-code"/></svg>
+        <span id="viewer-title">Просмотр</span>
+      </div>
+      <div class="modal-head-actions">
+        <div class="viewer-range-box hidden" id="viewer-range-box">
+          <input id="viewer-line-start" class="input input-sm input-num" type="number" min="1" placeholder="от" />
+          <input id="viewer-line-end" class="input input-sm input-num" type="number" min="1" placeholder="до" />
+          <button class="btn btn-ghost btn-sm" id="btn-viewer-mention" title="Добавить ссылку в чат">
+            <svg class="ui-svg" width="13" height="13" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-at-sign"/></svg>
+            <span>в чат</span>
+          </button>
+        </div>
+        <button class="btn btn-ghost btn-sm copy-btn" id="btn-viewer-copy">
+          <svg class="ui-svg" width="13" height="13" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-copy"/></svg>
+          <span>Копировать</span>
+        </button>
+        <button class="btn btn-ghost btn-sm" id="btn-viewer-close">
+          <svg class="ui-svg" width="14" height="14" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-close"/></svg>
+          <span>Закрыть</span>
+        </button>
+      </div>
+    </div>
+    <pre class="modal-code viewer-code" id="viewer-body"></pre>
+  </div>
+</div>
+
+<div class="modal-backdrop hidden" id="git-modal">
+  <div class="modal modal-wide modal-card">
+    <div class="modal-head">
+      <div class="modal-title modal-title-icon">
+        <svg class="ui-svg" width="15" height="15" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-git-branch"/></svg>
+        <span>Git: изменения и коммит</span>
+      </div>
+      <div class="modal-head-actions">
+        <button class="btn btn-ghost btn-sm" id="btn-git-refresh">
+          <svg class="ui-svg" width="13" height="13" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-refresh"/></svg>
+          <span>Обновить</span>
+        </button>
+        <button class="btn btn-ghost btn-sm" id="btn-git-close">
+          <svg class="ui-svg" width="14" height="14" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-close"/></svg>
+          <span>Закрыть</span>
+        </button>
+      </div>
+    </div>
+    <pre class="modal-code git-status-box" id="git-status-body"></pre>
+    <div class="git-commit-bar">
+      <button class="btn btn-ghost btn-sm" id="btn-git-stage-all">Stage All (git add -A)</button>
+      <button class="btn btn-ghost btn-sm" id="btn-git-gen-msg">
+        <svg class="ui-svg" width="13" height="13" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-sparkles"/></svg>
+        <span>Сгенерировать сообщение</span>
+      </button>
+    </div>
+    <div class="git-commit-row">
+      <input id="git-commit-msg" class="input" type="text" placeholder="feat: описание коммита..." />
+      <button class="btn btn-primary" id="btn-git-commit">
+        <svg class="ui-svg" width="14" height="14" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-git-commit"/></svg>
+        <span>Commit</span>
+      </button>
+    </div>
+    <pre class="modal-code viewer-code" id="git-diff-body"></pre>
+  </div>
+</div>
+
+<div class="toast-container" id="toast-container"></div>

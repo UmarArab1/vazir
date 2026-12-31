@@ -1,0 +1,83 @@
+<aside class="sidebar-left" id="sidebar-left">
+  <div class="brand">
+    <img class="brand-logo" src="vazir_logo/vazir_mark.svg" alt="vazir" width="26" height="26" />
+    <div class="brand-meta">
+      <div class="brand-title">vazir</div>
+      <div class="brand-sub" id="project-name">project</div>
+    </div>
+    <div class="brand-actions">
+      <button class="btn-icon" id="btn-theme" title="Переключить тему">
+        <svg class="ui-svg" width="16" height="16" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-theme-sun"/></svg>
+      </button>
+      <button class="btn-icon mobile-only" id="btn-close-left" title="Закрыть меню">
+        <svg class="ui-svg" width="16" height="16" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-close"/></svg>
+      </button>
+    </div>
+  </div>
+
+  <button class="btn full-width" id="btn-new-session">+ Новая сессия</button>
+
+  <div class="search-wrap">
+    <input id="session-search" class="input" type="search" placeholder="Поиск сессий..." />
+  </div>
+
+  <div class="sessions-section">
+    <div class="section-caption">Сессии <span class="caption-hint">(2× клик — имя)</span></div>
+    <div class="sessions-list" id="sessions-list"></div>
+  </div>
+
+  <div class="sidebar-controls">
+    <div class="control-group">
+      <label class="control-label" for="model-select">Модель</label>
+      <select id="model-select" class="select">
+        <option value="auto">auto (каскад)</option>
+      </select>
+    </div>
+
+    <div class="control-grid">
+      <div class="control-group">
+        <label class="control-label" for="access-select">Доступ</label>
+        <select id="access-select" class="select">
+          <option value="repo">REPO</option>
+          <option value="host-read">HOST-READ</option>
+          <option value="full-control">FULL</option>
+        </select>
+      </div>
+      <div class="control-group">
+        <label class="control-label" for="think-select">Мышление</label>
+        <select id="think-select" class="select">
+          <option value="auto">auto</option>
+          <option value="off">off</option>
+          <option value="low">low</option>
+          <option value="medium">medium</option>
+          <option value="high">high</option>
+        </select>
+      </div>
+    </div>
+
+    <div class="control-group">
+      <label class="control-label" for="mode-select">Режим выбора</label>
+      <select id="mode-select" class="select">
+        <option value="auto">auto</option>
+        <option value="primary">primary</option>
+        <option value="fast">fast</option>
+        <option value="manual">manual</option>
+      </select>
+    </div>
+
+    <div class="toggle-row">
+      <button class="btn btn-ghost btn-sm" id="btn-plan-toggle" title="Режим планирования (read-only)">PLAN: OFF</button>
+      <button class="btn btn-ghost btn-sm" id="btn-confirm-edits" title="Подтверждать правки файлов">EDITS: AUTO</button>
+    </div>
+    <div class="toggle-row">
+      <button class="btn btn-ghost btn-sm" id="btn-doctor-ping" title="Проверить доступность моделей">
+        <svg class="ui-svg" width="14" height="14" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-activity"/></svg>
+        <span>Doctor</span>
+      </button>
+      <a class="btn btn-ghost btn-sm nav-link-btn" id="link-settings" href="settings.html">
+        <svg class="ui-svg" width="14" height="14" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-settings"/></svg>
+        <span>Настройки</span>
+      </a>
+    </div>
+  </div>
+</aside>

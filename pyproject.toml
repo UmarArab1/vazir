@@ -50,7 +50,7 @@ vazir = "vazir.cli:main"
 include = ["vazir*"]
 
 [tool.setuptools.package-data]
-vazir = ["defaults/*.json", "defaults/*.md"]
+vazir = ["defaults/*.json", "defaults/*.md", "web_static/*", "web_static/vazir_logo/*"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

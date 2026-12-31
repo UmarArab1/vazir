@@ -1,0 +1,220 @@
+/* Клиент страницы настроек settings.html. */
+(function () {
+  "use strict";
+
+  const C = window.VazirCommon;
+  const R = window.VazirRender;
+  const el = (id) => document.getElementById(id);
+
+  let currentTheme = C.applyTheme(C.getTheme());
+
+  function fillSelect(selectEl, options, value) {
+    selectEl.innerHTML = options
+      .map((opt) => `<option value="${R.escapeHtml(opt.value)}">${R.escapeHtml(opt.label)}</option>`)
+      .join("");
+    if (value !== undefined && value !== null) selectEl.value = String(value);
+  }
+
+  function switchTab(tabName) {
+    document.querySelectorAll(".settings-tab").forEach((btn) => {
+      btn.classList.toggle("active", btn.getAttribute("data-tab") === tabName);
+    });
+    document.querySelectorAll(".settings-pane").forEach((pane) => {
+      pane.classList.toggle("active", pane.getAttribute("data-pane") === tabName);
+    });
+  }
+
+  function renderData(data) {
+    const r = data.routing || {};
+    const b = data.budget || {};
+    const p = data.project || {};
+    const pr = data.prompts || {};
+    const ui = data.ui || {};
+    const tools = data.tools || {};
+
+    const modelOpts = [{ value: "auto", label: "auto (каскад)" }].concat(
+      (data.models || []).map((m) => ({ value: m.name, label: `${m.name} (${m.provider})` }))
+    );
+    fillSelect(el("set-active-model"), modelOpts, r.active_model || "auto");
+    fillSelect(el("set-selection-mode"), (r.selection_modes || []).map((v) => ({ value: v, label: v })), r.selection_mode);
+    fillSelect(el("set-thinking-level"), (r.thinking_levels || []).map((v) => ({ value: v, label: v })), r.thinking_level);
+    el("set-cooldown-sec").value = Number(r.cooldown_sec || 0);
+    el("set-allow-fallback").checked = Boolean(r.allow_fallback);
+
+    const tbody = el("models-table-body");
+    tbody.innerHTML = (data.model_details || [])
+      .map(
+        (m) =>
+          `<tr>` +
+          `<td><strong>${R.escapeHtml(m.name)}</strong></td>` +
+          `<td>${R.escapeHtml(m.provider)}</td>` +
+          `<td class="mono-cell">${R.escapeHtml(m.model)}</td>` +
+          `<td>${R.escapeHtml(m.tier)}</td>` +
+          `<td>${m.context_window ? R.formatTokens(m.context_window) : "—"}</td>` +
+          `<td class="${m.has_key ? "ok-cell" : "err-cell"}">${m.has_key ? "✓ задан" : "✗ нет"}</td>` +
+          `<td>${m.cooldown_remaining ? `${m.cooldown_remaining}s` : "—"}</td>` +
+          `</tr>`
+      )
+      .join("");
+    el("models-missing-box").textContent = (data.missing || []).join(" · ");
+
+    fillSelect(el("set-access-level"), (p.access_levels || []).map((v) => ({ value: v, label: v.toUpperCase() })), p.access_level);
+    el("set-max-steps").value = Number(b.max_steps || 20);
+    el("set-max-cost").value = Number(b.max_cost_usd || 1.0);
+    el("set-warn-ratio").value = Number(b.budget_warn_ratio || 0.8);
+    el("set-max-ctx").value = Number(b.max_context_tokens || 120000);
+    el("set-max-tool-out").value = Number(b.max_tool_output_chars || 16000);
+    el("set-cmd-timeout").value = Number(p.command_timeout || 120);
+    el("set-plan-mode").checked = Boolean(p.plan_mode);
+    el("set-confirm-edits").checked = Boolean(p.confirm_edits);
+    el("set-auto-lsp").checked = Boolean(p.auto_lsp_check);
+    el("set-auto-map").checked = Boolean(p.auto_context_map);
+    el("set-notes-enabled").checked = Boolean(p.notes_enabled);
+    el("set-allow-local-net").checked = Boolean(p.allow_local_net);
+    el("set-verify-cmds").value = (p.verification_commands || []).join("\n");
+
+    fillSelect(el("set-active-prompt"), (pr.prompt_modes || []).map((v) => ({ value: v, label: v })), pr.active_prompt);
+    el("set-custom-prompt").value = pr.custom_prompt || "";
+    el("effective-prompt-preview").textContent = pr.effective_prompt || "";
+
+    el("set-web-submit").value = localStorage.getItem("vazir_submit_mode") || "ctrl+enter";
+    el("set-web-auto-expand-think").checked = localStorage.getItem("vazir_expand_think") === "1";
+    el("set-web-notifications").checked = localStorage.getItem("vazir_notify") === "1";
+    el("set-cli-submit").value = ui.submit_key || "enter";
+    el("set-notify-threshold").value = Number(ui.notify_threshold_sec || 15);
+    el("set-auto-save-model").checked = Boolean(ui.auto_save_model);
+    el("set-show-logo").checked = Boolean(ui.show_logo);
+
+    renderTools(tools);
+  }
+
+  function renderTools(tools) {
+    const mcpRows = tools.mcp || [];
+    el("mcp-table-body").innerHTML = mcpRows.length
+      ? mcpRows
+          .map((row) => `<tr>${row.map((c) => `<td>${R.escapeHtml(c)}</td>`).join("")}</tr>`)
+          .join("")
+      : `<tr><td colspan="5" class="empty-hint">MCP-серверы не настроены</td></tr>`;
+
+    const lspRows = tools.lsp || [];
+    el("lsp-list").innerHTML = lspRows.length
+      ? lspRows.map((x) => `<div class="stack-row"><span>${R.escapeHtml(x.lang)}</span><span class="session-meta">${R.escapeHtml(x.cmd)}</span></div>`).join("")
+      : `<div class="empty-hint">LSP-серверы не найдены</div>`;
+
+    const skillItems = [].concat(
+      (tools.skills || []).map((s) => ({ name: s.name, meta: `skill · ${s.source}` })),
+      (tools.commands || []).map((c) => ({ name: c.name, meta: `cmd · ${c.source}` }))
+    );
+    el("skills-list").innerHTML = skillItems.length
+      ? skillItems.map((x) => `<div class="stack-row"><span>${R.escapeHtml(x.name)}</span><span class="session-meta">${R.escapeHtml(x.meta)}</span></div>`).join("")
+      : `<div class="empty-hint">Навыки и команды не найдены</div>`;
+  }
+
+  async function loadAll() {
+    const [full, notes] = await Promise.all([C.api("/api/settings/full"), C.api("/api/notes")]);
+    renderData(full);
+    el("notes-editor").value = notes.content || "";
+  }
+
+  async function saveAll() {
+    localStorage.setItem("vazir_submit_mode", el("set-web-submit").value);
+    localStorage.setItem("vazir_expand_think", el("set-web-auto-expand-think").checked ? "1" : "0");
+    const wantsNotify = el("set-web-notifications").checked;
+    localStorage.setItem("vazir_notify", wantsNotify ? "1" : "0");
+    if (wantsNotify && "Notification" in window && Notification.permission === "default") {
+      Notification.requestPermission().catch(() => {});
+    }
+
+    const persist = el("chk-persist").checked;
+    const modelTarget = el("set-active-model").value;
+    await C.api("/api/models/select", { method: "POST", body: { model: modelTarget } });
+
+    const payload = {
+      persist,
+      selection_mode: el("set-selection-mode").value,
+      thinking_level: el("set-thinking-level").value,
+      cooldown_sec: Number(el("set-cooldown-sec").value || 0),
+      allow_fallback: el("set-allow-fallback").checked,
+      access_level: el("set-access-level").value,
+      max_steps: Number(el("set-max-steps").value || 20),
+      max_cost_usd: Number(el("set-max-cost").value || 1.0),
+      budget_warn_ratio: Number(el("set-warn-ratio").value || 0.8),
+      max_context_tokens: Number(el("set-max-ctx").value || 120000),
+      max_tool_output_chars: Number(el("set-max-tool-out").value || 16000),
+      command_timeout: Number(el("set-cmd-timeout").value || 120),
+      plan_mode: el("set-plan-mode").checked,
+      confirm_edits: el("set-confirm-edits").checked,
+      auto_lsp_check: el("set-auto-lsp").checked,
+      auto_context_map: el("set-auto-map").checked,
+      notes_enabled: el("set-notes-enabled").checked,
+      allow_local_net: el("set-allow-local-net").checked,
+      verification_commands: el("set-verify-cmds").value.split("\n").map((s) => s.trim()).filter(Boolean),
+      active_prompt: el("set-active-prompt").value,
+      custom_prompt: el("set-custom-prompt").value,
+      submit_key: el("set-cli-submit").value,
+      notify_threshold_sec: Number(el("set-notify-threshold").value || 15),
+      auto_save_model: el("set-auto-save-model").checked,
+      show_logo: el("set-show-logo").checked,
+    };
+    await C.api("/api/settings/full", { method: "POST", body: payload });
+    await loadAll();
+    C.toast(persist ? "Настройки применены и сохранены в конфиг" : "Настройки применены для сессии", "ok");
+  }
+
+  function bind() {
+    C.bindNavTokenLinks();
+    el("btn-theme").addEventListener("click", () => {
+      currentTheme = C.applyTheme(currentTheme === "dark" ? "light" : "dark");
+    });
+    document.querySelectorAll(".settings-tab").forEach((btn) => {
+      btn.addEventListener("click", () => switchTab(btn.getAttribute("data-tab")));
+    });
+    el("btn-save-settings").addEventListener("click", () => {
+      saveAll().catch((err) => C.toast(err.message, "err"));
+    });
+    el("btn-discover-ollama").addEventListener("click", async () => {
+      try {
+        const r = await C.api("/api/models/discover", {
+          method: "POST",
+          body: { persist: el("chk-persist").checked },
+        });
+        await loadAll();
+        C.toast(`Ollama: найдено ${r.discovered.length}, добавлено ${r.added}`, "ok");
+      } catch (err) {
+        C.toast(err.message, "err");
+      }
+    });
+    el("btn-save-notes").addEventListener("click", async () => {
+      try {
+        await C.api("/api/notes", { method: "POST", body: { content: el("notes-editor").value } });
+        await loadAll();
+        C.toast("Заметки .ai/NOTES.md сохранены", "ok");
+      } catch (err) {
+        C.toast(err.message, "err");
+      }
+    });
+    el("btn-reload-mcp").addEventListener("click", async () => {
+      try {
+        const r = await C.api("/api/mcp/reload", { method: "POST", body: {} });
+        await loadAll();
+        C.toast(`Обновлено: навыков ${r.skills_count}, команд ${r.commands_count}`, "ok");
+      } catch (err) {
+        C.toast(err.message, "err");
+      }
+    });
+    el("btn-run-doctor").addEventListener("click", async () => {
+      el("doctor-output").textContent = "Выполняется диагностика...";
+      try {
+        const r = await C.api("/api/doctor/ping", { method: "POST", body: {} });
+        el("doctor-output").textContent = (r.checks || [])
+          .map((c) => `[${c.status}] ${c.category}: ${c.message}`)
+          .join("\n");
+      } catch (err) {
+        el("doctor-output").textContent = err.message;
+      }
+    });
+  }
+
+  bind();
+  loadAll().catch((err) => C.toast(err.message, "err"));
+})();
