@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from vazir.agent.loop import AgentLoop, AgentState
+from vazir.agent.loop import AgentLoop
 from vazir.agent.router import LLMMessage, LLMResponse, ModelRouter, ToolCall
 from vazir.cli import _handle_slash_command, resolve_custom_command
 from vazir.context.extensions import (

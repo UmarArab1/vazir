@@ -79,9 +79,10 @@ class TaskCancelled(RuntimeError):
 class _ProviderHTTPError(RuntimeError):
     """Внутренняя HTTP-ошибка провайдера с разделением на retry и fallback."""
 
-    def __init__(self, status_code: int, message: str) -> None:
+    def __init__(self, status_code: int, message: str, *, retry_after: Optional[float] = None) -> None:
         super().__init__(message)
         self.status_code = status_code
+        self.retry_after = retry_after
         self.retriable = status_code in (429, 500, 502, 503, 504, 529)
         self.allow_fallback = status_code in (
             400, 401, 402, 403, 404, 408, 413, 422, 429, 500, 502, 503, 504, 529
@@ -107,6 +108,7 @@ class LLMMessage:
     tool_calls: List[ToolCall] = field(default_factory=list)
     tool_call_id: Optional[str] = None
     name: Optional[str] = None
+    images: List[Dict[str, str]] = field(default_factory=list)
 
 
 @dataclass
@@ -169,14 +171,18 @@ class ModelRouter:
         if self.cooldown_sec > 0:
             self._cooldowns[model_name] = time.monotonic() + self.cooldown_sec
 
-    def is_cooled_down(self, model_name: str) -> bool:
+    def cooldown_remaining(self, model_name: str) -> int:
         until = self._cooldowns.get(model_name)
         if until is None:
-            return False
-        if time.monotonic() >= until:
+            return 0
+        rem = until - time.monotonic()
+        if rem <= 0:
             self._cooldowns.pop(model_name, None)
-            return False
-        return True
+            return 0
+        return max(1, int(rem))
+
+    def is_cooled_down(self, model_name: str) -> bool:
+        return self.cooldown_remaining(model_name) > 0
 
     def set_thinking_level(self, level: str) -> Tuple[bool, str]:
         norm = level.strip().lower()
@@ -393,8 +399,11 @@ class ModelRouter:
                     missing_seen.add(tag)
                     missing_notes.append(tag)
                 continue
+            cd_sec = self.cooldown_remaining(cfg.name)
             if not has_key:
                 status = f"missing ${cfg.api_key_env}"
+            elif cd_sec > 0:
+                status = f"cooldown {cd_sec}s" + (" (active)" if is_active else "")
             elif is_active:
                 status = "● active"
             elif cfg.provider == "ollama" or not cfg.api_key_env:
@@ -431,6 +440,9 @@ class ModelRouter:
             tags = [state]
             if cfg.tier != "primary":
                 tags.append(f"tier:{cfg.tier}")
+            cd_sec = self.cooldown_remaining(cfg.name)
+            if cd_sec > 0:
+                tags.append(f"cooldown {cd_sec}s")
             if self.active_model == cfg.name or (
                 self.active_model is None and cfg.name == first_ready and cfg.name in ready_names
             ):
@@ -468,14 +480,21 @@ class ModelRouter:
             except TaskCancelled:
                 raise
             except urllib.error.HTTPError as e:
-                err = _ProviderHTTPError(e.code, f"HTTP {e.code} {e.reason}")
+                ra = self._parse_retry_after(e.headers.get("Retry-After") if e.headers else None)
+                err = _ProviderHTTPError(e.code, f"HTTP {e.code} {e.reason}", retry_after=ra)
                 if err.retriable and attempt < self.max_retries and can_retry():
-                    self._sleep_cancelable(self.retry_base_delay * (2 ** attempt), cancel_event)
+                    delay = self.retry_base_delay * (2 ** attempt)
+                    if err.retry_after is not None:
+                        delay = min(15.0, max(delay, err.retry_after))
+                    self._sleep_cancelable(delay, cancel_event)
                     continue
                 raise err from e
             except _ProviderHTTPError as e:
                 if e.retriable and attempt < self.max_retries and can_retry():
-                    self._sleep_cancelable(self.retry_base_delay * (2 ** attempt), cancel_event)
+                    delay = self.retry_base_delay * (2 ** attempt)
+                    if e.retry_after is not None:
+                        delay = min(15.0, max(delay, e.retry_after))
+                    self._sleep_cancelable(delay, cancel_event)
                     continue
                 raise
             except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError):
@@ -675,7 +694,17 @@ class ModelRouter:
         raise ValueError(f"Неизвестный провайдер: {cfg.provider}")
 
     @staticmethod
-    def _open_stream(url: str, payload: Dict[str, Any], headers: Dict[str, str], timeout: int):
+    def _parse_retry_after(raw: Optional[str]) -> Optional[float]:
+        if not raw:
+            return None
+        try:
+            val = float(raw.strip())
+            return min(15.0, max(0.0, val))
+        except ValueError:
+            return None
+
+    @classmethod
+    def _open_stream(cls, url: str, payload: Dict[str, Any], headers: Dict[str, str], timeout: int):
         req = urllib.request.Request(
             url,
             data=json.dumps(payload).encode('utf-8'),
@@ -691,7 +720,8 @@ class ModelRouter:
             except OSError:
                 pass
             detail = f": {body[:300]}" if body else ""
-            raise _ProviderHTTPError(e.code, f"HTTP {e.code} {e.reason}{detail}") from e
+            ra = cls._parse_retry_after(e.headers.get("Retry-After") if e.headers else None)
+            raise _ProviderHTTPError(e.code, f"HTTP {e.code} {e.reason}{detail}", retry_after=ra) from e
 
     @classmethod
     def _post_json(cls, url: str, payload: Dict[str, Any], headers: Dict[str, str], timeout: int) -> Dict[str, Any]:
@@ -787,6 +817,12 @@ class ModelRouter:
         out_tok = int(usage.get("completion_tokens", 0))
         cached = int((usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0))
         think_tok = int((usage.get("completion_tokens_details") or {}).get("reasoning_tokens", 0))
+        cost_usd = self._estimate_cost(cfg, in_tok, out_tok)
+        if cost_usd == 0.0 and usage.get("cost") is not None:
+            try:
+                cost_usd = max(0.0, float(usage["cost"]))
+            except (TypeError, ValueError):
+                pass
         thinking = str(choice.get("reasoning_content") or choice.get("reasoning") or "")
         return LLMResponse(
             model_name=cfg.name,
@@ -799,7 +835,7 @@ class ModelRouter:
             output_tokens=out_tok,
             cached_tokens=cached,
             thinking_tokens=think_tok,
-            cost_usd=self._estimate_cost(cfg, in_tok, out_tok),
+            cost_usd=cost_usd,
             raw=data,
         )
 
@@ -825,6 +861,7 @@ class ModelRouter:
         out_tok = 0
         cached = 0
         think_tok = 0
+        stream_cost: Optional[float] = None
         finish_reason = ""
 
         with self._open_stream(url, payload, headers, cfg.timeout) as resp:
@@ -846,6 +883,11 @@ class ModelRouter:
                     out_tok = int(chunk["usage"].get("completion_tokens", out_tok))
                     cached = int((chunk["usage"].get("prompt_tokens_details") or {}).get("cached_tokens", cached))
                     think_tok = int((chunk["usage"].get("completion_tokens_details") or {}).get("reasoning_tokens", think_tok))
+                    if chunk["usage"].get("cost") is not None:
+                        try:
+                            stream_cost = max(0.0, float(chunk["usage"]["cost"]))
+                        except (TypeError, ValueError):
+                            pass
                 choices = chunk.get("choices") or []
                 if not choices:
                     continue
@@ -895,6 +937,9 @@ class ModelRouter:
             )
             for _, entry in sorted(tc_acc.items())
         ]
+        cost_usd = self._estimate_cost(cfg, in_tok, out_tok)
+        if cost_usd == 0.0 and stream_cost is not None:
+            cost_usd = stream_cost
         return LLMResponse(
             model_name=cfg.name,
             provider=cfg.provider,
@@ -906,7 +951,7 @@ class ModelRouter:
             output_tokens=out_tok,
             cached_tokens=cached,
             thinking_tokens=think_tok,
-            cost_usd=self._estimate_cost(cfg, in_tok, out_tok),
+            cost_usd=cost_usd,
         )
 
     @staticmethod
@@ -964,7 +1009,23 @@ class ModelRouter:
                 elif m.content:
                     anthropic_msgs.append({"role": "assistant", "content": m.content})
             else:
-                if anthropic_msgs and anthropic_msgs[-1]["role"] == "user":
+                if m.images:
+                    if m.content:
+                        self._append_anthropic_user_block(anthropic_msgs, {"type": "text", "text": m.content})
+                    for img in m.images:
+                        if img.get("data"):
+                            self._append_anthropic_user_block(
+                                anthropic_msgs,
+                                {
+                                    "type": "image",
+                                    "source": {
+                                        "type": "base64",
+                                        "media_type": img.get("mime_type", "image/png"),
+                                        "data": img["data"],
+                                    },
+                                },
+                            )
+                elif anthropic_msgs and anthropic_msgs[-1]["role"] == "user":
                     self._append_anthropic_user_block(anthropic_msgs, {"type": "text", "text": m.content})
                 else:
                     anthropic_msgs.append({"role": "user", "content": m.content})
@@ -1254,10 +1315,21 @@ class ModelRouter:
                 if parts:
                     contents.append({"role": "model", "parts": parts})
             else:
+                user_parts: List[Dict[str, Any]] = []
+                if m.content or not m.images:
+                    user_parts.append({"text": m.content})
+                for img in m.images:
+                    if img.get("data"):
+                        user_parts.append({
+                            "inlineData": {
+                                "mimeType": img.get("mime_type", "image/png"),
+                                "data": img["data"],
+                            }
+                        })
                 if contents and contents[-1]["role"] == "user":
-                    contents[-1]["parts"].append({"text": m.content})
+                    contents[-1]["parts"].extend(user_parts)
                 else:
-                    contents.append({"role": "user", "parts": [{"text": m.content}]})
+                    contents.append({"role": "user", "parts": user_parts})
 
         gen_cfg: Dict[str, Any] = {
             "maxOutputTokens": cfg.max_tokens,
@@ -1374,6 +1446,7 @@ class ModelRouter:
 
         usage = data.get("usageMetadata") or {}
         in_tok = int(usage.get("promptTokenCount", 0))
+        cached_tok = int(usage.get("cachedContentTokenCount", 0))
         think_tok = int(usage.get("thoughtsTokenCount", 0))
         out_tok = int(usage.get("candidatesTokenCount", 0)) + think_tok
         return LLMResponse(
@@ -1385,6 +1458,7 @@ class ModelRouter:
             tool_calls=tcalls,
             input_tokens=in_tok,
             output_tokens=out_tok,
+            cached_tokens=cached_tok,
             thinking_tokens=think_tok,
             cost_usd=self._estimate_cost(cfg, in_tok, out_tok),
             raw=data,
@@ -1409,6 +1483,7 @@ class ModelRouter:
         tcalls: List[ToolCall] = []
         in_tok = 0
         out_tok = 0
+        cached_tok = 0
         think_tok = 0
         finish_reason = ""
 
@@ -1446,6 +1521,7 @@ class ModelRouter:
                 if isinstance(chunk.get("usageMetadata"), dict):
                     usage = chunk["usageMetadata"]
                     in_tok = int(usage.get("promptTokenCount", in_tok))
+                    cached_tok = int(usage.get("cachedContentTokenCount", 0)) or cached_tok
                     think_tok = int(usage.get("thoughtsTokenCount", 0)) or think_tok
                     out_tok = (
                         int(usage.get("candidatesTokenCount", 0))
@@ -1600,7 +1676,21 @@ class ModelRouter:
 
     @staticmethod
     def _to_openai_msg(m: LLMMessage) -> Dict[str, Any]:
-        payload: Dict[str, Any] = {"role": m.role, "content": m.content}
+        if m.images and m.role == "user":
+            parts: List[Dict[str, Any]] = []
+            if m.content:
+                parts.append({"type": "text", "text": m.content})
+            for img in m.images:
+                if img.get("data"):
+                    mime = img.get("mime_type", "image/png")
+                    parts.append({
+                        "type": "image_url",
+                        "image_url": {"url": f"data:{mime};base64,{img['data']}"},
+                    })
+            content_val: Any = parts
+        else:
+            content_val = m.content
+        payload: Dict[str, Any] = {"role": m.role, "content": content_val}
         if m.role == "tool" and m.tool_call_id:
             payload["tool_call_id"] = m.tool_call_id
         if m.name and m.role != "tool":
@@ -1622,6 +1712,10 @@ class ModelRouter:
     @staticmethod
     def _to_ollama_msg(m: LLMMessage) -> Dict[str, Any]:
         payload: Dict[str, Any] = {"role": m.role, "content": m.content}
+        if m.images:
+            imgs = [img.get("data", "") for img in m.images if img.get("data")]
+            if imgs:
+                payload["images"] = imgs
         if m.role == "tool" and m.name:
             payload["tool_name"] = m.name
         if m.tool_calls:

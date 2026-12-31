@@ -315,6 +315,19 @@ def _closest_snippet_hint(content: str, search: str, *, max_hits: int = 2) -> st
     return "\n".join(parts)
 
 
+def _match_line_numbers(text: str, needle: str, *, max_show: int = 10) -> str:
+    lines_no: List[int] = []
+    pos = 0
+    step = max(1, len(needle))
+    while len(lines_no) < max_show:
+        idx = text.find(needle, pos)
+        if idx == -1:
+            break
+        lines_no.append(text[:idx].count('\n') + 1)
+        pos = idx + step
+    return ", ".join(str(n) for n in lines_no)
+
+
 def _patch_in_memory(content: str, search: str, replace: str) -> Tuple[bool, str, str, int, int]:
     raw_search = search.replace('\r\n', '\n')
     raw_replace = replace.replace('\r\n', '\n')
@@ -323,7 +336,11 @@ def _patch_in_memory(content: str, search: str, replace: str) -> Tuple[bool, str
 
     raw_count = content.count(raw_search)
     if raw_count > 1:
-        return False, f"Блок search неоднозначен ({raw_count} точных совпадений). Добавьте контекста.", content, 0, 0
+        line_list = _match_line_numbers(content, raw_search)
+        return False, (
+            f"Блок search неоднозначен ({raw_count} точных совпадений на строках: {line_list}). "
+            "Добавьте контекста."
+        ), content, 0, 0
     if raw_count == 1:
         idx = content.index(raw_search)
         start_line = content[:idx].count('\n')
@@ -336,7 +353,11 @@ def _patch_in_memory(content: str, search: str, replace: str) -> Tuple[bool, str
 
     count = content.count(search)
     if count > 1:
-        return False, f"Блок search неоднозначен ({count} точных совпадений). Добавьте контекста.", content, 0, 0
+        line_list = _match_line_numbers(content, search)
+        return False, (
+            f"Блок search неоднозначен ({count} точных совпадений на строках: {line_list}). "
+            "Добавьте контекста."
+        ), content, 0, 0
     if count == 1:
         idx = content.index(search)
         start_line = content[:idx].count('\n')
@@ -352,7 +373,10 @@ def _patch_in_memory(content: str, search: str, replace: str) -> Tuple[bool, str
 
     hits = [i for i in range(len(lines) - n + 1) if stripped[i:i + n] == wanted]
     if len(hits) > 1:
-        return False, f"Неоднозначное совпадение: найдено {len(hits)} подходящих мест.", content, 0, 0
+        line_list = ", ".join(str(i + 1) for i in hits[:10])
+        return False, (
+            f"Неоднозначное совпадение: найдено {len(hits)} подходящих мест (строки: {line_list})."
+        ), content, 0, 0
     if not hits:
         hint = _closest_snippet_hint(content, search)
         base_msg = "Блок search не найден в файле. Возможно, реальный код отличается от предположений модели."

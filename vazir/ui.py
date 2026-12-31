@@ -82,9 +82,11 @@ _REPL_COMMAND_ITEMS: Tuple[Tuple[str, str], ...] = (
     ("/note", "Добавить заметку в .ai/NOTES.md"),
     ("/lsp", "Обнаруженные LSP-серверы"),
     ("/undo", "Откатить последнюю задачу агента или один файл"),
+    ("/retry", "Откатить последний ход и повторить запрос заново"),
     ("/restore", "Восстановить файл из чекпоинта"),
-    ("/checkpoints", "Список чекпоинтов для /rewind"),
+    ("/checkpoints", "Список чекпоинтов (или детали чекпоинта по ID)"),
     ("/rewind", "Откат последнего или указанного чекпоинта"),
+    ("/commit", "Сгенерировать сообщение по staged diff и сделать commit"),
     ("/exec", "Выполнить команду через ExecutionRunner (алиас: !cmd)"),
     ("/models", "Таблица доступных моделей и статус каскада"),
     ("/model", "Выбрать активную модель или вернуть каскад"),
@@ -99,6 +101,7 @@ _REPL_COMMAND_ITEMS: Tuple[Tuple[str, str], ...] = (
     ("/history", "Показать историю сообщений текущей сессии"),
     ("/new", "Создать новую сессию"),
     ("/confirm-edits", "Подтверждение каждой правки перед записью"),
+    ("/access", "Уровень доступа агента (repo/host-read/full-control)"),
     ("/settings", "Меню настроек CLI, ввода, бюджета и моделей"),
     ("/skills", "Список обнаруженных навыков (SKILL.md)"),
     ("/mcp", "Статус, перезагрузка или импорт MCP-серверов"),
@@ -280,6 +283,11 @@ class VazirUI:
             ),
             "/plan": (("on", "Включить read-only режим"), ("off", "Выключить режим планирования")),
             "/confirm-edits": (("on", "Спрашивать перед каждой правкой"), ("off", "Применять правки без запроса")),
+            "/access": (
+                ("repo", "Только каталог проекта (по умолчанию)"),
+                ("host-read", "Чтение файлов ОС, службы status, скриншоты"),
+                ("full-control", "Полный контроль процессов, служб и GUI"),
+            ),
             "/fallback": (("on", "Разрешить переход на резервные модели"), ("off", "Только выбранная модель")),
             "/mcp": (("import", "Импорт из Claude/Gemini/Codex"), ("reload", "Перезагрузить MCP-серверы")),
             "/extensions": (("add", "Установить расширение"), ("remove", "Удалить расширение"), ("reload", "Перезагрузить")),
@@ -287,6 +295,25 @@ class VazirUI:
             "/history": (("all", "Показать всю историю"), ("10", "Последние 10 сообщений"), ("20", "Последние 20 сообщений")),
             "/prompt": (("default", "Базовый CLI промпт"), ("custom", "Базовый CLI + свой поверх"), ("show", "Показать текущий")),
             "/doctor": (("--ping", "Проверить ответ каждой модели"),),
+            "/settings": (
+                ("submit_key", "Клавиша отправки (enter | ctrl+enter)"),
+                ("auto_save_model", "Автосохранение выбранной модели (on/off)"),
+                ("terminal_title", "Статус в заголовке терминала (on/off)"),
+                ("notify_on_complete", "Звуковой сигнал после долгой задачи (on/off)"),
+                ("notify_threshold_sec", "Порог долгой задачи в секундах"),
+                ("allow_fallback", "Резервные модели каскада (on/off)"),
+                ("selection_mode", "Режим моделей (auto|primary|fast|manual)"),
+                ("thinking_level", "Глубина рассуждений (auto|off|low|medium|high)"),
+                ("cooldown_sec", "Cooldown модели после 429/503 (сек)"),
+                ("max_steps", "Максимум шагов на задачу"),
+                ("max_cost_usd", "Лимит стоимости сессии (USD)"),
+                ("budget_warn_ratio", "Порог предупреждения о бюджете"),
+                ("auto_context_map", "Автокарта проекта (on/off)"),
+                ("auto_lsp_check", "LSP-проверка после правок (on/off)"),
+                ("confirm_edits", "Подтверждать каждую правку (on/off)"),
+                ("notes_enabled", "Подключать .ai/NOTES.md (on/off)"),
+                ("active_prompt", "Системный промпт (default|custom)"),
+            ),
         }
         if cmd_low in static_choices:
             return [
@@ -335,6 +362,13 @@ class VazirUI:
             ]
             return (starts + contains)[:30]
         return []
+
+    def _should_submit_on_enter(self, text: str) -> bool:
+        """При ctrl+enter обычные команды (/... и !...) всё равно отправляются по Enter."""
+        if self.submit_key != "ctrl+enter":
+            return True
+        stripped = text.lstrip()
+        return stripped.startswith(("/", "!")) and "\n" not in stripped
 
     def _complete_token(self, text: str) -> List[str]:
         return [insert.rstrip() for insert, _, _ in self._complete_items(text)]
@@ -392,13 +426,14 @@ class VazirUI:
                 st = buf.complete_state
                 if st is not None and st.current_completion is not None:
                     buf.apply_completion(st.current_completion)
-                elif ui_ref.submit_key == "ctrl+enter":
-                    buf.insert_text("\n")
-                elif buf.document.text_before_cursor.endswith("\\") and not buf.document.text_after_cursor:
-                    buf.delete_before_cursor(1)
-                    buf.insert_text("\n")
+                elif ui_ref._should_submit_on_enter(buf.text):
+                    if buf.document.text_before_cursor.endswith("\\") and not buf.document.text_after_cursor:
+                        buf.delete_before_cursor(1)
+                        buf.insert_text("\n")
+                    else:
+                        buf.validate_and_handle()
                 else:
-                    buf.validate_and_handle()
+                    buf.insert_text("\n")
 
             @kb.add("escape", "enter")
             def _(event) -> None:

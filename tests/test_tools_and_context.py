@@ -336,6 +336,12 @@ def test_new_tools_repo_rules_fuzzy_patch_replace_symbol_and_lsp_semantic(tmp_pa
     assert "Ближайшие похожие фрагменты" in msg_bad
     assert "calculate_total" in msg_bad
 
+    dup = tmp_path / "dup.py"
+    dup.write_text("x = 1\ny = 2\nx = 1\n", encoding="utf-8")
+    ok_dup, msg_dup = apply_patch(dup, "x = 1", "x = 9")
+    assert not ok_dup
+    assert "1, 3" in msg_dup
+
     # replace_symbol по имени функции и метода класса (с валидацией синтаксиса)
     mod = tmp_path / "svc.py"
     mod.write_text(

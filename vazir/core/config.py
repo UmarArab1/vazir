@@ -104,6 +104,7 @@ CONFIG_FILE_CANDIDATES: Tuple[str, ...] = (
 MODEL_SELECTION_MODES: Tuple[str, ...] = ("auto", "primary", "fast", "manual")
 PROMPT_MODES: Tuple[str, ...] = ("default", "custom")
 THINKING_LEVELS: Tuple[str, ...] = ("auto", "off", "low", "medium", "high")
+ACCESS_LEVELS: Tuple[str, ...] = ("repo", "host-read", "full-control")
 REPO_RULE_FILES: Tuple[str, ...] = tuple(_SECURITY_DEFAULTS.get("repo_rule_files") or ("VAZIR.md", "AGENTS.md"))
 COMPAT_RULE_FILES: Tuple[str, ...] = tuple(_SECURITY_DEFAULTS.get("compat_rule_files") or ("CLAUDE.md", "GEMINI.md"))
 
@@ -218,6 +219,10 @@ class ProjectConfig:
     safe_command_prefixes: Set[str] = field(default_factory=lambda: set(SAFE_COMMAND_PREFIXES))
     denied_command_patterns: Set[str] = field(default_factory=lambda: set(DENIED_COMMAND_PATTERNS))
     verification_commands: List[str] = field(default_factory=lambda: list(_CLI_PROJECT_DEFAULTS.get("verification_commands") or []))
+    access_level: str = "repo"  # "repo" | "host-read" | "full-control"
+    allow_local_net: bool = False
+    search_provider: str = "auto"  # "auto" | "duckduckgo" | "tavily" | "brave" | "searxng"
+    search_url: str = ""
     notes_enabled: bool = bool(_CLI_PROJECT_DEFAULTS.get("notes_enabled", True))
     auto_lsp_check: bool = bool(_CLI_PROJECT_DEFAULTS.get("auto_lsp_check", True))
     auto_context_map: bool = bool(_CLI_PROJECT_DEFAULTS.get("auto_context_map", True))
@@ -271,9 +276,9 @@ class HookRule:
 
 
 def _normalize_ollama_url(raw: Optional[str]) -> str:
-    base = (raw or "http://localhost:11434").strip().rstrip("/")
+    base = (raw or "http://127.0.0.1:11434").strip().rstrip("/")
     if not base:
-        return "http://localhost:11434"
+        return "http://127.0.0.1:11434"
     if not base.startswith(("http://", "https://")):
         base = f"http://{base}"
     return base
@@ -841,6 +846,23 @@ def _apply_cli_dict(cfg: VazirConfig, raw: Dict[str, Any], *, trusted: bool = Tr
             cfg.project.command_timeout = _safe_int(
                 p.get("command_timeout"), cfg.project.command_timeout, min_val=1
             )
+        if p.get("access_level") is not None:
+            al = str(p["access_level"]).strip().lower()
+            if al in ACCESS_LEVELS:
+                if trusted or al == "repo":
+                    cfg.project.access_level = al
+                else:
+                    cfg.warnings.append(
+                        "Игнорирован access_level из конфига проекта (требуется явное доверие или CLI-флаг)."
+                    )
+        if "allow_local_net" in p and p["allow_local_net"] is not None:
+            cfg.project.allow_local_net = bool(p["allow_local_net"])
+        if p.get("search_provider") is not None:
+            sp = str(p["search_provider"]).strip().lower()
+            if sp in ("auto", "duckduckgo", "tavily", "brave", "searxng"):
+                cfg.project.search_provider = sp
+        if p.get("search_url") is not None:
+            cfg.project.search_url = str(p["search_url"]).strip()
 
 
 _HOOK_EVENT_ALIASES: Dict[str, str] = {

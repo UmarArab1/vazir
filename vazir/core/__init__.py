@@ -15,6 +15,7 @@ from vazir.core.config import (
     MODEL_SELECTION_MODES,
     PLAN_SAFE_COMMANDS,
     PROJECT_CONFIG_DIR_NAME,
+    ACCESS_LEVELS,
     PROMPT_MODES,
     SAFE_COMMAND_PREFIXES,
     SECRET_EXTENSIONS,
@@ -36,7 +37,14 @@ from vazir.core.config import (
     user_config_dir,
 )
 from vazir.core.safety import SafetyManager
-from vazir.core.security import is_allowed, is_secret, resolve_inside
+from vazir.core.security import (
+    is_allowed,
+    is_host_sensitive,
+    is_secret,
+    log_system_action,
+    resolve_host_path,
+    resolve_inside,
+)
 from vazir.core.sessions import (
     SessionManager,
     SessionRecord,
@@ -61,6 +69,7 @@ __all__ = [
     "SECRET_EXTENSIONS",
     "SECRET_FILES_PATTERNS",
     "SHELL_META",
+    "ACCESS_LEVELS",
     "DEFAULT_CLI_SYSTEM_PROMPT",
     "MODEL_SELECTION_MODES",
     "PROJECT_CONFIG_DIR_NAME",
@@ -82,9 +91,12 @@ __all__ = [
     "ensure_user_configs",
     "format_doctor_report",
     "is_allowed",
+    "is_host_sensitive",
     "is_secret",
     "load_config",
+    "log_system_action",
     "merge_ollama_models",
+    "resolve_host_path",
     "resolve_inside",
     "run_doctor",
     "save_cli_config",

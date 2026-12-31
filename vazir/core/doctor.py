@@ -63,7 +63,7 @@ def run_doctor(
         suffix = f" (+{len(ollama_tags) - 5})" if len(ollama_tags) > 5 else ""
         checks.append(DoctorCheck("OK", "ollama", f"Доступна, моделей: {len(ollama_tags)} ({preview}{suffix})"))
     else:
-        checks.append(DoctorCheck("WARN", "ollama", f"Локальный сервер Ollama не запущен ({ollama_url or 'http://localhost:11434'})"))
+        checks.append(DoctorCheck("WARN", "ollama", f"Локальный сервер Ollama не запущен ({ollama_url or 'http://127.0.0.1:11434'})"))
 
     ready = router.available_models()
     if ready:
@@ -98,14 +98,14 @@ def run_doctor(
         from vazir.agent.router import LLMMessage
 
         ping_msgs = [LLMMessage(role="user", content="Reply with OK.")]
-        local_ollama = (ollama_url or "http://localhost:11434").rstrip("/")
+        local_ollama = (ollama_url or "http://127.0.0.1:11434").rstrip("/")
         ping_count = 0
         ping_ok = 0
         for m in ready:
             if (
                 m.provider == "ollama"
                 and not ollama_tags
-                and (m.base_url or "http://localhost:11434").rstrip("/") == local_ollama
+                and (m.base_url or "http://127.0.0.1:11434").rstrip("/") == local_ollama
             ):
                 checks.append(
                     DoctorCheck("WARN", "ping", f"{m.name} ({m.provider}: {m.model}): пропущен (локальная Ollama не запущена)")
@@ -121,7 +121,7 @@ def run_doctor(
                 checks.append(DoctorCheck("OK", "ping", f"{m.name} ({m.provider}: {m.model}): OK ({ms} мс)"))
             except Exception as e:
                 checks.append(
-                    DoctorCheck("WARN", "ping", f"{m.name} ({m.provider}: {m.model}): {router._format_error(m, e)}")
+                    DoctorCheck("WARN", "ping", f"{m.name} ({m.provider}: {m.model}): {router._format_error(probe_cfg, e)}")
                 )
         if ping_count > 0 and ping_ok == 0:
             checks.append(DoctorCheck("ERR", "ping", "Ни одна из проверенных моделей не ответила на тестовый запрос"))

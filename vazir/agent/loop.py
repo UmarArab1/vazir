@@ -42,7 +42,8 @@ from vazir.core.config import (
     VazirConfig,
 )
 from vazir.core.safety import SafetyManager
-from vazir.core.security import resolve_inside
+from vazir.core.security import resolve_host_path, resolve_inside
+from vazir.tools.desktop import key_type, mouse_click, screen_capture, ui_tree
 from vazir.tools.fs import (
     compute_diff,
     delete_file,
@@ -58,7 +59,28 @@ from vazir.tools.fs import (
 )
 from vazir.tools.lsp import LSPManager
 from vazir.tools.mcp import MCPManager
+from vazir.tools.net import (
+    download_file,
+    gh_issue,
+    http_request,
+    listening_ports,
+    port_probe,
+    ssh_exec,
+    web_fetch,
+    web_search,
+)
 from vazir.tools.runner import ExecutionRunner
+from vazir.tools.system import (
+    BackgroundTaskManager,
+    clipboard_read,
+    clipboard_write,
+    desktop_notify,
+    open_target,
+    process_kill,
+    process_list,
+    service_control,
+    system_info,
+)
 
 TOOL_SCHEMAS: List[Dict[str, Any]] = [
     {
@@ -424,13 +446,306 @@ TOOL_SCHEMAS: List[Dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "web_fetch",
+            "description": "Fetch a web page or JSON endpoint (HTML stripped to clean text, SSRF-protected).",
+            "parameters": {
+                "type": "object",
+                "properties": {"url": {"type": "string"}, "max_chars": {"type": "integer", "default": 24000}},
+                "required": ["url"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "web_search",
+            "description": "Search the web using configured search backend (DuckDuckGo/SearXNG/Tavily/Brave).",
+            "parameters": {
+                "type": "object",
+                "properties": {"query": {"type": "string"}, "limit": {"type": "integer", "default": 5}},
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "http_request",
+            "description": "Make an HTTP request (GET/POST/PUT/PATCH/DELETE) for API testing.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "method": {"type": "string", "default": "GET"},
+                    "url": {"type": "string"},
+                    "headers": {"type": "object"},
+                    "json_body": {},
+                    "body": {"type": "string"},
+                },
+                "required": ["url"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "port_probe",
+            "description": "Check DNS resolution, TCP port reachability, and optional TLS certificate info.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "host": {"type": "string"},
+                    "port": {"type": "integer"},
+                    "check_tls": {"type": "boolean", "default": False},
+                },
+                "required": ["host", "port"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "listening_ports",
+            "description": "List listening network ports and owning PIDs on this machine.",
+            "parameters": {"type": "object", "properties": {"filter": {"type": "string", "default": ""}}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "download_file",
+            "description": "Download a file from URL strictly into the project with optional SHA-256 verification.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string"},
+                    "path": {"type": "string"},
+                    "sha256": {"type": "string", "default": ""},
+                },
+                "required": ["url", "path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "gh_issue",
+            "description": "Read a GitHub issue or pull request using the `gh` CLI (read-only).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "number": {"type": "integer"},
+                    "kind": {"type": "string", "enum": ["issue", "pr"], "default": "issue"},
+                    "repo": {"type": "string", "default": ""},
+                },
+                "required": ["number"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "ssh_exec",
+            "description": "Run a shell command on an SSH host alias from ~/.ssh/config.",
+            "parameters": {
+                "type": "object",
+                "properties": {"host": {"type": "string"}, "command": {"type": "string"}},
+                "required": ["host", "command"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "system_info",
+            "description": "Inspect OS, CPU, RAM, disk, installed toolchains, and env var names (no values).",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "process_list",
+            "description": "List running OS processes (optional name filter).",
+            "parameters": {"type": "object", "properties": {"filter": {"type": "string", "default": ""}}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "process_kill",
+            "description": "Terminate a process by PID (requires full-control access level).",
+            "parameters": {
+                "type": "object",
+                "properties": {"pid": {"type": "integer"}},
+                "required": ["pid"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "service_control",
+            "description": "Check status or start/stop/restart an OS service.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "action": {"type": "string", "enum": ["status", "start", "stop", "restart"], "default": "status"},
+                },
+                "required": ["name"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "start_background",
+            "description": "Start a long-running background process (dev server, worker) and return task_id.",
+            "parameters": {
+                "type": "object",
+                "properties": {"command": {"type": "string"}},
+                "required": ["command"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "task_output",
+            "description": "Read status and recent output lines of a background task.",
+            "parameters": {
+                "type": "object",
+                "properties": {"task_id": {"type": "string"}, "tail": {"type": "integer", "default": 80}},
+                "required": ["task_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "stop_task",
+            "description": "Stop a running background task by task_id.",
+            "parameters": {
+                "type": "object",
+                "properties": {"task_id": {"type": "string"}},
+                "required": ["task_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "clipboard_read",
+            "description": "Read current text from the OS clipboard.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "clipboard_write",
+            "description": "Write text to the OS clipboard.",
+            "parameters": {
+                "type": "object",
+                "properties": {"text": {"type": "string"}},
+                "required": ["text"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "open_target",
+            "description": "Open a file, folder, or URL in the default OS application.",
+            "parameters": {
+                "type": "object",
+                "properties": {"target": {"type": "string"}},
+                "required": ["target"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "desktop_notify",
+            "description": "Show a native OS notification.",
+            "parameters": {
+                "type": "object",
+                "properties": {"title": {"type": "string"}, "message": {"type": "string"}},
+                "required": ["title", "message"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "screen_capture",
+            "description": "Capture a screenshot (requires host-read or full-control access).",
+            "parameters": {
+                "type": "object",
+                "properties": {"path": {"type": "string", "default": ""}},
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "ui_tree",
+            "description": "Inspect accessible UI elements of desktop windows (requires host-read/full-control).",
+            "parameters": {
+                "type": "object",
+                "properties": {"window_title": {"type": "string", "default": ""}},
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "mouse_click",
+            "description": "Click at screen coordinates (x, y) (requires full-control + fail-safe).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "x": {"type": "integer"},
+                    "y": {"type": "integer"},
+                    "button": {"type": "string", "enum": ["left", "right"], "default": "left"},
+                    "double": {"type": "boolean", "default": False},
+                },
+                "required": ["x", "y"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "key_type",
+            "description": "Type text or press hotkey combination (requires full-control + fail-safe).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "text": {"type": "string", "default": ""},
+                    "hotkey": {"type": "array", "items": {"type": "string"}},
+                },
+            },
+        },
+    },
 ]
 
-_WRITE_TOOLS = frozenset({"write_file", "apply_patch", "replace_symbol", "move_file", "delete_file"})
+_WRITE_TOOLS = frozenset({
+    "write_file", "apply_patch", "replace_symbol", "move_file", "delete_file",
+    "download_file", "clipboard_write", "start_background", "stop_task",
+    "process_kill", "ssh_exec", "open_target", "mouse_click", "key_type",
+})
+_HOST_READ_TOOLS = frozenset({"screen_capture", "ui_tree"})
+_FULL_CONTROL_TOOLS = frozenset({"process_kill", "mouse_click", "key_type"})
 _LSP_READ_TOOLS = frozenset({"get_symbols", "find_definition", "find_references", "check_file"})
 _PARALLEL_READ_TOOLS = frozenset({
     "read_file", "read_files", "get_skeleton", "grep", "find_files", "get_map",
-    "git_status", "git_diff", "git_log",
+    "git_status", "git_diff", "git_log", "system_info", "process_list",
+    "listening_ports", "port_probe",
 })
 _READ_ONLY_TOOLS = _PARALLEL_READ_TOOLS | _LSP_READ_TOOLS
 _PLAN_SAFE_COMMANDS = PLAN_SAFE_COMMANDS
@@ -451,6 +766,7 @@ class ToolResult:
     modified_path: Optional[str] = None
     lsp_summary: str = ""
     diff: str = ""
+    images: List[Dict[str, str]] = field(default_factory=list)
 
 
 @dataclass
@@ -478,6 +794,7 @@ class AgentState:
     thinking_level: str = ""
     plan_mode: bool = False
     plan_items: List[Dict[str, str]] = field(default_factory=list)
+    untrusted_external: bool = False
     total_cost_usd: float = 0.0
     total_input_tokens: int = 0
     total_output_tokens: int = 0
@@ -516,6 +833,7 @@ class AgentLoop:
         auto_confirm: bool = False,
         confirm_edits: Optional[bool] = None,
         plan_mode: bool = False,
+        access_level: Optional[str] = None,
         close_lsp_on_finish: bool = True,
         close_mcp_on_finish: Optional[bool] = None,
     ) -> None:
@@ -544,6 +862,8 @@ class AgentLoop:
         self.auto_confirm = auto_confirm
         self.confirm_edits = config.project.confirm_edits if confirm_edits is None else confirm_edits
         self.plan_mode = plan_mode
+        self.access_level = access_level or config.project.access_level
+        self.bg_tasks = BackgroundTaskManager()
         self.close_lsp_on_finish = close_lsp_on_finish
         self.close_mcp_on_finish = close_lsp_on_finish if close_mcp_on_finish is None else close_mcp_on_finish
         self._active_cancel_event: Optional[threading.Event] = None
@@ -684,6 +1004,12 @@ class AgentLoop:
             fn_name = (schema.get("function") or {}).get("name")
             if plan_mode and fn_name in _WRITE_TOOLS:
                 continue
+            if fn_name in _HOST_READ_TOOLS and self.access_level not in ("host-read", "full-control"):
+                continue
+            if fn_name in _FULL_CONTROL_TOOLS and self.access_level != "full-control":
+                continue
+            if fn_name == "service_control" and self.access_level not in ("host-read", "full-control"):
+                continue
             if fn_name == "ask_user" and self.ask_fn is None:
                 continue
             if fn_name == "load_skill" and not self.extensions.skills:
@@ -731,6 +1057,8 @@ class AgentLoop:
             notes = notes_block(self.root).strip()
             if notes:
                 parts.append(notes)
+        if self.access_level != "repo":
+            parts.append(f"[ACCESS LEVEL: {self.access_level}]")
         if self._is_plan_mode(state):
             parts.append(DEFAULT_PLAN_MODE_INSTRUCTIONS)
         if state is not None and state.plan_items:
@@ -1152,7 +1480,9 @@ class AgentLoop:
         name = call.name
         modified: Optional[str] = None
         diff_text = ""
+        images: List[Dict[str, str]] = []
         max_cp = self.config.project.max_checkpoints
+        eff_auto_confirm = self.auto_confirm and not (state is not None and state.untrusted_external)
 
         if self._is_plan_mode(state) and name in _WRITE_TOOLS:
             return ToolResult(
@@ -1202,11 +1532,29 @@ class AgentLoop:
                         ok=True,
                         output=f"[Файл {norm} (lines {start_line}-{end_line or 'EOF'}) не менялся со шага {cached_entry[0]}]",
                     )
-            ok, out = read_file(self.root, rel, start_line, end_line, max_lines=400)
-            if ok and state is not None and sig is not None:
-                with self._state_lock:
-                    state.read_cache[cache_key] = (step_idx, sig[0], sig[1])
-                    state.file_read_versions[norm] = sig
+            if target is None and self.access_level != "repo":
+                host_p = resolve_host_path(self.root, rel, access_level=self.access_level)
+                if host_p is not None and host_p.is_file():
+                    try:
+                        h_lines = read_source(host_p).split("\n")
+                        h_total = len(h_lines)
+                        s_ln = max(1, start_line)
+                        e_ln = h_total if end_line is None else min(h_total, end_line)
+                        if end_line is None and (e_ln - s_ln + 1) > 400:
+                            e_ln = s_ln + 399
+                        w = len(str(e_ln))
+                        numbered = [f"{i:>{w}} | {h_lines[i - 1]}" for i in range(s_ln, e_ln + 1)]
+                        ok, out = True, "\n".join([f"# {host_p} (lines {s_ln}-{e_ln} of {h_total})", *numbered])
+                    except (OSError, ValueError) as exc:
+                        ok, out = False, f"Не удалось прочитать {rel}: {exc}"
+                else:
+                    ok, out = False, f"Заблокировано или файл не найден (access={self.access_level}): {rel}"
+            else:
+                ok, out = read_file(self.root, rel, start_line, end_line, max_lines=400)
+                if ok and state is not None and sig is not None:
+                    with self._state_lock:
+                        state.read_cache[cache_key] = (step_idx, sig[0], sig[1])
+                        state.file_read_versions[norm] = sig
         elif name == "read_files":
             raw_files = args.get("files")
             if not isinstance(raw_files, list):
@@ -1498,7 +1846,7 @@ class AgentLoop:
                 timeout=self.config.project.command_timeout,
                 extra_prefixes=self.config.project.safe_command_prefixes,
                 denied_patterns=self.config.project.denied_command_patterns,
-                auto_confirm=self.auto_confirm,
+                auto_confirm=eff_auto_confirm,
                 confirm_fn=self.confirm_fn,
                 cancel_event=self._active_cancel_event,
             )
@@ -1543,6 +1891,188 @@ class AgentLoop:
                 ok, out = False, f"Навык '{req}' не найден. Доступные: {avail_names}"
             else:
                 ok, out = True, skill.load_body()
+        elif name == "web_fetch":
+            ok, out = web_fetch(
+                str(args.get("url", "")),
+                allow_local_net=self.config.project.allow_local_net,
+                max_chars=int(args.get("max_chars", 24000) or 24000),
+            )
+            if ok and state is not None:
+                with self._state_lock:
+                    state.untrusted_external = True
+        elif name == "web_search":
+            ok, out = web_search(
+                str(args.get("query", "")),
+                provider=self.config.project.search_provider,
+                limit=int(args.get("limit", 5) or 5),
+                search_url=self.config.project.search_url,
+            )
+            if ok and state is not None:
+                with self._state_lock:
+                    state.untrusted_external = True
+        elif name == "http_request":
+            ok, out, is_ext = http_request(
+                str(args.get("method", "GET")),
+                str(args.get("url", "")),
+                headers=args.get("headers") if isinstance(args.get("headers"), dict) else None,
+                json_body=args.get("json_body"),
+                body=str(args["body"]) if args.get("body") is not None else None,
+                allow_local_net=True,
+                auto_confirm=eff_auto_confirm,
+                confirm_fn=self.confirm_fn,
+            )
+            if ok and is_ext and state is not None:
+                with self._state_lock:
+                    state.untrusted_external = True
+        elif name == "port_probe":
+            try:
+                p_num = int(args.get("port", 0))
+            except (TypeError, ValueError):
+                ok, out = False, "Некорректный номер порта."
+            else:
+                ok, out = port_probe(str(args.get("host", "")), p_num, check_tls=bool(args.get("check_tls", False)))
+        elif name == "listening_ports":
+            ok, out = listening_ports(str(args.get("filter", "") or ""))
+        elif name == "download_file":
+            ok, out = download_file(
+                str(args.get("url", "")),
+                str(args.get("path", "")),
+                self.root,
+                expected_sha256=str(args.get("sha256", "") or ""),
+                allow_local_net=self.config.project.allow_local_net,
+                auto_confirm=eff_auto_confirm,
+                confirm_fn=self.confirm_fn,
+            )
+        elif name == "gh_issue":
+            try:
+                num = int(args.get("number", 0))
+            except (TypeError, ValueError):
+                ok, out = False, "Некорректный номер issue/PR."
+            else:
+                ok, out = gh_issue(
+                    num,
+                    kind=str(args.get("kind", "issue") or "issue"),
+                    repo=str(args.get("repo", "") or ""),
+                    root=self.root,
+                )
+                if ok and state is not None:
+                    with self._state_lock:
+                        state.untrusted_external = True
+        elif name == "ssh_exec":
+            ok, out = ssh_exec(
+                str(args.get("host", "")),
+                str(args.get("command", "")),
+                self.root,
+                denied_patterns=self.config.project.denied_command_patterns,
+                auto_confirm=eff_auto_confirm,
+                confirm_fn=self.confirm_fn,
+                access_level=self.access_level,
+            )
+        elif name == "system_info":
+            ok, out = system_info(self.root)
+        elif name == "process_list":
+            ok, out = process_list(str(args.get("filter", "") or ""))
+        elif name == "process_kill":
+            try:
+                pid = int(args.get("pid", -1))
+            except (TypeError, ValueError):
+                ok, out = False, "Некорректный PID."
+            else:
+                ok, out = process_kill(
+                    pid,
+                    self.root,
+                    access_level=self.access_level,
+                    auto_confirm=eff_auto_confirm,
+                    confirm_fn=self.confirm_fn,
+                )
+        elif name == "service_control":
+            svc_action = str(args.get("action", "status") or "status")
+            if self._is_plan_mode(state) and svc_action.strip().lower() != "status":
+                ok, out = False, "Режим /plan (read-only): изменение состояния служб отключено."
+            else:
+                ok, out = service_control(
+                    str(args.get("name", "")),
+                    svc_action,
+                    self.root,
+                    access_level=self.access_level,
+                    auto_confirm=eff_auto_confirm,
+                    confirm_fn=self.confirm_fn,
+                )
+        elif name == "start_background":
+            ok, out = self.bg_tasks.start_background(
+                str(args.get("command", "")),
+                self.root,
+                extra_prefixes=self.config.project.safe_command_prefixes,
+                denied_patterns=self.config.project.denied_command_patterns,
+                auto_confirm=eff_auto_confirm,
+                confirm_fn=self.confirm_fn,
+                access_level=self.access_level,
+            )
+        elif name == "task_output":
+            try:
+                tail = int(args.get("tail", 80) or 80)
+            except (TypeError, ValueError):
+                tail = 80
+            ok, out = self.bg_tasks.task_output(str(args.get("task_id", "")), tail=tail)
+        elif name == "stop_task":
+            ok, out = self.bg_tasks.stop_task(
+                str(args.get("task_id", "")),
+                self.root,
+                access_level=self.access_level,
+            )
+        elif name == "clipboard_read":
+            ok, out = clipboard_read()
+        elif name == "clipboard_write":
+            ok, out = clipboard_write(str(args.get("text", "")))
+        elif name == "open_target":
+            ok, out = open_target(
+                str(args.get("target", "")),
+                self.root,
+                access_level=self.access_level,
+                auto_confirm=eff_auto_confirm,
+                confirm_fn=self.confirm_fn,
+            )
+        elif name == "desktop_notify":
+            ok, out = desktop_notify(str(args.get("title", "vazir")), str(args.get("message", "")))
+        elif name == "screen_capture":
+            ok, out, b64 = screen_capture(
+                self.root,
+                save_path=str(args.get("path", "") or ""),
+                access_level=self.access_level,
+            )
+            if ok and b64:
+                images.append({"mime_type": "image/png", "data": b64})
+        elif name == "ui_tree":
+            ok, out = ui_tree(
+                str(args.get("window_title", "") or ""),
+                access_level=self.access_level,
+            )
+        elif name == "mouse_click":
+            try:
+                mx, my = int(args.get("x", 0)), int(args.get("y", 0))
+            except (TypeError, ValueError):
+                ok, out = False, "Некорректные координаты x/y."
+            else:
+                ok, out = mouse_click(
+                    mx,
+                    my,
+                    self.root,
+                    button=str(args.get("button", "left") or "left"),
+                    double=bool(args.get("double", False)),
+                    access_level=self.access_level,
+                    auto_confirm=eff_auto_confirm,
+                    confirm_fn=self.confirm_fn,
+                )
+        elif name == "key_type":
+            hk = args.get("hotkey")
+            ok, out = key_type(
+                str(args.get("text", "") or ""),
+                self.root,
+                hotkey=[str(k) for k in hk] if isinstance(hk, list) else None,
+                access_level=self.access_level,
+                auto_confirm=eff_auto_confirm,
+                confirm_fn=self.confirm_fn,
+            )
         elif self.mcp.has_tool(name):
             if self._is_plan_mode(state) and not self.mcp.is_read_only_tool(name):
                 ok, out = False, "Режим /plan (read-only): изменяющий MCP-инструмент отключён."
@@ -1550,7 +2080,7 @@ class AgentLoop:
                 ok, out = self.mcp.call_tool(
                     name,
                     args,
-                    auto_confirm=self.auto_confirm,
+                    auto_confirm=eff_auto_confirm,
                     confirm_fn=self.confirm_fn,
                 )
         else:
@@ -1599,6 +2129,7 @@ class AgentLoop:
             modified_path=modified,
             lsp_summary=lsp_summary,
             diff=diff_text,
+            images=images,
         )
 
     def run_verification(self) -> Tuple[bool, str]:
@@ -1887,6 +2418,12 @@ class AgentLoop:
                         name=tc.name,
                         content=tool_out,
                     ))
+                    if result.images:
+                        st.messages.append(LLMMessage(
+                            role="user",
+                            content="[Скриншот экрана из screen_capture]",
+                            images=list(result.images),
+                        ))
                     completed_tcs += 1
 
                 idx_tc = 0
@@ -2023,5 +2560,6 @@ class AgentLoop:
             if self.close_lsp_on_finish:
                 with self._lsp_lock:
                     self.lsp.close_all()
+                self.bg_tasks.stop_all()
             if self.close_mcp_on_finish:
                 self.mcp.close_all()
