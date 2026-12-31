@@ -31,7 +31,16 @@ from vazir.context.extensions import (
 )
 from vazir.context.notes import add_note, notes_block, repo_rules_block
 from vazir.context.skeleton import UniversalImportTracer, UniversalSkeletonExtractor
-from vazir.core.config import DEFAULT_CLI_SYSTEM_PROMPT, SHELL_META, HookRule, VazirConfig
+from vazir.core.config import (
+    DEFAULT_CLI_SYSTEM_PROMPT,
+    DEFAULT_LOOP_HINT,
+    DEFAULT_PLAN_MODE_INSTRUCTIONS,
+    DEFAULT_VERIFY_FAIL_PREFIX,
+    PLAN_SAFE_COMMANDS,
+    SHELL_META,
+    HookRule,
+    VazirConfig,
+)
 from vazir.core.safety import SafetyManager
 from vazir.core.security import resolve_inside
 from vazir.tools.fs import (
@@ -424,11 +433,8 @@ _PARALLEL_READ_TOOLS = frozenset({
     "git_status", "git_diff", "git_log",
 })
 _READ_ONLY_TOOLS = _PARALLEL_READ_TOOLS | _LSP_READ_TOOLS
-_PLAN_SAFE_COMMANDS = (
-    "git status", "git diff", "git log", "pytest", "python -m unittest",
-    "ruff", "black --check", "go vet", "flutter analyze", "tsc",
-)
-_VERIFY_FAIL_PREFIX = "Verification failed. Fix the issues:"
+_PLAN_SAFE_COMMANDS = PLAN_SAFE_COMMANDS
+_VERIFY_FAIL_PREFIX = DEFAULT_VERIFY_FAIL_PREFIX
 _MAX_VERIFY_RETRIES = 3
 _LOOP_WINDOW_SIZE = 8
 
@@ -475,10 +481,15 @@ class AgentState:
     total_cost_usd: float = 0.0
     total_input_tokens: int = 0
     total_output_tokens: int = 0
+    total_cached_tokens: int = 0
+    total_thinking_tokens: int = 0
+    cost_by_model: Dict[str, float] = field(default_factory=dict)
     total_steps: int = 0
     last_steps: int = 0
     last_input_tokens: int = 0
     last_output_tokens: int = 0
+    last_cached_tokens: int = 0
+    last_thinking_tokens: int = 0
     last_cost_usd: float = 0.0
     last_model: str = ""
 
@@ -510,7 +521,11 @@ class AgentLoop:
     ) -> None:
         self.root = root.resolve()
         self.config = config
-        self.router = router or ModelRouter(config.models, thinking_level=config.thinking_level)
+        self.router = router or ModelRouter(
+            config.models,
+            thinking_level=config.thinking_level,
+            cooldown_sec=config.cooldown_sec,
+        )
         self.lsp = lsp or LSPManager(self.root)
         self.trust_project_extensions = trust_project_extensions
         self.extensions = (
@@ -717,12 +732,7 @@ class AgentLoop:
             if notes:
                 parts.append(notes)
         if self._is_plan_mode(state):
-            parts.append(
-                "[PLAN MODE — READ ONLY]\n"
-                "File modifications (write_file, apply_patch, replace_symbol, move_file, delete_file) "
-                "and mutating shell commands are disabled. Inspect the repository thoroughly and produce "
-                "a clear, actionable plan without attempting edits."
-            )
+            parts.append(DEFAULT_PLAN_MODE_INSTRUCTIONS)
         if state is not None and state.plan_items:
             parts.append("[CURRENT PLAN]\n" + self._format_plan_items(state.plan_items))
         return "\n\n".join(parts)
@@ -1487,6 +1497,7 @@ class AgentLoop:
                 on_line=lambda line: self._emit("cmd_line", line),
                 timeout=self.config.project.command_timeout,
                 extra_prefixes=self.config.project.safe_command_prefixes,
+                denied_patterns=self.config.project.denied_command_patterns,
                 auto_confirm=self.auto_confirm,
                 confirm_fn=self.confirm_fn,
                 cancel_event=self._active_cancel_event,
@@ -1604,6 +1615,7 @@ class AgentLoop:
                 on_line=lambda line: self._emit("cmd_line", line),
                 timeout=self.config.project.command_timeout,
                 extra_prefixes=self.config.project.safe_command_prefixes,
+                denied_patterns=self.config.project.denied_command_patterns,
                 auto_confirm=self.auto_confirm,
                 confirm_fn=self.confirm_fn,
                 cancel_event=self._active_cancel_event,
@@ -1655,6 +1667,8 @@ class AgentLoop:
         start_cost = st.total_cost_usd
         start_in = st.total_input_tokens
         start_out = st.total_output_tokens
+        start_cached = st.total_cached_tokens
+        start_think = st.total_thinking_tokens
         task_steps = 0
         last_model = ""
         recent_sigs: List[Tuple[str, str, bool, str]] = []
@@ -1664,6 +1678,7 @@ class AgentLoop:
         last_verify_out = ""
         pending_tcs: List[ToolCall] = []
         completed_tcs = 0
+        warned_budget = False
         self._active_cancel_event = cancel_event
 
         try:
@@ -1715,6 +1730,28 @@ class AgentLoop:
                 st.total_cost_usd += resp.cost_usd
                 st.total_input_tokens += resp.input_tokens
                 st.total_output_tokens += resp.output_tokens
+                st.total_cached_tokens += resp.cached_tokens
+                think_tok = resp.thinking_tokens or (estimate_tokens(resp.thinking) if resp.thinking else 0)
+                st.total_thinking_tokens += think_tok
+                m_key = resp.model_name or resp.model or "unknown"
+                st.cost_by_model[m_key] = st.cost_by_model.get(m_key, 0.0) + resp.cost_usd
+                warn_ratio = self.config.budget.budget_warn_ratio
+                if (
+                    not warned_budget
+                    and 0.0 < warn_ratio < 1.0
+                    and self.config.budget.max_cost_usd > 0
+                    and self.config.budget.max_cost_usd * warn_ratio <= st.total_cost_usd < self.config.budget.max_cost_usd
+                ):
+                    warned_budget = True
+                    breakdown = ", ".join(
+                        f"{m}: ${c:.4f}" for m, c in sorted(st.cost_by_model.items(), key=lambda kv: -kv[1]) if c > 0
+                    )
+                    extra = f" [{breakdown}]" if breakdown else ""
+                    self._emit(
+                        "budget",
+                        f"Предупреждение: израсходовано ${st.total_cost_usd:.4f} "
+                        f"из ${self.config.budget.max_cost_usd:.2f} ({int(warn_ratio * 100)}%+){extra}.",
+                    )
 
                 st.messages.append(LLMMessage(
                     role="assistant",
@@ -1842,10 +1879,7 @@ class AgentLoop:
                             "повторяется без прогресса)."
                         )
                     elif max_repeats == 2 or fail_streak == 2:
-                        tool_out += (
-                            "\n\n[LOOP HINT] Повторный вызов инструмента не дал прогресса. "
-                            "Перечитай нужный участок файла через read_file вместо повторного патча или измени подход."
-                        )
+                        tool_out += DEFAULT_LOOP_HINT
 
                     st.messages.append(LLMMessage(
                         role="tool",
@@ -1982,6 +2016,8 @@ class AgentLoop:
             st.last_steps = task_steps
             st.last_input_tokens = st.total_input_tokens - start_in
             st.last_output_tokens = st.total_output_tokens - start_out
+            st.last_cached_tokens = st.total_cached_tokens - start_cached
+            st.last_thinking_tokens = st.total_thinking_tokens - start_think
             st.last_cost_usd = st.total_cost_usd - start_cost
             st.last_model = last_model
             if self.close_lsp_on_finish:

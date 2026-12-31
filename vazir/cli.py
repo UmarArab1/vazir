@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
+import time
 from pathlib import Path
 from typing import List, Optional, Sequence, Tuple
 
@@ -11,6 +13,7 @@ from vazir import __version__
 from vazir.agent.loop import AgentLoop, AgentState
 from vazir.agent.router import LLMMessage, ModelRouter, RouterError
 from vazir.context.mapper import (
+    GitDetector,
     build_changed_summary,
     collect_files,
     render_code_map,
@@ -27,21 +30,24 @@ from vazir.core.config import (
     ensure_user_configs,
     load_config,
     merge_ollama_models,
+    save_cli_config,
+    save_models_config,
+    save_prompts_config,
 )
 from vazir.core.doctor import format_doctor_report, run_doctor
 from vazir.core.safety import SafetyManager
-from vazir.core.sessions import SessionManager, SessionRecord
-from vazir.tools.fs import grep, read_file
-from vazir.tools.lsp import LSPManager
-from vazir.tools.mcp import import_external_mcp_configs
-from vazir.tools.runner import ExecutionRunner
-from vazir.tui import (
-    HAS_TEXTUAL,
-    VazirTextualApp,
+from vazir.core.security import resolve_inside
+from vazir.core.sessions import (
+    SessionManager,
+    SessionRecord,
     extract_user_prompt_text,
     session_to_state,
     state_to_session,
 )
+from vazir.tools.fs import grep, read_file
+from vazir.tools.lsp import LSPManager
+from vazir.tools.mcp import import_external_mcp_configs
+from vazir.tools.runner import ExecutionRunner
 from vazir.ui import VazirUI
 
 try:
@@ -62,6 +68,7 @@ _HELP_SECTIONS: List[Tuple[str, List[Tuple[str, str]]]] = [
             ("/map", "карта кодовых файлов"),
             ("/tree [depth]", "дерево всех файлов проекта"),
             ("/changed", "список изменённых файлов в git"),
+            ("/diff [path]", "цветной git diff рабочей копии"),
             ("/read <path> [s] [e]", "прочитать файл с номерами строк"),
             ("/grep <pattern>", "поиск по коду (regex)"),
             ("/notes", "показать .ai/NOTES.md"),
@@ -74,9 +81,9 @@ _HELP_SECTIONS: List[Tuple[str, List[Tuple[str, str]]]] = [
         [
             ("/plan [on|off]", "режим планирования (read-only без правок)"),
             ("/compact", "сжать историю диалога через fast-модель"),
-            ("/undo", "откатить изменения последней задачи агента"),
+            ("/undo [path]", "откатить изменения последней задачи или одного файла"),
             ("/checkpoints", "список чекпоинтов для /rewind"),
-            ("/rewind [id]", "откат последнего или указанного чекпоинта"),
+            ("/rewind [id] [path]", "откат последнего/указанного чекпоинта или файла"),
             ("/exec <cmd>", "выполнить команду через ExecutionRunner"),
         ],
     ),
@@ -101,7 +108,7 @@ _HELP_SECTIONS: List[Tuple[str, List[Tuple[str, str]]]] = [
             ("/mcp [import|reload]", "статус, импорт и перезагрузка MCP-серверов"),
             ("/extensions [add|remove|reload]", "расширения и пользовательские команды"),
             ("/confirm-edits [on|off]", "подтверждение каждой правки перед записью"),
-            ("/doctor", "диагностика конфигов, ключей, Ollama и LSP"),
+            ("/doctor [--ping]", "диагностика конфигов, ключей, Ollama, LSP и пинг моделей"),
             ("/cost", "статистика шагов, токенов и стоимости сессии"),
             ("/clear", "очистить историю диалога (/undo сохраняются)"),
             ("/config", "пути к раздельным конфигам"),
@@ -279,6 +286,266 @@ def resolve_custom_command(line: str, loop: AgentLoop) -> Optional[str]:
     return spec.render(arg.strip())
 
 
+def _parse_bool_arg(raw: str) -> Optional[bool]:
+    low = raw.strip().lower()
+    if low in ("on", "1", "true", "yes", "да"):
+        return True
+    if low in ("off", "0", "false", "no", "нет"):
+        return False
+    return None
+
+
+def _settings_rows(cfg: VazirConfig, router: ModelRouter, loop: AgentLoop) -> List[Tuple[str, str, str, str]]:
+    """Возвращает [(idx, key, value, description), ...] для меню /settings."""
+    return [
+        ("1", "submit_key", cfg.ui.submit_key, "Клавиша отправки (enter | ctrl+enter)"),
+        ("2", "auto_save_model", "on" if cfg.ui.auto_save_model else "off", "Автосохранение /model, /mode, /think, /fallback"),
+        ("3", "terminal_title", "on" if cfg.ui.terminal_title else "off", "Статус в заголовке окна терминала"),
+        ("4", "notify_on_complete", "on" if cfg.ui.notify_on_complete else "off", "Звуковой сигнал по завершении долгой задачи"),
+        ("5", "notify_threshold_sec", str(cfg.ui.notify_threshold_sec), "Порог долгой задачи для уведомления (сек)"),
+        ("6", "show_logo", "on" if cfg.ui.show_logo else "off", "Показывать логотип при старте REPL"),
+        ("7", "allow_fallback", "on" if router.allow_fallback else "off", "Переключение на резервные модели каскада"),
+        ("8", "selection_mode", router.selection_mode, "Режим выбора моделей (auto|primary|fast|manual)"),
+        ("9", "thinking_level", router.thinking_level, "Глубина рассуждений (auto|off|low|medium|high)"),
+        ("10", "cooldown_sec", str(cfg.cooldown_sec), "Cooldown модели после 429/503 (сек)"),
+        ("11", "max_steps", str(cfg.budget.max_steps), "Максимум шагов агента на задачу"),
+        ("12", "max_cost_usd", f"{cfg.budget.max_cost_usd:.2f}", "Лимит бюджета на сессию (USD)"),
+        ("13", "budget_warn_ratio", f"{cfg.budget.budget_warn_ratio:.2f}", "Порог предупреждения о бюджете (0.0-1.0)"),
+        ("14", "auto_context_map", "on" if cfg.project.auto_context_map else "off", "Автоподстановка карты проекта в первый запрос"),
+        ("15", "auto_lsp_check", "on" if cfg.project.auto_lsp_check else "off", "Автопроверка изменённых файлов через LSP"),
+        ("16", "confirm_edits", "on" if loop.confirm_edits else "off", "Подтверждение каждой правки перед записью"),
+        ("17", "notes_enabled", "on" if cfg.project.notes_enabled else "off", "Подключать заметки .ai/NOTES.md"),
+        ("18", "active_prompt", cfg.prompts.active_prompt, "Режим системного промпта (default | custom)"),
+    ]
+
+
+def _apply_setting(
+    key: str,
+    val: str,
+    cfg: VazirConfig,
+    router: ModelRouter,
+    loop: AgentLoop,
+    state: Optional[AgentState],
+    ui: VazirUI,
+    *,
+    persist: bool = False,
+) -> Tuple[bool, str]:
+    k = key.strip().lower()
+    v = val.strip()
+    target_file = "cli"
+    if k == "submit_key":
+        low = v.lower()
+        if low not in ("enter", "ctrl+enter"):
+            return False, "Допустимые значения submit_key: enter, ctrl+enter"
+        cfg.ui.submit_key = low
+        ui.configure(cfg.ui)
+    elif k in ("auto_save_model", "terminal_title", "notify_on_complete", "show_logo"):
+        b = _parse_bool_arg(v)
+        if b is None:
+            return False, f"Ожидается on/off для {k}"
+        setattr(cfg.ui, k, b)
+        ui.configure(cfg.ui)
+    elif k in ("notify_threshold_sec", "max_steps", "cooldown_sec"):
+        try:
+            num = int(v)
+        except ValueError:
+            return False, f"Ожидается целое число для {k}"
+        if k == "notify_threshold_sec":
+            cfg.ui.notify_threshold_sec = max(0, num)
+            ui.configure(cfg.ui)
+        elif k == "max_steps":
+            cfg.budget.max_steps = max(1, num)
+        else:
+            cfg.cooldown_sec = max(0, num)
+            router.cooldown_sec = cfg.cooldown_sec
+            target_file = "models"
+    elif k in ("max_cost_usd", "budget_warn_ratio"):
+        try:
+            fnum = float(v)
+        except ValueError:
+            return False, f"Ожидается число для {k}"
+        if k == "max_cost_usd":
+            cfg.budget.max_cost_usd = max(0.0, fnum)
+        else:
+            cfg.budget.budget_warn_ratio = max(0.0, min(1.0, fnum))
+    elif k == "allow_fallback":
+        b = _parse_bool_arg(v)
+        if b is None:
+            return False, "Ожидается on/off для allow_fallback"
+        router.allow_fallback = b
+        cfg.allow_fallback = b
+        target_file = "models"
+    elif k == "selection_mode":
+        ok, msg = router.set_selection_mode(v)
+        if not ok:
+            return False, msg
+        cfg.selection_mode = router.selection_mode
+        cfg.active_model = router.active_model
+        target_file = "models"
+    elif k == "thinking_level":
+        ok, msg = router.set_thinking_level(v)
+        if not ok:
+            return False, msg
+        cfg.thinking_level = router.thinking_level
+        if state is not None:
+            state.thinking_level = router.thinking_level
+        target_file = "models"
+    elif k in ("auto_context_map", "auto_lsp_check", "notes_enabled", "confirm_edits"):
+        b = _parse_bool_arg(v)
+        if b is None:
+            return False, f"Ожидается on/off для {k}"
+        setattr(cfg.project, k, b)
+        if k == "confirm_edits":
+            loop.confirm_edits = b
+        if k == "notes_enabled" and state is not None:
+            loop.refresh_system_prompt(state)
+    elif k == "active_prompt":
+        low = v.lower()
+        if low not in PROMPT_MODES:
+            return False, f"Допустимые значения active_prompt: {', '.join(PROMPT_MODES)}"
+        cfg.prompts.active_prompt = low
+        if state is not None:
+            state.prompt_mode = low
+            loop.refresh_system_prompt(state)
+        target_file = "prompts"
+    else:
+        return False, f"Неизвестный параметр настройки: '{key}'"
+
+    if persist:
+        if target_file == "models":
+            save_models_config(cfg)
+        elif target_file == "prompts":
+            save_prompts_config(cfg)
+        else:
+            save_cli_config(cfg)
+    return True, f"Настройка {k} = {v}" + (" (сохранено)" if persist else "")
+
+
+def _resolve_session_record(mgr: SessionManager, query: str) -> Optional[SessionRecord]:
+    items = mgr.list_sessions()
+    if not items:
+        return None
+    target_id = query.strip()
+    if target_id.isdigit():
+        idx_num = int(target_id)
+        if 1 <= idx_num <= len(items):
+            return items[idx_num - 1]
+    rec = mgr.load(target_id)
+    if rec is not None:
+        return rec
+    matches = [item for item in items if item.id.startswith(target_id) or item.id.endswith(target_id)]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _session_to_markdown(rec: SessionRecord) -> str:
+    lines = [f"# Сессия: {rec.title or rec.id}", ""]
+    if rec.created_at or rec.updated_at:
+        lines.append(f"- ID: `{rec.id}` | Обновлена: `{rec.updated_at or rec.created_at}`")
+    lines.append(
+        f"- Модель: `{rec.active_model or rec.selection_mode}` | Шаги: {rec.total_steps} | "
+        f"Токены: ↑{rec.total_input_tokens} ↓{rec.total_output_tokens} | Стоимость: `${rec.total_cost_usd:.4f}`"
+    )
+    lines.append("")
+    for m in rec.messages:
+        role = m.get("role", "")
+        content = str(m.get("content", "") or "")
+        if role == "user":
+            txt = extract_user_prompt_text(content)
+            if not txt or txt.startswith("Verification failed."):
+                continue
+            lines.extend(["## Вы", "", txt, ""])
+        elif role == "assistant":
+            if content.strip():
+                lines.extend(["## vazir", "", content.strip(), ""])
+            elif m.get("tool_calls"):
+                calls = ", ".join(str(tc.get("name", "")) for tc in (m.get("tool_calls") or []))
+                lines.append(f"> Вызов инструментов: `{calls}`")
+                lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def _detect_stack_commands(root: Path) -> Tuple[str, List[str]]:
+    cmds: List[str] = []
+    stacks: List[str] = []
+    if (root / "pyproject.toml").is_file() or (root / "pytest.ini").is_file() or (root / "setup.py").is_file() or (root / "tests").is_dir():
+        stacks.append("Python")
+        cmds.append("pytest -q")
+    pkg_json = root / "package.json"
+    if pkg_json.is_file():
+        stacks.append("Node.js")
+        try:
+            pkg = json.loads(pkg_json.read_text(encoding='utf-8-sig'))
+            test_script = str(((pkg.get("scripts") or {}).get("test")) or "")
+            if test_script and "no test specified" not in test_script:
+                cmds.append("npm test")
+        except (OSError, ValueError):
+            pass
+    if (root / "go.mod").is_file():
+        stacks.append("Go")
+        cmds.append("go test ./...")
+    if (root / "Cargo.toml").is_file():
+        stacks.append("Rust")
+        cmds.append("cargo test")
+    if (root / "pubspec.yaml").is_file():
+        stacks.append("Flutter/Dart")
+        cmds.append("flutter test")
+    if (root / "pom.xml").is_file():
+        stacks.append("Maven")
+        cmds.append("mvn test")
+    elif (root / "build.gradle").is_file() or (root / "build.gradle.kts").is_file():
+        stacks.append("Gradle")
+        cmds.append("gradle test")
+    return (", ".join(stacks) or "Generic"), list(dict.fromkeys(cmds))
+
+
+def run_init(root: Path, ui: VazirUI) -> int:
+    stack_name, verify_cmds = _detect_stack_commands(root)
+    created: List[str] = []
+    skipped: List[str] = []
+
+    cfg_path = root / ".vazir.json"
+    if cfg_path.exists():
+        skipped.append(".vazir.json")
+    else:
+        payload = {
+            "budget": {
+                "max_steps": 20,
+                "max_cost_usd": 1.0,
+                "budget_warn_ratio": 0.8,
+            },
+            "project": {
+                "verification_commands": verify_cmds,
+                "auto_lsp_check": True,
+                "auto_context_map": True,
+                "notes_enabled": True,
+            },
+        }
+        cfg_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        created.append(".vazir.json")
+
+    rules_path = root / "VAZIR.md"
+    if rules_path.exists():
+        skipped.append("VAZIR.md")
+    else:
+        cmds_md = "\n".join(f"- `{c}`" for c in verify_cmds) if verify_cmds else "- (добавьте проверочные команды в `.vazir.json`)"
+        rules_path.write_text(
+            f"# Правила проекта {root.name}\n\n"
+            f"Определённый стек: **{stack_name}**.\n\n"
+            f"## Проверка изменений\n{cmds_md}\n\n"
+            "## Принципы\n"
+            "- Делайте минимальные точечные правки.\n"
+            "- Перед завершением запускайте проверки из `verification_commands`.\n",
+            encoding="utf-8",
+        )
+        created.append("VAZIR.md")
+
+    if created:
+        ui.show_info(f"Инициализация vazir ({stack_name}): создано {', '.join(created)}")
+    if skipped:
+        ui.show_info(f"Пропущено (уже существуют): {', '.join(skipped)}")
+    return 0
+
+
 def _handle_slash_command(
     line: str,
     root: Path,
@@ -291,6 +558,7 @@ def _handle_slash_command(
     *,
     auto_confirm: bool = False,
     session_ref: Optional[dict[str, Optional[SessionRecord]]] = None,
+    persist_model: bool = False,
 ) -> bool:
     """Обрабатывает slash-команду; возвращает False при запросе выхода."""
     cmd, _, arg = line.partition(" ")
@@ -328,6 +596,12 @@ def _handle_slash_command(
     elif cmd == "/changed":
         ok, text = build_changed_summary(root)
         (ui.show_info if ok else ui.show_error)(text)
+    elif cmd == "/diff":
+        ok, out = GitDetector.get_diff(root, path=arg)
+        if ok and out.lstrip().startswith(("diff --git", "--- ")):
+            ui.show_diff(out)
+        else:
+            (ui.show_info if ok else ui.show_error)(out)
     elif cmd == "/read":
         parts = arg.split()
         if not parts or (len(parts) > 1 and not parts[1].isdigit()) or (len(parts) > 2 and not parts[2].isdigit()):
@@ -363,13 +637,44 @@ def _handle_slash_command(
             rows = [[str(cp["id"]), f"{len(cp['files'])} files", cp["label"] or "—"] for cp in cps]
             _render_table(ui, "Чекпоинты", [("ID", "bold cyan"), ("Файлы", "dim"), ("Метка", "")], rows)
     elif cmd == "/undo":
-        if state is None:
+        if arg:
+            ok, msg = SafetyManager.restore_file(root, arg)
+            if ok and state is not None:
+                state.read_cache.clear()
+                state.file_read_versions.clear()
+            (ui.show_info if ok else ui.show_warning)(msg)
+        elif state is None:
             ui.show_warning("Нет задач агента для отката.")
         else:
             ok, msg = loop.undo_last_task(state)
             (ui.show_info if ok else ui.show_warning)(msg)
+    elif cmd == "/restore":
+        parts = arg.split(maxsplit=1) if arg else []
+        if not parts:
+            ui.show_warning("Использование: /restore <path> [checkpoint_id]")
+            return True
+        ok, msg = SafetyManager.restore_file(root, parts[0], parts[1] if len(parts) > 1 else None)
+        if ok and state is not None:
+            state.read_cache.clear()
+            state.file_read_versions.clear()
+        (ui.show_info if ok else ui.show_warning)(msg)
     elif cmd == "/rewind":
-        ok, msg = SafetyManager.rewind_to(root, arg) if arg else SafetyManager.rollback(root)
+        parts = arg.split(maxsplit=1) if arg else []
+        if len(parts) == 2:
+            ok, msg = SafetyManager.restore_file(root, parts[1], parts[0])
+            if ok and state is not None:
+                state.read_cache.clear()
+                state.file_read_versions.clear()
+        elif len(parts) == 1:
+            ok, msg = SafetyManager.rewind_to(root, parts[0])
+            if ok and state is not None:
+                state.read_cache.clear()
+                state.file_read_versions.clear()
+        else:
+            ok, msg = SafetyManager.rollback(root)
+            if ok and state is not None:
+                state.read_cache.clear()
+                state.file_read_versions.clear()
         (ui.show_info if ok else ui.show_error)(msg)
     elif cmd == "/exec":
         if not arg:
@@ -381,6 +686,7 @@ def _handle_slash_command(
             on_line=lambda ln: ui.show_event("cmd_line", ln),
             timeout=cfg.project.command_timeout,
             extra_prefixes=cfg.project.safe_command_prefixes,
+            denied_patterns=cfg.project.denied_command_patterns,
             auto_confirm=auto_confirm,
             confirm_fn=ui.confirm_command,
         )
@@ -390,7 +696,7 @@ def _handle_slash_command(
         tags = discover_ollama_models(ollama_cfg.base_url if ollama_cfg else None, timeout=0.8)
         if tags and merge_ollama_models(cfg, tags, base_url=ollama_cfg.base_url if ollama_cfg else None):
             router.models = list(cfg.models)
-        checks = run_doctor(root, cfg, router, lsp)
+        checks = run_doctor(root, cfg, router, lsp, ping=arg.lower() in ("--ping", "ping"))
         ui.show_info(format_doctor_report(checks))
     elif cmd == "/plan":
         if not arg:
@@ -422,6 +728,8 @@ def _handle_slash_command(
                 cfg.thinking_level = router.thinking_level
                 if state is not None:
                     state.thinking_level = router.thinking_level
+                if persist_model:
+                    save_models_config(cfg)
             (ui.show_info if ok else ui.show_warning)(msg)
     elif cmd == "/compact":
         if state is None:
@@ -471,6 +779,8 @@ def _handle_slash_command(
                     if ok:
                         cfg.selection_mode = router.selection_mode
                         cfg.active_model = router.active_model
+                        if persist_model:
+                            save_models_config(cfg)
                     (ui.show_info if ok else ui.show_warning)(msg)
         else:
             target_arg = arg
@@ -482,6 +792,8 @@ def _handle_slash_command(
             if ok:
                 cfg.selection_mode = router.selection_mode
                 cfg.active_model = router.active_model
+                if persist_model:
+                    save_models_config(cfg)
             (ui.show_info if ok else ui.show_warning)(msg)
     elif cmd == "/mode":
         if not arg:
@@ -493,7 +805,62 @@ def _handle_slash_command(
             if ok:
                 cfg.selection_mode = router.selection_mode
                 cfg.active_model = router.active_model
+                if persist_model:
+                    save_models_config(cfg)
             (ui.show_info if ok else ui.show_warning)(msg)
+    elif cmd == "/fallback":
+        if not arg:
+            ui.show_info(f"Переключение на резервные модели (fallback): {'on' if router.allow_fallback else 'off'}")
+        else:
+            b = _parse_bool_arg(arg)
+            if b is None:
+                ui.show_warning("Использование: /fallback [on|off]")
+                return True
+            router.allow_fallback = b
+            cfg.allow_fallback = b
+            if persist_model:
+                save_models_config(cfg)
+            ui.show_info(f"Fallback каскада моделей: {'on' if b else 'off'}")
+    elif cmd == "/settings":
+        rows_meta = _settings_rows(cfg, router, loop)
+        if arg:
+            parts = arg.split(None, 1)
+            if len(parts) < 2:
+                ui.show_warning("Использование: /settings [key value]")
+                return True
+            ok_s, msg_s = _apply_setting(
+                parts[0], parts[1], cfg, router, loop, state, ui, persist=persist_model
+            )
+            (ui.show_info if ok_s else ui.show_warning)(msg_s)
+            return True
+        _render_table(
+            ui,
+            "Настройки vazir (/settings)",
+            [("#", "dim"), ("Параметр", "bold cyan"), ("Значение", "green"), ("Описание", "")],
+            [[idx, k, v, desc] for idx, k, v, desc in rows_meta],
+        )
+        if sys.stdin.isatty():
+            by_idx = {idx: k for idx, k, _, _ in rows_meta}
+            while True:
+                try:
+                    entry = ui.prompt_input("Параметр=значение или № значение (Enter — закрыть): ")
+                except (EOFError, KeyboardInterrupt):
+                    break
+                if not entry:
+                    break
+                if "=" in entry:
+                    raw_k, _, raw_v = entry.partition("=")
+                else:
+                    parts_in = entry.split(None, 1)
+                    if len(parts_in) < 2:
+                        ui.show_warning("Формат: <ключ>=<значение> или <№> <значение>")
+                        continue
+                    raw_k, raw_v = parts_in[0], parts_in[1]
+                resolved_k = by_idx.get(raw_k.strip(), raw_k.strip())
+                ok_s, msg_s = _apply_setting(
+                    resolved_k, raw_v.strip(), cfg, router, loop, state, ui, persist=persist_model
+                )
+                (ui.show_info if ok_s else ui.show_warning)(msg_s)
     elif cmd == "/prompt":
         if not arg or arg == "show":
             mode = state.prompt_mode if state and state.prompt_mode else cfg.prompts.active_prompt
@@ -574,10 +941,15 @@ def _handle_slash_command(
             state.total_cost_usd = 0.0
             state.total_input_tokens = 0
             state.total_output_tokens = 0
+            state.total_cached_tokens = 0
+            state.total_thinking_tokens = 0
+            state.cost_by_model.clear()
             state.total_steps = 0
             state.last_steps = 0
             state.last_input_tokens = 0
             state.last_output_tokens = 0
+            state.last_cached_tokens = 0
+            state.last_thinking_tokens = 0
             state.last_cost_usd = 0.0
             state.last_model = ""
         rec = SessionManager(root).create_session(
@@ -658,6 +1030,9 @@ def _handle_slash_command(
             state.total_cost_usd = loaded.total_cost_usd
             state.total_input_tokens = loaded.total_input_tokens
             state.total_output_tokens = loaded.total_output_tokens
+            state.total_cached_tokens = loaded.total_cached_tokens
+            state.total_thinking_tokens = loaded.total_thinking_tokens
+            state.cost_by_model = dict(loaded.cost_by_model)
             state.total_steps = loaded.total_steps
             loop.plan_mode = loaded.plan_mode
             if loaded.thinking_level in THINKING_LEVELS:
@@ -675,6 +1050,67 @@ def _handle_slash_command(
             session_ref["record"] = rec
         ui.show_info(f"Загружена сессия {rec.id}: {rec.title}")
         _show_session_history(ui, state, limit=8)
+    elif cmd == "/delete":
+        if not arg:
+            ui.show_warning("Использование: /delete <id|№>")
+            return True
+        mgr = SessionManager(root)
+        rec = _resolve_session_record(mgr, arg)
+        if rec is None:
+            ui.show_warning(f"Сессия '{arg}' не найдена.")
+            return True
+        if mgr.delete(rec.id):
+            if session_ref is not None and session_ref.get("record") is not None and session_ref["record"].id == rec.id:
+                session_ref["record"] = None
+            ui.show_info(f"Сессия удалена: {rec.id} ({rec.title})")
+        else:
+            ui.show_warning(f"Не удалось удалить сессию {rec.id}.")
+    elif cmd == "/export":
+        if state is None:
+            ui.show_warning("Нет активной сессии для экспорта.")
+            return True
+        parts = arg.split(maxsplit=1) if arg else []
+        fmt = parts[0].lower() if parts else "md"
+        if fmt not in ("md", "json"):
+            ui.show_warning("Использование: /export [md|json] [path]")
+            return True
+        cur_rec = session_ref.get("record") if session_ref else None
+        rec_copy = SessionRecord(
+            id=cur_rec.id if cur_rec is not None else time.strftime("%Y%m%d_%H%M%S"),
+            title=cur_rec.title if cur_rec is not None else "Сессия",
+            created_at=cur_rec.created_at if cur_rec is not None else "",
+            updated_at=cur_rec.updated_at if cur_rec is not None else "",
+        )
+        state_to_session(rec_copy, state, router, cfg)
+        default_name = f"vazir_session_{rec_copy.id}.{fmt}"
+        out_rel = parts[1].strip() if len(parts) > 1 else default_name
+        out_path = resolve_inside(root, out_rel)
+        if out_path is None:
+            ui.show_warning(f"Недопустимый путь экспорта: {out_rel}")
+            return True
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        if fmt == "json":
+            payload = {
+                "id": rec_copy.id,
+                "title": rec_copy.title,
+                "created_at": rec_copy.created_at,
+                "updated_at": rec_copy.updated_at,
+                "active_model": rec_copy.active_model,
+                "selection_mode": rec_copy.selection_mode,
+                "total_steps": rec_copy.total_steps,
+                "total_input_tokens": rec_copy.total_input_tokens,
+                "total_output_tokens": rec_copy.total_output_tokens,
+                "total_cached_tokens": rec_copy.total_cached_tokens,
+                "total_thinking_tokens": rec_copy.total_thinking_tokens,
+                "total_cost_usd": rec_copy.total_cost_usd,
+                "cost_by_model": rec_copy.cost_by_model,
+                "modified_files": rec_copy.modified_files,
+                "messages": rec_copy.messages,
+            }
+            out_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        else:
+            out_path.write_text(_session_to_markdown(rec_copy), encoding="utf-8")
+        ui.show_info(f"Сессия экспортирована: {out_path.relative_to(root).as_posix()}")
     elif cmd == "/cost":
         steps_count = state.total_steps or len(state.steps) if state is not None else 0
         if state is None or (
@@ -685,10 +1121,16 @@ def _handle_slash_command(
         ):
             ui.show_info("Статистика сессии пока пуста (0 шагов, $0.0000).")
         else:
+            in_cell = str(state.total_input_tokens)
+            if state.total_cached_tokens > 0:
+                in_cell += f" ({state.total_cached_tokens} cache)"
+            out_cell = str(state.total_output_tokens)
+            if state.total_thinking_tokens > 0:
+                out_cell += f" ({state.total_thinking_tokens} think)"
             rows = [[
                 str(steps_count),
-                str(state.total_input_tokens),
-                str(state.total_output_tokens),
+                in_cell,
+                out_cell,
                 f"${state.total_cost_usd:.4f}",
             ]]
             _render_table(
@@ -697,6 +1139,17 @@ def _handle_slash_command(
                 [("Шаги", "bold cyan"), ("Input tok", ""), ("Output tok", ""), ("Стоимость", "green")],
                 rows,
             )
+            if state.cost_by_model:
+                m_rows = [
+                    [m_name, f"${m_cost:.4f}"]
+                    for m_name, m_cost in sorted(state.cost_by_model.items(), key=lambda kv: -kv[1])
+                ]
+                _render_table(
+                    ui,
+                    "Стоимость по моделям",
+                    [("Модель", "bold cyan"), ("Стоимость", "green")],
+                    m_rows,
+                )
     elif cmd == "/clear":
         if state is not None:
             state.messages = [LLMMessage(role="system", content=loop._build_system_prompt(state))]
@@ -708,10 +1161,15 @@ def _handle_slash_command(
             state.total_cost_usd = 0.0
             state.total_input_tokens = 0
             state.total_output_tokens = 0
+            state.total_cached_tokens = 0
+            state.total_thinking_tokens = 0
+            state.cost_by_model.clear()
             state.total_steps = 0
             state.last_steps = 0
             state.last_input_tokens = 0
             state.last_output_tokens = 0
+            state.last_cached_tokens = 0
+            state.last_thinking_tokens = 0
             state.last_cost_usd = 0.0
             state.last_model = ""
         ui.show_info("История диалога очищена (стек чекпоинтов /undo сохранён).")
@@ -884,6 +1342,7 @@ def _init_router(
         selection_mode=eff_mode,
         allow_fallback=eff_fallback,
         thinking_level=cfg.thinking_level,
+        cooldown_sec=cfg.cooldown_sec,
     )
     if model:
         ok, msg = router.select_model(model)
@@ -905,11 +1364,13 @@ def run_single_task(
     selection_mode: Optional[str] = None,
     prompt_mode: Optional[str] = None,
     allow_fallback: Optional[bool] = None,
+    json_output: bool = False,
 ) -> int:
     """Выполняет одну задачу автономно из CLI и завершается с кодом возврата."""
     cfg = load_config(root, explicit_path=config_path)
     if prompt_mode in PROMPT_MODES:
         cfg.prompts.active_prompt = prompt_mode
+    ui.configure(cfg.ui)
     ollama_cfg = next((m for m in cfg.models if m.provider == "ollama"), None)
     merge_ollama_models(cfg, discover_ollama_models(ollama_cfg.base_url if ollama_cfg else None, timeout=0.4))
     router = _init_router(cfg, ui, model=model, selection_mode=selection_mode, allow_fallback=allow_fallback)
@@ -924,19 +1385,57 @@ def run_single_task(
         confirm_edits=confirm_edits,
         plan_mode=plan_mode,
     )
+    if json_output:
+        loop.on_event = None
+        loop.on_token = None
+        loop.on_thinking = None
+    t0 = time.monotonic()
+    ui.set_terminal_title("thinking...", project_name=root.name, model_name=router.active_model or "")
     try:
         answer, st = loop.run(task)
-        ui.show_answer(answer, already_streamed=True)
-        ui.show_stats(st.last_steps, st.last_input_tokens, st.last_output_tokens, st.last_cost_usd, st.last_model)
+        if json_output:
+            payload = {
+                "ok": True,
+                "answer": answer,
+                "model": st.last_model,
+                "steps": st.last_steps,
+                "input_tokens": st.last_input_tokens,
+                "output_tokens": st.last_output_tokens,
+                "cached_tokens": st.last_cached_tokens,
+                "thinking_tokens": st.last_thinking_tokens,
+                "cost_usd": round(st.last_cost_usd, 6),
+                "modified_files": list(st.modified_files),
+            }
+            print(json.dumps(payload, ensure_ascii=False))
+        else:
+            ui.show_answer(answer, already_streamed=True)
+            ui.show_stats(
+                st.last_steps,
+                st.last_input_tokens,
+                st.last_output_tokens,
+                st.last_cost_usd,
+                st.last_model,
+                cached_tok=st.last_cached_tokens,
+                thinking_tok=st.last_thinking_tokens,
+            )
+            ui.notify_if_needed(time.monotonic() - t0)
         return 0
     except RouterError as e:
-        ui.end_stream()
-        ui.show_error(str(e))
+        if json_output:
+            print(json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False))
+        else:
+            ui.end_stream()
+            ui.show_error(str(e))
         return 1
     except KeyboardInterrupt:
-        ui.end_stream()
-        ui.show_warning("Задача прервана (Ctrl+C).")
+        if json_output:
+            print(json.dumps({"ok": False, "error": "Interrupted"}, ensure_ascii=False))
+        else:
+            ui.end_stream()
+            ui.show_warning("Задача прервана (Ctrl+C).")
         return 130
+    finally:
+        ui.set_terminal_title("ready", project_name=root.name, model_name=router.active_model or "")
 
 
 def run_interactive_tui(
@@ -951,11 +1450,14 @@ def run_interactive_tui(
     selection_mode: Optional[str] = None,
     prompt_mode: Optional[str] = None,
     allow_fallback: Optional[bool] = None,
+    continue_last: bool = False,
+    resume_id: Optional[str] = None,
 ) -> None:
     """Интерактивная сессия vazir поверх автономного агентного цикла (классический REPL)."""
     cfg = load_config(root, explicit_path=config_path)
     if prompt_mode in PROMPT_MODES:
         cfg.prompts.active_prompt = prompt_mode
+    ui.configure(cfg.ui)
     ollama_cfg = next((m for m in cfg.models if m.provider == "ollama"), None)
     merge_ollama_models(cfg, discover_ollama_models(ollama_cfg.base_url if ollama_cfg else None, timeout=0.4))
     router = _init_router(cfg, ui, model=model, selection_mode=selection_mode, allow_fallback=allow_fallback)
@@ -1000,6 +1502,89 @@ def run_interactive_tui(
         prompt_mode=cfg.prompts.active_prompt,
     )
 
+    if resume_id or continue_last:
+        resumed: Optional[SessionRecord] = None
+        if resume_id:
+            resumed = _resolve_session_record(sess_mgr, resume_id)
+            if resumed is None:
+                ui.show_warning(f"Сессия '{resume_id}' не найдена — начата новая.")
+        elif sessions_list:
+            resumed = sessions_list[0]
+        if resumed is not None:
+            session_ref["record"] = resumed
+            if not model and resumed.active_model:
+                router.select_model(resumed.active_model)
+            elif not selection_mode and resumed.selection_mode:
+                router.set_selection_mode(resumed.selection_mode)
+            loaded = session_to_state(resumed, loop._build_system_prompt())
+            state = loaded
+            if not plan_mode:
+                loop.plan_mode = loaded.plan_mode
+            if loaded.thinking_level in THINKING_LEVELS:
+                router.set_thinking_level(loaded.thinking_level)
+            loop.refresh_system_prompt(state)
+            ui.show_info(f"Возобновлена сессия {resumed.id}: {resumed.title}")
+            _show_session_history(ui, state, limit=6)
+
+    def _complete_cli_arg(cmd_low: str, prefix: str) -> List[Tuple[str, str, str]]:
+        pref_low = prefix.lower()
+        if cmd_low == "/model":
+            rows, _ = router.model_table_data()
+            opts = [("auto", "auto", "Каскадный автовыбор")]
+            opts.extend((r["name"], r["name"], f"{r['provider']} · {r['tier']}") for r in rows)
+            return [
+                (val, f"{lbl:<22}", desc)
+                for val, lbl, desc in opts
+                if val.lower().startswith(pref_low) or pref_low in val.lower()
+            ]
+        if cmd_low in ("/load", "/session", "/delete"):
+            items = sess_mgr.list_sessions()
+            out: List[Tuple[str, str, str]] = []
+            for idx, rec in enumerate(items, 1):
+                title_s = rec.title or "Новая сессия"
+                if not pref_low or pref_low in rec.id.lower() or pref_low in title_s.lower() or str(idx) == pref_low:
+                    out.append((rec.id, f"{idx}. {rec.id}", title_s[:40]))
+            return out[:20]
+        if cmd_low == "/rewind":
+            cps = SafetyManager.list_checkpoints(root)
+            return [
+                (cp["id"], cp["id"], cp["label"] or f"{len(cp['files'])} files")
+                for cp in reversed(cps)
+                if not pref_low or pref_low in cp["id"].lower() or pref_low in (cp["label"] or "").lower()
+            ][:20]
+        return []
+
+    def _cycle_input_mode() -> None:
+        cur_plan = bool(loop.plan_mode or state.plan_mode)
+        if not cur_plan and not loop.confirm_edits:
+            loop.plan_mode = True
+            state.plan_mode = True
+        elif cur_plan:
+            loop.plan_mode = False
+            state.plan_mode = False
+            loop.confirm_edits = True
+            cfg.project.confirm_edits = True
+        else:
+            loop.confirm_edits = False
+            cfg.project.confirm_edits = False
+        loop.refresh_system_prompt(state)
+        ui.set_prompt_context(
+            project_name=root.name,
+            session_title=(session_ref["record"].title if session_ref["record"] is not None else "новая сессия"),
+            session_id=(session_ref["record"].id if session_ref["record"] is not None else ""),
+            model_name=router.active_model or "auto",
+            selection_mode=router.selection_mode,
+            confirm_edits=loop.confirm_edits,
+            plan_mode=bool(loop.plan_mode or state.plan_mode),
+            thinking_level=router.thinking_level,
+            prompt_mode=state.prompt_mode or cfg.prompts.active_prompt,
+            session_count=len(sess_mgr.list_sessions()),
+            root=root,
+        )
+
+    ui.set_arg_completer(_complete_cli_arg)
+    ui.set_shift_tab_handler(_cycle_input_mode)
+
     def _persist_repl_session() -> None:
         rec = session_ref["record"]
         if rec is None:
@@ -1039,6 +1624,26 @@ def run_interactive_tui(
             if not line:
                 continue
 
+            if line.startswith("!"):
+                shell_cmd = line[1:].strip()
+                if not shell_cmd:
+                    ui.show_warning("Использование: !<команда>")
+                else:
+                    _handle_slash_command(
+                        f"/exec {shell_cmd}",
+                        root,
+                        cfg,
+                        router,
+                        lsp,
+                        loop,
+                        state,
+                        ui,
+                        auto_confirm=auto_confirm,
+                        session_ref=session_ref,
+                        persist_model=cfg.ui.auto_save_model,
+                    )
+                continue
+
             if line.startswith("/"):
                 expanded = resolve_custom_command(line, loop)
                 if expanded is not None:
@@ -1056,12 +1661,15 @@ def run_interactive_tui(
                             ui,
                             auto_confirm=auto_confirm,
                             session_ref=session_ref,
+                            persist_model=cfg.ui.auto_save_model,
                         ):
                             return
                     except KeyboardInterrupt:
                         ui.show_warning("Команда прервана (Ctrl+C).")
                     continue
 
+            t0 = time.monotonic()
+            ui.set_terminal_title("thinking...", project_name=root.name, model_name=active_model)
             try:
                 answer, state = loop.run(line, state=state)
                 _persist_repl_session()
@@ -1074,7 +1682,10 @@ def run_interactive_tui(
                     state.last_output_tokens,
                     state.last_cost_usd,
                     state.last_model,
+                    cached_tok=state.last_cached_tokens,
+                    thinking_tok=state.last_thinking_tokens,
                 )
+                ui.notify_if_needed(time.monotonic() - t0)
             except KeyboardInterrupt:
                 ui.end_stream()
                 if any(m.role == "user" for m in state.messages):
@@ -1083,6 +1694,8 @@ def run_interactive_tui(
             except RouterError as e:
                 ui.end_stream()
                 ui.show_error(str(e))
+            finally:
+                ui.set_terminal_title("ready", project_name=root.name, model_name=active_model)
     finally:
         lsp.close_all()
         loop.mcp.close_all()
@@ -1091,13 +1704,13 @@ def run_interactive_tui(
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="vazir",
-        description="vazir — автономный локальный coding-агент с чекпоинтами, LSP и TUI",
+        description="vazir — автономный локальный coding-агент с чекпоинтами, LSP и CLI",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Примеры:\n"
-            "  vazir                         запуск классического REPL (по умолчанию)\n"
-            "  vazir --tui                   запуск полноэкранного TUI с левой панелью сессий\n"
+            "  vazir                         запуск интерактивного CLI\n"
             "  vazir \"добавь тесты\"          одноразовый автономный запуск\n"
+            "  vazir doctor --ping           диагностика и проверка ответа моделей\n"
             "  vazir --model qwen --yes      указать модель и автоподтверждение команд"
         ),
     )
@@ -1111,10 +1724,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--yes", "-y", action="store_true", help="Автоматически подтверждать команды вне белого списка")
     p.add_argument("--confirm-edits", action="store_true", help="Запрашивать подтверждение перед каждой правкой файла")
     p.add_argument("--plan", action="store_true", help="Режим планирования / только чтение (без правок файлов)")
+    p.add_argument("-c", "--continue", dest="continue_last", action="store_true", help="Продолжить последнюю сессию проекта")
+    p.add_argument("--resume", type=str, help="Возобновить сессию по ID или номеру")
+    p.add_argument("--json", dest="json_output", action="store_true", help="Машиночитаемый JSON-вывод для одноразового запуска")
+    p.add_argument("--ping", action="store_true", help="Проверить доступность моделей реальным запросом (для doctor)")
     p.add_argument("--plain", action="store_true", help="Отключить rich-оформление (чистый текст)")
-    p.add_argument("--classic", action="store_true", help="Использовать минималистичный inline CLI (режим по умолчанию)")
-    p.add_argument("--tui", action="store_true", help="Запустить полноэкранный TUI с левой панелью сессий")
-    p.add_argument("--mouse", action="store_true", help="Включить захват мыши в --tui (отключает обычное выделение текста)")
+    p.add_argument("--classic", action="store_true", help="Минималистичный inline CLI (режим по умолчанию)")
     return p
 
 
@@ -1134,7 +1749,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     args = build_parser().parse_args(argv)
     root = Path.cwd().resolve()
     explicit = Path(args.config) if args.config else None
-    ui = VazirUI(force_plain=args.plain)
+    ui = VazirUI(force_plain=args.plain or args.json_output, enable_history=not args.json_output)
 
     task_text = " ".join(args.task).strip()
     allow_fallback: Optional[bool] = False if args.no_fallback else None
@@ -1145,15 +1760,27 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         ollama_cfg = next((m for m in cfg.models if m.provider == "ollama"), None)
         merge_ollama_models(cfg, discover_ollama_models(ollama_cfg.base_url if ollama_cfg else None, timeout=0.8))
         router = _init_router(cfg, ui, model=args.model, selection_mode=args.mode, allow_fallback=allow_fallback)
-        checks = run_doctor(root, cfg, router, LSPManager(root))
+        checks = run_doctor(root, cfg, router, LSPManager(root), ping=args.ping)
         ui.show_info(format_doctor_report(checks))
         sys.exit(1 if any(c.status == "ERR" for c in checks) else 0)
 
-    if task_text:
+    if task_text.lower() == "init":
+        sys.exit(run_init(root, ui))
+
+    piped_stdin = ""
+    if not sys.stdin.isatty():
+        try:
+            piped_stdin = sys.stdin.read().strip()
+        except (OSError, ValueError):
+            piped_stdin = ""
+    if piped_stdin:
+        task_text = f"{task_text}\n\n[STDIN]\n{piped_stdin}" if task_text else f"[STDIN]\n{piped_stdin}"
+
+    if task_text or args.json_output:
         code = run_single_task(
             root,
             ui,
-            task_text,
+            task_text or "Помоги с текущим проектом.",
             config_path=explicit,
             auto_confirm=args.yes,
             confirm_edits=confirm_edits,
@@ -1162,33 +1789,9 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             selection_mode=args.mode,
             prompt_mode=args.prompt_mode,
             allow_fallback=allow_fallback,
+            json_output=args.json_output,
         )
         sys.exit(code)
-
-    cfg = load_config(root, explicit_path=explicit)
-    if args.prompt_mode in PROMPT_MODES:
-        cfg.prompts.active_prompt = args.prompt_mode
-    if args.tui and HAS_TEXTUAL and not args.plain and not args.classic:
-        router = _init_router(
-            cfg,
-            ui,
-            model=args.model,
-            selection_mode=args.mode,
-            allow_fallback=allow_fallback,
-        )
-        lsp = LSPManager(root)
-        app = VazirTextualApp(
-            root,
-            cfg,
-            router,
-            lsp,
-            auto_confirm=args.yes,
-            confirm_edits=confirm_edits,
-            plan_mode=args.plan,
-            slash_handler=_handle_slash_command,
-        )
-        app.run(mouse=bool(args.mouse))
-        return
 
     run_interactive_tui(
         root,
@@ -1201,6 +1804,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         selection_mode=args.mode,
         prompt_mode=args.prompt_mode,
         allow_fallback=allow_fallback,
+        continue_last=args.continue_last,
+        resume_id=args.resume,
     )
 
 

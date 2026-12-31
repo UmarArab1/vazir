@@ -16,7 +16,6 @@ keywords = [
     "cli",
     "llm",
     "lsp",
-    "tui",
     "developer-tools",
 ]
 classifiers = [
@@ -36,8 +35,7 @@ dependencies = []
 
 [project.optional-dependencies]
 toml = ["tomli>=2.0; python_version < '3.11'"]
-cli = ["prompt_toolkit>=3.0"]
-tui = ["rich>=13.0", "textual>=0.70", "prompt_toolkit>=3.0"]
+cli = ["rich>=13.0", "prompt_toolkit>=3.0"]
 dev = ["pytest>=7.0"]
 
 [project.urls]
@@ -50,6 +48,9 @@ vazir = "vazir.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["vazir*"]
+
+[tool.setuptools.package-data]
+vazir = ["defaults/*.json", "defaults/*.md"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

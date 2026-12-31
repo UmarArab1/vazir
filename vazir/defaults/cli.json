@@ -1,0 +1,31 @@
+{
+  "ui": {
+    "mode": "cli",
+    "show_logo": true,
+    "max_history": 500,
+    "submit_key": "enter",
+    "auto_save_model": true,
+    "terminal_title": true,
+    "notify_on_complete": true,
+    "notify_threshold_sec": 15
+  },
+  "budget": {
+    "max_steps": 20,
+    "max_cost_usd": 1.0,
+    "budget_warn_ratio": 0.8,
+    "max_context_tokens": 120000,
+    "max_tool_output_chars": 16000
+  },
+  "project": {
+    "auto_context_map": true,
+    "auto_lsp_check": true,
+    "confirm_edits": false,
+    "notes_enabled": true,
+    "max_checkpoints": 20,
+    "command_timeout": 120,
+    "verification_commands": [],
+    "ignore_dirs": [],
+    "ignore_files": [],
+    "safe_command_prefixes": []
+  }
+}

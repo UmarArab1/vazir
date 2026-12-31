@@ -10,9 +10,8 @@ from vazir.agent.loop import AgentLoop, AgentState
 from vazir.agent.router import LLMMessage, LLMResponse, ModelRouter, RouterError, TaskCancelled, ToolCall
 from vazir.cli import _handle_slash_command, build_parser, run_interactive_tui
 from vazir.core.config import DEFAULT_CLI_SYSTEM_PROMPT, BudgetConfig, ModelConfig, VazirConfig, default_models
-from vazir.core.sessions import SessionRecord
+from vazir.core.sessions import SessionManager, SessionRecord, session_to_state, state_to_session
 from vazir.tools.lsp import LSPManager
-from vazir.tui import session_to_state, state_to_session
 from vazir.ui import VazirUI
 
 
@@ -646,52 +645,6 @@ def test_cli_doctor_and_confirm_edits_flags(tmp_path: Path, monkeypatch, capsys)
     assert _handle_slash_command("/doctor", tmp_path, cfg, router, lsp, loop, state, ui)
     out = capsys.readouterr().out
     assert "Диагностика vazir (doctor):" in out
-
-
-def test_textual_tui_model_select_visible_and_mentions_autocomplete(tmp_path: Path, monkeypatch):
-    import asyncio
-    from vazir.tui import HAS_TEXTUAL, VazirTextualApp
-
-    if not HAS_TEXTUAL:
-        return
-
-    (tmp_path / "billing.py").write_text("x = 1\n", encoding="utf-8")
-    (tmp_path / "receipt.py").write_text("y = 2\n", encoding="utf-8")
-    fake_home = tmp_path / "home"
-    fake_home.mkdir()
-    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
-    monkeypatch.delenv("VAZIR_CONFIG_DIR", raising=False)
-    monkeypatch.setattr("vazir.tui.discover_ollama_models", lambda *a, **kw: [])
-
-    cfg = VazirConfig(models=[
-        ModelConfig(name="gem-main", provider="gemini", model="gemini-3.8-flash", tier="primary"),
-        ModelConfig(name="gem-fast", provider="gemini", model="gemini-2.5-flash", tier="fast"),
-    ])
-    app = VazirTextualApp(tmp_path, cfg, ModelRouter(cfg.models), LSPManager(tmp_path))
-
-    async def _run():
-        async with app.run_test(size=(110, 32)) as pilot:
-            await pilot.pause()
-            assert app.query_one("#mode-select").region.height >= 1
-            assert app.query_one("#model-select").region.height >= 1
-            assert app.query_one("#prompt-mode-btn").region.height >= 1
-
-            inp = app.query_one("#prompt-input")
-            inp.focus()
-            await pilot.pause()
-            await pilot.press(*"check @rec")
-            await pilot.pause(0.1)
-            ol = app.query_one("#mention-list")
-            assert ol.display is True, (
-                f"value={inp.value!r} cur={inp.cursor_position} "
-                f"files={app._project_files!r} opts={ol.option_count} busy={app._busy}"
-            )
-            await pilot.press("tab")
-            await pilot.pause(0.1)
-            assert "@receipt.py " in inp.value
-            assert ol.display is False
-
-    asyncio.run(_run())
 
 
 def test_cancel_mid_tool_calls_keeps_valid_history_and_sse_errors(tmp_path: Path, monkeypatch):

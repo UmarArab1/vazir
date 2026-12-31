@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import shutil
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, List
 
@@ -31,8 +32,10 @@ def run_doctor(
     lsp: LSPManager,
     *,
     ollama_timeout: float = 1.0,
+    ping: bool = False,
+    ping_timeout: float = 5.0,
 ) -> List[DoctorCheck]:
-    """Проверяет конфиги, ключи API, доступность Ollama, git и LSP-серверы."""
+    """Проверяет конфиги, ключи API, доступность Ollama, git, LSP-серверы и (при ping=True) отвечает ли LLM."""
     checks: List[DoctorCheck] = []
 
     if cfg.warnings:
@@ -90,6 +93,38 @@ def run_doctor(
     mcp_count = len({**cfg.mcp_servers, **reg.mcp_servers})
     if mcp_count:
         checks.append(DoctorCheck("OK", "mcp", f"Настроено MCP-серверов: {mcp_count}"))
+
+    if ping and ready:
+        from vazir.agent.router import LLMMessage
+
+        ping_msgs = [LLMMessage(role="user", content="Reply with OK.")]
+        local_ollama = (ollama_url or "http://localhost:11434").rstrip("/")
+        ping_count = 0
+        ping_ok = 0
+        for m in ready:
+            if (
+                m.provider == "ollama"
+                and not ollama_tags
+                and (m.base_url or "http://localhost:11434").rstrip("/") == local_ollama
+            ):
+                checks.append(
+                    DoctorCheck("WARN", "ping", f"{m.name} ({m.provider}: {m.model}): пропущен (локальная Ollama не запущена)")
+                )
+                continue
+            ping_count += 1
+            probe_cfg = replace(m, timeout=max(1, int(ping_timeout)), max_tokens=16)
+            t0 = time.monotonic()
+            try:
+                router._call_provider(probe_cfg, ping_msgs, None, thinking_override="off")
+                ms = int((time.monotonic() - t0) * 1000)
+                ping_ok += 1
+                checks.append(DoctorCheck("OK", "ping", f"{m.name} ({m.provider}: {m.model}): OK ({ms} мс)"))
+            except Exception as e:
+                checks.append(
+                    DoctorCheck("WARN", "ping", f"{m.name} ({m.provider}: {m.model}): {router._format_error(m, e)}")
+                )
+        if ping_count > 0 and ping_ok == 0:
+            checks.append(DoctorCheck("ERR", "ping", "Ни одна из проверенных моделей не ответила на тестовый запрос"))
 
     return checks
 

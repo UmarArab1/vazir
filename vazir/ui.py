@@ -9,7 +9,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, List, Optional, Tuple
+from typing import Any, Callable, List, Optional, Tuple
 
 from vazir.context.mapper import collect_files, fmt_size, fmt_tokens
 
@@ -75,30 +75,36 @@ _REPL_COMMAND_ITEMS: Tuple[Tuple[str, str], ...] = (
     ("/map", "Карта кодовых файлов проекта"),
     ("/tree", "Дерево всех файлов проекта"),
     ("/changed", "Список изменённых файлов в git"),
+    ("/diff", "Цветной git diff рабочей копии (или файла)"),
     ("/read", "Прочитать файл с номерами строк"),
     ("/grep", "Поиск по коду (regex)"),
     ("/notes", "Показать заметки .ai/NOTES.md"),
     ("/note", "Добавить заметку в .ai/NOTES.md"),
     ("/lsp", "Обнаруженные LSP-серверы"),
-    ("/undo", "Откатить изменения последней задачи агента"),
+    ("/undo", "Откатить последнюю задачу агента или один файл"),
+    ("/restore", "Восстановить файл из чекпоинта"),
     ("/checkpoints", "Список чекпоинтов для /rewind"),
     ("/rewind", "Откат последнего или указанного чекпоинта"),
-    ("/exec", "Выполнить команду через ExecutionRunner"),
+    ("/exec", "Выполнить команду через ExecutionRunner (алиас: !cmd)"),
     ("/models", "Таблица доступных моделей и статус каскада"),
     ("/model", "Выбрать активную модель или вернуть каскад"),
     ("/mode", "Режим автовыбора моделей (auto/primary/fast/manual)"),
+    ("/fallback", "Переключение резервных моделей (on/off)"),
     ("/prompt", "Переключить или задать системный промпт"),
     ("/sessions", "Список сохранённых сессий проекта"),
     ("/session", "Список или загрузка сессии (алиас /load)"),
     ("/load", "Загрузить сессию и показать историю"),
+    ("/delete", "Удалить сохранённую сессию по ID или номеру"),
+    ("/export", "Экспортировать текущую сессию в .md или .json"),
     ("/history", "Показать историю сообщений текущей сессии"),
     ("/new", "Создать новую сессию"),
     ("/confirm-edits", "Подтверждение каждой правки перед записью"),
+    ("/settings", "Меню настроек CLI, ввода, бюджета и моделей"),
     ("/skills", "Список обнаруженных навыков (SKILL.md)"),
     ("/mcp", "Статус, перезагрузка или импорт MCP-серверов"),
     ("/extensions", "Управление расширениями и пользовательскими командами"),
     ("/doctor", "Диагностика конфигов, ключей, Ollama и LSP"),
-    ("/cost", "Статистика шагов, токенов и стоимости сессии"),
+    ("/cost", "Статистика шагов, токенов и стоимости по моделям"),
     ("/clear", "Очистить историю диалога (/undo сохраняются)"),
     ("/config", "Пути к конфигурационным файлам"),
     ("/exit", "Выход из vazir"),
@@ -116,11 +122,19 @@ class VazirUI:
         force_plain: bool = False,
         enable_history: bool = True,
         root: Optional[Path] = None,
+        submit_key: str = "enter",
+        terminal_title: bool = True,
+        notify_on_complete: bool = True,
+        notify_threshold_sec: int = 15,
     ) -> None:
         self.use_rich = HAS_RICH and not force_plain
         self.console = Console() if self.use_rich else None
         self.root = root.resolve() if root is not None else None
         self._enable_history = enable_history
+        self.submit_key = submit_key
+        self.terminal_title = terminal_title
+        self.notify_on_complete = notify_on_complete
+        self.notify_threshold_sec = notify_threshold_sec
         self._lock = threading.RLock()
         self._streaming = False
         self._streamed_any = False
@@ -132,11 +146,55 @@ class VazirUI:
         self._file_cache: List[Tuple[str, str]] = []
         self._file_cache_ts: float = 0.0
         self._custom_commands: List[Tuple[str, str]] = []
+        self._arg_completer: Optional[Callable[[str, str], List[Tuple[str, str, str]]]] = None
+        self._on_shift_tab: Optional[Callable[[], None]] = None
         self._completer_matches: List[str] = []
         self._prompt_ctx: dict[str, Any] = {}
         self._history_path = Path.home() / ".vazir_history"
         if enable_history:
             self._init_readline()
+
+    def configure(self, ui_cfg: Any) -> None:
+        with self._lock:
+            sk = str(getattr(ui_cfg, "submit_key", self.submit_key) or "enter").lower()
+            if sk in ("enter", "ctrl+enter") and sk != self.submit_key:
+                self.submit_key = sk
+                self._pt_session = None
+            self.terminal_title = bool(getattr(ui_cfg, "terminal_title", self.terminal_title))
+            self.notify_on_complete = bool(getattr(ui_cfg, "notify_on_complete", self.notify_on_complete))
+            self.notify_threshold_sec = int(getattr(ui_cfg, "notify_threshold_sec", self.notify_threshold_sec))
+
+    def notify_if_needed(self, elapsed_sec: float) -> None:
+        if (
+            self.notify_on_complete
+            and elapsed_sec >= max(0, self.notify_threshold_sec)
+            and self.console is not None
+            and self.console.is_terminal
+        ):
+            try:
+                sys.stdout.write("\a")
+                sys.stdout.flush()
+            except OSError:
+                pass
+
+    def set_terminal_title(self, status: str = "", *, project_name: str = "", model_name: str = "") -> None:
+        if not self.terminal_title or self.console is None or not self.console.is_terminal:
+            return
+        proj = project_name or str(self._prompt_ctx.get("project_name", ""))
+        model = model_name or str(self._prompt_ctx.get("model_name", ""))
+        parts = ["vazir"]
+        if status:
+            parts[0] = f"vazir: {status}"
+        if proj:
+            parts.append(proj)
+        if model:
+            parts.append(model)
+        clean_title = re.sub(r'[\x00-\x1f\x7f]', '', " — ".join(parts))[:80]
+        try:
+            sys.stdout.write(f"\x1b]0;{clean_title}\x07")
+            sys.stdout.flush()
+        except OSError:
+            pass
 
     def set_prompt_context(
         self,
@@ -172,6 +230,16 @@ class VazirUI:
                 "prompt_mode": prompt_mode,
                 "session_count": session_count,
             }
+            if project_name:
+                self.set_terminal_title("ready", project_name=project_name, model_name=model_name)
+
+    def set_arg_completer(self, fn: Optional[Callable[[str, str], List[Tuple[str, str, str]]]]) -> None:
+        with self._lock:
+            self._arg_completer = fn
+
+    def set_shift_tab_handler(self, fn: Optional[Callable[[], None]]) -> None:
+        with self._lock:
+            self._on_shift_tab = fn
 
     def set_custom_commands(self, items: List[Tuple[str, str]]) -> None:
         with self._lock:
@@ -193,18 +261,69 @@ class VazirUI:
                 self._file_cache_ts = now
             return list(self._file_cache)
 
+    def _complete_arg_items(self, cmd: str, prefix: str) -> List[Tuple[str, str, str]]:
+        cmd_low = cmd.lower()
+        pref_low = prefix.lower()
+        static_choices: dict[str, Tuple[Tuple[str, str], ...]] = {
+            "/think": (
+                ("auto", "Автовыбор по модели"),
+                ("off", "Отключить рассуждения"),
+                ("low", "Минимальные рассуждения"),
+                ("medium", "Средняя глубина"),
+                ("high", "Максимальная глубина"),
+            ),
+            "/mode": (
+                ("auto", "Каскад всех моделей"),
+                ("primary", "Приоритет основных моделей"),
+                ("fast", "Приоритет быстрых моделей"),
+                ("manual", "Ручной выбор модели"),
+            ),
+            "/plan": (("on", "Включить read-only режим"), ("off", "Выключить режим планирования")),
+            "/confirm-edits": (("on", "Спрашивать перед каждой правкой"), ("off", "Применять правки без запроса")),
+            "/fallback": (("on", "Разрешить переход на резервные модели"), ("off", "Только выбранная модель")),
+            "/mcp": (("import", "Импорт из Claude/Gemini/Codex"), ("reload", "Перезагрузить MCP-серверы")),
+            "/extensions": (("add", "Установить расширение"), ("remove", "Удалить расширение"), ("reload", "Перезагрузить")),
+            "/export": (("md", "Экспорт диалога в Markdown"), ("json", "Экспорт сессии в JSON")),
+            "/history": (("all", "Показать всю историю"), ("10", "Последние 10 сообщений"), ("20", "Последние 20 сообщений")),
+            "/prompt": (("default", "Базовый CLI промпт"), ("custom", "Базовый CLI + свой поверх"), ("show", "Показать текущий")),
+            "/doctor": (("--ping", "Проверить ответ каждой модели"),),
+        }
+        if cmd_low in static_choices:
+            return [
+                (val, f"{val:<18}", desc)
+                for val, desc in static_choices[cmd_low]
+                if val.startswith(pref_low)
+            ]
+        if cmd_low in ("/read", "/diff", "/restore", "/undo"):
+            files = self._project_rel_files()
+            starts = [(rel, rel, size_s) for rel, size_s in files if rel.lower().startswith(pref_low)]
+            contains = [
+                (rel, rel, size_s)
+                for rel, size_s in files
+                if pref_low in rel.lower() and not rel.lower().startswith(pref_low)
+            ]
+            return (starts + contains)[:30]
+        if self._arg_completer is not None:
+            return self._arg_completer(cmd_low, prefix)
+        return []
+
     def _complete_items(self, text: str) -> List[Tuple[str, str, str]]:
         """Возвращает [(insert_text, display_label, description), ...] для меню дополнения."""
-        if text.startswith("/") and " " not in text:
-            all_cmds = [*_REPL_COMMAND_ITEMS, *self._custom_commands]
-            seen: set[str] = set()
-            items: List[Tuple[str, str, str]] = []
-            for cmd, desc in all_cmds:
-                if cmd in seen or not cmd.startswith(text):
-                    continue
-                seen.add(cmd)
-                items.append((cmd, f"{cmd:<18}", desc))
-            return items
+        if text.startswith("/"):
+            if " " not in text:
+                all_cmds = [*_REPL_COMMAND_ITEMS, *self._custom_commands]
+                seen: set[str] = set()
+                items: List[Tuple[str, str, str]] = []
+                for cmd, desc in all_cmds:
+                    if cmd in seen or not cmd.startswith(text):
+                        continue
+                    seen.add(cmd)
+                    items.append((cmd, f"{cmd:<18}", desc))
+                return items
+            cmd_part, _, rest = text.partition(" ")
+            if " " not in rest:
+                return self._complete_arg_items(cmd_part, rest)
+            return []
         if text.startswith("@"):
             prefix = text[1:].lower()
             files = self._project_rel_files()
@@ -273,8 +392,34 @@ class VazirUI:
                 st = buf.complete_state
                 if st is not None and st.current_completion is not None:
                     buf.apply_completion(st.current_completion)
+                elif ui_ref.submit_key == "ctrl+enter":
+                    buf.insert_text("\n")
+                elif buf.document.text_before_cursor.endswith("\\") and not buf.document.text_after_cursor:
+                    buf.delete_before_cursor(1)
+                    buf.insert_text("\n")
                 else:
                     buf.validate_and_handle()
+
+            @kb.add("escape", "enter")
+            def _(event) -> None:
+                buf = event.current_buffer
+                if ui_ref.submit_key == "ctrl+enter":
+                    buf.validate_and_handle()
+                else:
+                    buf.insert_text("\n")
+
+            @kb.add("c-j")
+            def _(event) -> None:
+                buf = event.current_buffer
+                if ui_ref.submit_key == "ctrl+enter":
+                    buf.validate_and_handle()
+                else:
+                    buf.insert_text("\n")
+
+            @kb.add("s-tab")
+            def _(event) -> None:
+                if ui_ref._on_shift_tab is not None:
+                    ui_ref._on_shift_tab()
 
             @kb.add("escape")
             def _(event) -> None:
@@ -296,6 +441,17 @@ class VazirUI:
                                 display_meta=desc,
                             )
                         return
+                    m_arg = re.match(r'^\s*(/[a-zA-Z_-]+)\s+([^\s]*)$', before)
+                    if m_arg:
+                        cmd_tok, arg_pref = m_arg.group(1), m_arg.group(2)
+                        for insert, label, desc in ui_ref._complete_items(f"{cmd_tok} {arg_pref}"):
+                            yield Completion(
+                                insert,
+                                start_position=-len(arg_pref),
+                                display=label,
+                                display_meta=desc,
+                            )
+                        return
                     m_file = re.search(r'(?:^|\s)(@([^\s@]*))$', before)
                     if m_file:
                         word = m_file.group(1)
@@ -307,6 +463,20 @@ class VazirUI:
                                 display_meta=desc,
                             )
 
+            def _bottom_toolbar():
+                ctx = ui_ref._prompt_ctx
+                if ctx.get("plan_mode"):
+                    mode_tag = "PLAN (read-only)"
+                elif ctx.get("confirm_edits"):
+                    mode_tag = "CONFIRM-EDITS"
+                else:
+                    mode_tag = "NORMAL"
+                if ui_ref.submit_key == "ctrl+enter":
+                    keys_hint = "Ctrl+Enter/Alt+Enter — отправить · Enter — новая строка"
+                else:
+                    keys_hint = "Enter — отправить · Alt+Enter / \\ — новая строка"
+                return f" [{mode_tag}] (Shift+Tab) · {keys_hint} · !cmd — shell "
+
             pt_style = Style.from_dict({
                 "completion-menu": "bg:default",
                 "completion-menu.completion": "bg:default #cbd5e1",
@@ -315,6 +485,7 @@ class VazirUI:
                 "completion-menu.meta.completion.current": "bg:#243447 #cbd5e1",
                 "scrollbar.background": "bg:default",
                 "scrollbar.button": "bg:#565f89",
+                "bottom-toolbar": "bg:default #6b7280",
             })
 
             self._pt_session = PromptSession(
@@ -322,7 +493,9 @@ class VazirUI:
                 completer=_ReplCompleter(),
                 complete_style=CompleteStyle.COLUMN,
                 complete_while_typing=True,
+                multiline=True,
                 reserve_space_for_menu=9,
+                bottom_toolbar=_bottom_toolbar,
                 key_bindings=kb,
                 style=pt_style,
             )
@@ -360,7 +533,7 @@ class VazirUI:
                 if config_path:
                     info.append(f"\nконфиг: {config_path}", style="dim")
                 if _HAS_PROMPT_TOOLKIT or os.name != "nt":
-                    info.append("\nподсказки: @файл · / команды (↑↓, Tab) · /help · --tui полный экран", style="dim")
+                    info.append("\nподсказки: @файл · / команды (↑↓, Tab) · /help", style="dim")
                 else:
                     info.append("\nподсказки: @файл · /help · pip install prompt_toolkit для меню /команд", style="dim")
 
@@ -633,15 +806,31 @@ class VazirUI:
             self._streaming = False
             self._stream_buf.clear()
 
-    def show_stats(self, steps: int, in_tok: int, out_tok: int, cost_usd: float, model: str = "") -> None:
+    def show_stats(
+        self,
+        steps: int,
+        in_tok: int,
+        out_tok: int,
+        cost_usd: float,
+        model: str = "",
+        *,
+        cached_tok: int = 0,
+        thinking_tok: int = 0,
+    ) -> None:
         with self._lock:
             self.stop_thinking()
             parts = []
             if model:
                 parts.append(model)
+            in_str = f"↑{fmt_tokens(in_tok)}"
+            if cached_tok > 0:
+                in_str += f" ({fmt_tokens(cached_tok)} cache)"
+            out_str = f"↓{fmt_tokens(out_tok)}"
+            if thinking_tok > 0:
+                out_str += f" ({fmt_tokens(thinking_tok)} think)"
             parts.extend([
                 f"шагов {steps}",
-                f"↑{fmt_tokens(in_tok)} ↓{fmt_tokens(out_tok)}",
+                f"{in_str} {out_str}",
                 f"${cost_usd:.4f}",
             ])
             line = " · ".join(parts)

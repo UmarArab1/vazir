@@ -8,10 +8,12 @@ from vazir.core.config import (
     DEFAULT_CLI_SYSTEM_PROMPT,
     DEFAULT_IGNORE_DIRS,
     DEFAULT_IGNORE_FILES,
+    DENIED_COMMAND_PATTERNS,
     MAX_CHECKPOINTS,
     MAX_NOTES_BYTES,
     MAX_TEXT_BYTES,
     MODEL_SELECTION_MODES,
+    PLAN_SAFE_COMMANDS,
     PROJECT_CONFIG_DIR_NAME,
     PROMPT_MODES,
     SAFE_COMMAND_PREFIXES,
@@ -35,7 +37,13 @@ from vazir.core.config import (
 )
 from vazir.core.safety import SafetyManager
 from vazir.core.security import is_allowed, is_secret, resolve_inside
-from vazir.core.sessions import SessionManager, SessionRecord
+from vazir.core.sessions import (
+    SessionManager,
+    SessionRecord,
+    extract_user_prompt_text,
+    session_to_state,
+    state_to_session,
+)
 
 __all__ = [
     "AI_DIR_NAME",
@@ -44,9 +52,11 @@ __all__ = [
     "COMMAND_TIMEOUT",
     "DEFAULT_IGNORE_DIRS",
     "DEFAULT_IGNORE_FILES",
+    "DENIED_COMMAND_PATTERNS",
     "MAX_CHECKPOINTS",
     "MAX_NOTES_BYTES",
     "MAX_TEXT_BYTES",
+    "PLAN_SAFE_COMMANDS",
     "SAFE_COMMAND_PREFIXES",
     "SECRET_EXTENSIONS",
     "SECRET_FILES_PATTERNS",
@@ -62,6 +72,9 @@ __all__ = [
     "SafetyManager",
     "SessionManager",
     "SessionRecord",
+    "extract_user_prompt_text",
+    "session_to_state",
+    "state_to_session",
     "UIConfig",
     "VazirConfig",
     "DoctorCheck",

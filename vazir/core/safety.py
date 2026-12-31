@@ -4,7 +4,7 @@ import json
 import shutil
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from vazir.core.config import BACKUP_DIR_NAME, MAX_CHECKPOINTS
 from vazir.core.security import resolve_inside
@@ -204,3 +204,56 @@ class SafetyManager:
         remaining = len(cls._checkpoints(root))
         all_logs.append(f"Rewind к [{checkpoint_id}] завершен! Доступно ещё откатов: {remaining}")
         return True, "\n".join(all_logs)
+
+    @classmethod
+    def restore_file(
+        cls,
+        root: Path,
+        rel_path: str,
+        checkpoint_id: Optional[str] = None,
+    ) -> Tuple[bool, str]:
+        """Восстанавливает один файл из указанного или последнего содержащего его чекпоинта."""
+        target = resolve_inside(root, rel_path)
+        if target is None:
+            return False, f"Небезопасный или недопустимый путь: {rel_path}"
+        rel = target.relative_to(root.resolve()).as_posix()
+
+        checkpoints = cls._checkpoints(root)
+        if checkpoint_id is not None:
+            cp = next((c for c in checkpoints if c.name == checkpoint_id), None)
+            if cp is None:
+                return False, f"Чекпоинт [{checkpoint_id}] не найден."
+            candidates = [cp]
+        else:
+            if not checkpoints:
+                return False, "Нет доступных чекпоинтов для восстановления."
+            candidates = list(reversed(checkpoints))
+
+        for cp in candidates:
+            meta_file = cp / "meta.json"
+            if not meta_file.is_file():
+                continue
+            try:
+                meta = json.loads(meta_file.read_text(encoding='utf-8'))
+            except (OSError, ValueError):
+                continue
+            for item in meta.get("files", []):
+                if str(item.get("path", "")) != rel:
+                    continue
+                if item.get("action") == "restore":
+                    src = cp / "files" / rel
+                    if not src.is_file():
+                        src = cp / rel
+                    if not src.is_file():
+                        return False, f"Резервная копия '{rel}' в чекпоинте [{cp.name}] не найдена."
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src, target)
+                    return True, f"Файл '{rel}' восстановлен из чекпоинта [{cp.name}]."
+                if target.is_file():
+                    target.unlink()
+                    return True, f"Созданный файл '{rel}' удалён по чекпоинту [{cp.name}]."
+                return True, f"Файл '{rel}' уже отсутствует (чекпоинт [{cp.name}])."
+
+        if checkpoint_id is not None:
+            return False, f"Файл '{rel}' не найден в чекпоинте [{checkpoint_id}]."
+        return False, f"Файл '{rel}' не найден ни в одном чекпоинте."

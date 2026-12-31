@@ -1,0 +1,9 @@
+{
+  "active_prompt": "default",
+  "custom_prompt": "",
+  "summary_system_prompt": "You concisely summarize coding agent logs.",
+  "summary_user_prefix": "Summarize these earlier agent steps concisely in 5-8 bullet points, keeping file paths, function names, edits made, and errors:\n\n",
+  "plan_mode_instructions": "[PLAN MODE — READ ONLY]\nFile modifications (write_file, apply_patch, replace_symbol, move_file, delete_file) and mutating shell commands are disabled. Inspect the repository thoroughly and produce a clear, actionable plan without attempting edits.",
+  "verify_fail_prefix": "Verification failed. Fix the issues:",
+  "loop_hint": "\n\n[LOOP HINT] Повторный вызов инструмента не дал прогресса. Перечитай нужный участок файла через read_file вместо повторного патча или измени подход."
+}

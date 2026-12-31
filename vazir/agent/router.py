@@ -12,14 +12,18 @@ import urllib.request
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from vazir.core.config import MODEL_SELECTION_MODES, THINKING_LEVELS, ModelConfig
+from vazir.core.config import (
+    ANTHROPIC_THINKING_BUDGETS,
+    DEFAULT_COOLDOWN_SEC,
+    DEFAULT_SUMMARY_SYSTEM_PROMPT,
+    DEFAULT_SUMMARY_USER_PREFIX,
+    GEMINI_THINKING_BUDGETS,
+    MODEL_SELECTION_MODES,
+    THINKING_LEVELS,
+    ModelConfig,
+)
 
-_GEMINI_THINKING_BUDGETS: Dict[str, int] = {
-    "off": 0,
-    "low": 1024,
-    "medium": 4096,
-    "high": 16384,
-}
+_GEMINI_THINKING_BUDGETS: Dict[str, int] = GEMINI_THINKING_BUDGETS
 
 def _is_gemini_legacy_budget_model(model_name: str) -> bool:
     m = model_name.lower().removeprefix("models/")
@@ -58,11 +62,7 @@ def _build_gemini_thinking_config(model_name: str, level: str, *, include_though
     if include_thoughts:
         cfg["includeThoughts"] = True
     return cfg
-_ANTHROPIC_THINKING_BUDGETS: Dict[str, int] = {
-    "low": 1024,
-    "medium": 4096,
-    "high": 12288,
-}
+_ANTHROPIC_THINKING_BUDGETS: Dict[str, int] = ANTHROPIC_THINKING_BUDGETS
 _GEMINI_DROP_SCHEMA_KEYS = frozenset({
     "default", "additionalProperties", "$schema", "title", "$defs", "definitions", "examples",
 })
@@ -122,6 +122,7 @@ class LLMResponse:
     input_tokens: int = 0
     output_tokens: int = 0
     cached_tokens: int = 0
+    thinking_tokens: int = 0
     cost_usd: float = 0.0
     raw: Dict[str, Any] = field(default_factory=dict)
 
@@ -147,6 +148,7 @@ class ModelRouter:
         selection_mode: str = "auto",
         allow_fallback: bool = True,
         thinking_level: str = "auto",
+        cooldown_sec: int = DEFAULT_COOLDOWN_SEC,
         max_retries: int = 2,
         retry_base_delay: float = 0.5,
     ) -> None:
@@ -156,10 +158,25 @@ class ModelRouter:
         self.selection_mode = selection_mode if selection_mode in MODEL_SELECTION_MODES else "auto"
         self.allow_fallback = allow_fallback
         self.thinking_level = thinking_level if thinking_level in THINKING_LEVELS else "auto"
+        self.cooldown_sec = max(0, cooldown_sec)
+        self._cooldowns: Dict[str, float] = {}
         self.max_retries = max(0, max_retries)
         self.retry_base_delay = max(0.0, retry_base_delay)
         if active_model:
             self.select_model(active_model)
+
+    def mark_cooldown(self, model_name: str) -> None:
+        if self.cooldown_sec > 0:
+            self._cooldowns[model_name] = time.monotonic() + self.cooldown_sec
+
+    def is_cooled_down(self, model_name: str) -> bool:
+        until = self._cooldowns.get(model_name)
+        if until is None:
+            return False
+        if time.monotonic() >= until:
+            self._cooldowns.pop(model_name, None)
+            return False
+        return True
 
     def set_thinking_level(self, level: str) -> Tuple[bool, str]:
         norm = level.strip().lower()
@@ -258,6 +275,13 @@ class ModelRouter:
         known = ", ".join(m.name for m in self.models if m.enabled) or "(пусто)"
         return False, f"Модель или провайдер '{target}' не найдены. Доступные: {known}"
 
+    def _apply_cooldown_order(self, candidates: List[ModelConfig]) -> List[ModelConfig]:
+        if self.cooldown_sec <= 0 or len(candidates) <= 1:
+            return candidates
+        healthy = [c for c in candidates if not self.is_cooled_down(c.name)]
+        cooled = [c for c in candidates if self.is_cooled_down(c.name)]
+        return healthy + cooled
+
     def available_models(self) -> List[ModelConfig]:
         """Возвращает включённые модели в порядке приоритета, для которых есть ключ API."""
         ready: List[ModelConfig] = []
@@ -271,28 +295,32 @@ class ModelRouter:
         if self.active_model:
             pinned = [cfg for cfg in ready if cfg.name == self.active_model]
             if not pinned:
-                return [] if not self.allow_fallback else ready
+                return [] if not self.allow_fallback else self._apply_cooldown_order(ready)
             if not self.allow_fallback:
                 return pinned
-            return pinned + [cfg for cfg in ready if cfg.name != self.active_model]
+            rest = [cfg for cfg in ready if cfg.name != self.active_model]
+            return pinned + self._apply_cooldown_order(rest)
 
         if self.active_provider:
             prov = [cfg for cfg in ready if cfg.provider.lower() == self.active_provider]
             if not prov:
-                return [] if not self.allow_fallback else ready
+                return [] if not self.allow_fallback else self._apply_cooldown_order(ready)
             if not self.allow_fallback:
                 return prov
-            return prov + [cfg for cfg in ready if cfg.provider.lower() != self.active_provider]
+            rest = [cfg for cfg in ready if cfg.provider.lower() != self.active_provider]
+            return self._apply_cooldown_order(prov) + self._apply_cooldown_order(rest)
 
         if self.selection_mode == "primary":
             primary = [cfg for cfg in ready if cfg.tier == "primary"]
             rest = [cfg for cfg in ready if cfg.tier != "primary"]
-            return primary if (primary and not self.allow_fallback) else (primary + rest)
+            ordered = primary if (primary and not self.allow_fallback) else (primary + rest)
+            return self._apply_cooldown_order(ordered)
         if self.selection_mode == "fast":
             fast = [cfg for cfg in ready if cfg.tier == "fast"]
             rest = [cfg for cfg in ready if cfg.tier != "fast"]
-            return fast if (fast and not self.allow_fallback) else (fast + rest)
-        return ready
+            ordered = fast if (fast and not self.allow_fallback) else (fast + rest)
+            return self._apply_cooldown_order(ordered)
+        return self._apply_cooldown_order(ready)
 
     def fast_models(self) -> List[ModelConfig]:
         """Возвращает доступные модели уровня fast (для фоновых задач и сжатия истории)."""
@@ -329,13 +357,9 @@ class ModelRouter:
         candidates = self.fast_models()
         if not candidates or not transcript.strip():
             return None
-        prompt = (
-            "Summarize these earlier agent steps concisely in 5-8 bullet points, "
-            "keeping file paths, function names, edits made, and errors:\n\n"
-            + transcript[:12_000]
-        )
+        prompt = DEFAULT_SUMMARY_USER_PREFIX + transcript[:12_000]
         msgs = [
-            LLMMessage(role="system", content="You concisely summarize coding agent logs."),
+            LLMMessage(role="system", content=DEFAULT_SUMMARY_SYSTEM_PROMPT),
             LLMMessage(role="user", content=prompt),
         ]
         for cfg in candidates:
@@ -488,10 +512,13 @@ class ModelRouter:
             except TaskCancelled:
                 raise
             except _ProviderHTTPError as e:
+                if e.retriable or e.status_code >= 500:
+                    self.mark_cooldown(cfg.name)
                 errors.append(f"{cfg.name} ({cfg.provider}): {e}")
                 if not e.allow_fallback or not self.allow_fallback:
                     break
             except self._TRANSIENT_ERRORS as e:
+                self.mark_cooldown(cfg.name)
                 errors.append(f"{cfg.name} ({cfg.provider}): {self._format_error(cfg, e)}")
                 if not self.allow_fallback:
                     break
@@ -563,10 +590,13 @@ class ModelRouter:
             except TaskCancelled:
                 raise
             except _ProviderHTTPError as e:
+                if e.retriable or e.status_code >= 500:
+                    self.mark_cooldown(cfg.name)
                 errors.append(f"{cfg.name} ({cfg.provider}): {e}")
                 if emitted or not e.allow_fallback or not self.allow_fallback:
                     break
             except self._TRANSIENT_ERRORS as e:
+                self.mark_cooldown(cfg.name)
                 errors.append(f"{cfg.name} ({cfg.provider}): {self._format_error(cfg, e)}")
                 if emitted or not self.allow_fallback:
                     break
@@ -756,6 +786,7 @@ class ModelRouter:
         in_tok = int(usage.get("prompt_tokens", 0))
         out_tok = int(usage.get("completion_tokens", 0))
         cached = int((usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0))
+        think_tok = int((usage.get("completion_tokens_details") or {}).get("reasoning_tokens", 0))
         thinking = str(choice.get("reasoning_content") or choice.get("reasoning") or "")
         return LLMResponse(
             model_name=cfg.name,
@@ -767,6 +798,7 @@ class ModelRouter:
             input_tokens=in_tok,
             output_tokens=out_tok,
             cached_tokens=cached,
+            thinking_tokens=think_tok,
             cost_usd=self._estimate_cost(cfg, in_tok, out_tok),
             raw=data,
         )
@@ -792,6 +824,7 @@ class ModelRouter:
         in_tok = 0
         out_tok = 0
         cached = 0
+        think_tok = 0
         finish_reason = ""
 
         with self._open_stream(url, payload, headers, cfg.timeout) as resp:
@@ -812,6 +845,7 @@ class ModelRouter:
                     in_tok = int(chunk["usage"].get("prompt_tokens", in_tok))
                     out_tok = int(chunk["usage"].get("completion_tokens", out_tok))
                     cached = int((chunk["usage"].get("prompt_tokens_details") or {}).get("cached_tokens", cached))
+                    think_tok = int((chunk["usage"].get("completion_tokens_details") or {}).get("reasoning_tokens", think_tok))
                 choices = chunk.get("choices") or []
                 if not choices:
                     continue
@@ -871,6 +905,7 @@ class ModelRouter:
             input_tokens=in_tok,
             output_tokens=out_tok,
             cached_tokens=cached,
+            thinking_tokens=think_tok,
             cost_usd=self._estimate_cost(cfg, in_tok, out_tok),
         )
 
@@ -1339,7 +1374,8 @@ class ModelRouter:
 
         usage = data.get("usageMetadata") or {}
         in_tok = int(usage.get("promptTokenCount", 0))
-        out_tok = int(usage.get("candidatesTokenCount", 0)) + int(usage.get("thoughtsTokenCount", 0))
+        think_tok = int(usage.get("thoughtsTokenCount", 0))
+        out_tok = int(usage.get("candidatesTokenCount", 0)) + think_tok
         return LLMResponse(
             model_name=cfg.name,
             provider=cfg.provider,
@@ -1349,6 +1385,7 @@ class ModelRouter:
             tool_calls=tcalls,
             input_tokens=in_tok,
             output_tokens=out_tok,
+            thinking_tokens=think_tok,
             cost_usd=self._estimate_cost(cfg, in_tok, out_tok),
             raw=data,
         )
@@ -1372,6 +1409,7 @@ class ModelRouter:
         tcalls: List[ToolCall] = []
         in_tok = 0
         out_tok = 0
+        think_tok = 0
         finish_reason = ""
 
         with self._open_stream(url, payload, headers, cfg.timeout) as resp:
@@ -1408,6 +1446,7 @@ class ModelRouter:
                 if isinstance(chunk.get("usageMetadata"), dict):
                     usage = chunk["usageMetadata"]
                     in_tok = int(usage.get("promptTokenCount", in_tok))
+                    think_tok = int(usage.get("thoughtsTokenCount", 0)) or think_tok
                     out_tok = (
                         int(usage.get("candidatesTokenCount", 0))
                         + int(usage.get("thoughtsTokenCount", 0))

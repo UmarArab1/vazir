@@ -15,13 +15,32 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Deque, Dict, Iterable, List, Optional, Tuple, Union
 
-from vazir.core.config import COMMAND_TIMEOUT, SAFE_COMMAND_PREFIXES, SHELL_META
+from vazir.core.config import (
+    COMMAND_TIMEOUT,
+    DENIED_COMMAND_PATTERNS,
+    SAFE_COMMAND_PREFIXES,
+    SHELL_META,
+)
 
 _WIN_UNSAFE_CHARS = re.compile(r'[%^]')
 
 
 class ExecutionRunner:
     """Выполняет проверочные команды с белым списком и поддержкой стриминга."""
+
+    @staticmethod
+    def is_denied(cmd: str, extra_patterns: Optional[Iterable[str]] = None) -> Optional[str]:
+        norm = " ".join(cmd.strip().lower().split())
+        if not norm:
+            return None
+        patterns = set(DENIED_COMMAND_PATTERNS)
+        if extra_patterns:
+            patterns |= set(extra_patterns)
+        for pat in sorted(patterns):
+            p_norm = " ".join(pat.strip().lower().split())
+            if p_norm and p_norm in norm:
+                return pat
+        return None
 
     @staticmethod
     def is_trusted(cmd: str, extra_prefixes: Optional[Iterable[str]] = None) -> bool:
@@ -113,6 +132,7 @@ class ExecutionRunner:
         *,
         timeout: int = COMMAND_TIMEOUT,
         extra_prefixes: Optional[Iterable[str]] = None,
+        denied_patterns: Optional[Iterable[str]] = None,
         auto_confirm: bool = False,
         confirm_fn: Optional[Callable[[str], bool]] = None,
         cancel_event: Optional[threading.Event] = None,
@@ -124,6 +144,7 @@ class ExecutionRunner:
             on_line=None,
             timeout=timeout,
             extra_prefixes=extra_prefixes,
+            denied_patterns=denied_patterns,
             auto_confirm=auto_confirm,
             confirm_fn=confirm_fn,
             cancel_event=cancel_event,
@@ -138,6 +159,7 @@ class ExecutionRunner:
         on_line: Optional[Callable[[str], None]] = None,
         timeout: int = COMMAND_TIMEOUT,
         extra_prefixes: Optional[Iterable[str]] = None,
+        denied_patterns: Optional[Iterable[str]] = None,
         auto_confirm: bool = False,
         confirm_fn: Optional[Callable[[str], bool]] = None,
         cancel_event: Optional[threading.Event] = None,
@@ -148,6 +170,9 @@ class ExecutionRunner:
             return False, "Empty command."
         if cancel_event is not None and cancel_event.is_set():
             return False, "❌ CANCELLED: Выполнение команды прервано пользователем."
+        denied = cls.is_denied(cmd, denied_patterns)
+        if denied is not None:
+            return False, f"Execution denied: dangerous command pattern '{denied}'."
 
         allowed, reason, trusted = cls._authorize(
             cmd,

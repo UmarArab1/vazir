@@ -301,3 +301,122 @@ def test_safety_blocks_malicious_meta_paths(tmp_path: Path):
     ok, _ = SafetyManager.rollback(tmp_path)
     assert ok
     assert outside.read_text(encoding="utf-8") == "keep"
+
+
+def test_safety_restore_file_single_and_unsafe(tmp_path: Path):
+    f1 = tmp_path / "f1.txt"
+    f2 = tmp_path / "f2.txt"
+    f1.write_text("one", encoding="utf-8")
+    cp1 = SafetyManager.create_checkpoint(tmp_path, [f1, f2], label="cp1")
+    f1.write_text("two", encoding="utf-8")
+    f2.write_text("created", encoding="utf-8")
+
+    ok_bad, _ = SafetyManager.restore_file(tmp_path, "../escape.txt")
+    assert not ok_bad
+
+    ok1, msg1 = SafetyManager.restore_file(tmp_path, "f1.txt", cp1)
+    assert ok1, msg1
+    assert f1.read_text(encoding="utf-8") == "one"
+    assert f2.read_text(encoding="utf-8") == "created"
+
+    ok2, msg2 = SafetyManager.restore_file(tmp_path, "f2.txt")
+    assert ok2, msg2
+    assert not f2.exists()
+
+
+def test_sessions_helpers_roundtrip_from_core(tmp_path: Path):
+    from vazir.agent.loop import AgentState
+    from vazir.agent.router import LLMMessage, ModelRouter
+    from vazir.core.sessions import (
+        SessionRecord,
+        extract_user_prompt_text,
+        session_to_state,
+        state_to_session,
+    )
+
+    raw = "[AUTO CONTEXT MAP (depth=2)]\nproj/\n└── a.py\n\n[USER TASK]\nFix bug\n\n[ATTACHED FILE: a.py]\nx = 1"
+    assert extract_user_prompt_text(raw) == "Fix bug"
+
+    cfg = VazirConfig()
+    router = ModelRouter(cfg.models)
+    state = AgentState(messages=[
+        LLMMessage(role="system", content="sys"),
+        LLMMessage(role="user", content=raw),
+    ])
+    rec = SessionRecord(id="r1")
+    state_to_session(rec, state, router, cfg)
+    assert rec.title == "Fix bug"
+    restored = session_to_state(rec, "sys")
+    assert restored.messages[-1].content == raw
+
+
+def test_doctor_ping_models(tmp_path: Path, monkeypatch):
+    from vazir.agent.router import LLMResponse, ModelRouter
+    from vazir.core.config import ModelConfig
+    from vazir.tools.lsp import LSPManager
+
+    monkeypatch.setenv("OPENAI_API_KEY", "ok")
+    cfg = VazirConfig(models=[
+        ModelConfig(name="oa", provider="openai", model="gpt-4.1", api_key_env="OPENAI_API_KEY"),
+        ModelConfig(name="oll", provider="ollama", model="qwen2.5-coder:7b"),
+    ])
+    router = ModelRouter(cfg.models)
+    monkeypatch.setattr(
+        router,
+        "_call_provider",
+        lambda c, m, t=None, **kw: LLMResponse(model_name=c.name, provider=c.provider, model=c.model, content="OK"),
+    )
+    checks = run_doctor(tmp_path, cfg, router, LSPManager(tmp_path), ping=True)
+    assert any(c.category == "ping" and c.status == "OK" and "oa" in c.message for c in checks)
+    assert any(c.category == "ping" and c.status == "WARN" and "локальная Ollama не запущена" in c.message for c in checks)
+
+
+def test_defaults_denied_commands_cooldown_and_budget_warn(tmp_path: Path, monkeypatch):
+    from vazir.agent.loop import AgentLoop
+    from vazir.agent.router import LLMResponse, ModelRouter
+    from vazir.core.config import (
+        DEFAULT_CLI_SYSTEM_PROMPT,
+        DENIED_COMMAND_PATTERNS,
+        ModelConfig,
+    )
+    from vazir.tools.runner import ExecutionRunner
+
+    assert "CLI" in DEFAULT_CLI_SYSTEM_PROMPT
+    assert "rm -rf /" in DENIED_COMMAND_PATTERNS
+
+    ok_den, msg_den = ExecutionRunner.run_streaming("rm -rf /", tmp_path, auto_confirm=True)
+    assert not ok_den and "dangerous command pattern" in msg_den
+
+    monkeypatch.setenv("OPENAI_API_KEY", "ok")
+    models = [
+        ModelConfig(name="m1", provider="openai", model="gpt-4.1", api_key_env="OPENAI_API_KEY", priority=1),
+        ModelConfig(name="m2", provider="openai", model="gpt-4.1-mini", api_key_env="OPENAI_API_KEY", priority=2),
+    ]
+    router = ModelRouter(models, cooldown_sec=60, max_retries=0)
+    router.mark_cooldown("m1")
+    assert [m.name for m in router.available_models()] == ["m2", "m1"]
+
+    class _WarnRouter(ModelRouter):
+        def __init__(self) -> None:
+            super().__init__([])
+            self._resps = [
+                LLMResponse(model_name="m", provider="ollama", model="m", content="step1", cost_usd=0.85, tool_calls=[]),
+            ]
+
+        def chat(self, messages, tools=None, **kw):
+            return self._resps.pop(0)
+
+    cfg = VazirConfig(
+        models=[ModelConfig(name="m", provider="ollama", model="m")],
+        budget=load_config(tmp_path, include_user_config=False).budget,
+    )
+    cfg.budget.max_cost_usd = 1.0
+    cfg.budget.budget_warn_ratio = 0.8
+    cfg.project.auto_context_map = False
+    cfg.project.auto_lsp_check = False
+
+    events = []
+    loop = AgentLoop(tmp_path, cfg, router=_WarnRouter(), on_event=lambda k, m: events.append((k, m)))
+    ans, _ = loop.run("check budget warn")
+    assert ans == "step1"
+    assert any(k == "budget" and "80%+" in m for k, m in events)

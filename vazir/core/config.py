@@ -13,44 +13,82 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-DEFAULT_IGNORE_DIRS: Set[str] = {
+_DEFAULTS_DIR = Path(__file__).resolve().parent.parent / "defaults"
+
+
+def _load_default_text(filename: str, fallback: str) -> str:
+    path = _DEFAULTS_DIR / filename
+    try:
+        text = path.read_text(encoding='utf-8-sig').strip()
+        return text or fallback
+    except OSError:
+        return fallback
+
+
+def _load_default_json(filename: str) -> Dict[str, Any]:
+    path = _DEFAULTS_DIR / filename
+    try:
+        data = json.loads(path.read_text(encoding='utf-8-sig'))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+_SECURITY_DEFAULTS = _load_default_json("security.json")
+_MODELS_DEFAULTS = _load_default_json("models.json")
+_CLI_DEFAULTS = _load_default_json("cli.json")
+_PROMPTS_DEFAULTS = _load_default_json("prompts.json")
+
+DEFAULT_IGNORE_DIRS: Set[str] = set(_SECURITY_DEFAULTS.get("ignore_dirs") or {
     '.git', '.svn', '.hg', '__pycache__', 'node_modules', 'build', 'dist',
     'venv', '.venv', 'env', '.idea', '.vscode', 'obj', 'bin', '.dart_tool',
     '.gradle', 'gradle', 'target', 'vendor', 'Pods', '.next', '.nuxt',
     'coverage', '.pytest_cache', '.mypy_cache', '.ai_backups', '.ai',
     'AppData', 'Application Data', 'Local Settings', 'Cookies',
     'NetHood', 'PrintHood', 'Recent', 'SendTo', 'Templates', 'Start Menu',
-}
+})
 
-DEFAULT_IGNORE_FILES: Set[str] = {
+DEFAULT_IGNORE_FILES: Set[str] = set(_SECURITY_DEFAULTS.get("ignore_files") or {
     'package-lock.json', 'yarn.lock', 'pnpm-lock.yaml', 'composer.lock',
     'Cargo.lock', 'poetry.lock', 'Gemfile.lock', 'pubspec.lock',
-}
+})
 
-SECRET_FILES_PATTERNS: Set[str] = {
+SECRET_FILES_PATTERNS: Set[str] = set(_SECURITY_DEFAULTS.get("secret_files") or {
     '.env', '.env.local', '.env.development', '.env.dev', '.env.staging',
     '.env.test', '.env.production', '.env.prod', 'id_rsa', 'id_ed25519',
     'id_dsa', 'id_ecdsa', 'serviceaccountkey.json', 'credentials.json',
     '.npmrc', '.pypirc', '.netrc',
-}
-SECRET_EXTENSIONS: Set[str] = {'.pem', '.key', '.p12', '.pfx', '.keystore', '.jks'}
+})
+SECRET_EXTENSIONS: Set[str] = set(_SECURITY_DEFAULTS.get("secret_extensions") or {
+    '.pem', '.key', '.p12', '.pfx', '.keystore', '.jks',
+})
 
-CODE_EXTENSIONS: Set[str] = {
+CODE_EXTENSIONS: Set[str] = set(_SECURITY_DEFAULTS.get("code_extensions") or {
     '.dart', '.py', '.js', '.jsx', '.ts', '.tsx', '.vue', '.svelte',
     '.html', '.css', '.scss', '.go', '.rs', '.java', '.kt', '.kts',
     '.scala', '.groovy', '.gradle', '.c', '.cpp', '.h', '.hpp', '.cc',
     '.cs', '.swift', '.php', '.rb', '.json', '.yaml', '.yml', '.toml',
     '.xml', '.sql', '.md', '.proto', '.asm', '.s', '.ld', '.glsl', '.vert',
     '.frag', '.sh', '.bat', '.ps1',
-}
+})
 
-SAFE_COMMAND_PREFIXES: Set[str] = {
+SAFE_COMMAND_PREFIXES: Set[str] = set(_SECURITY_DEFAULTS.get("safe_command_prefixes") or {
     'make', 'ninja', 'cmake', 'pytest', 'python -m unittest', 'npm test',
     'npm run', 'cargo test', 'cargo check', 'cargo build',
     'flutter test', 'flutter analyze', 'flutter build', 'go test', 'go vet',
     'golangci-lint', 'tsc', 'ruff', 'black --check', 'mvn test',
     'gradle test', 'git diff', 'git status',
-}
+})
+
+PLAN_SAFE_COMMANDS: Tuple[str, ...] = tuple(_SECURITY_DEFAULTS.get("plan_safe_commands") or (
+    "git status", "git diff", "git log", "pytest", "python -m unittest",
+    "ruff", "black --check", "go vet", "flutter analyze", "tsc",
+))
+
+DENIED_COMMAND_PATTERNS: Set[str] = set(_SECURITY_DEFAULTS.get("denied_command_patterns") or {
+    "rm -rf /", "rm -rf ~", "git reset --hard", "git push --force",
+    "git push -f", "git clean -fd", "mkfs", "dd if=",
+})
 
 SHELL_META = re.compile(r'[;&|`$<>\r\n\x00]')
 
@@ -66,16 +104,52 @@ CONFIG_FILE_CANDIDATES: Tuple[str, ...] = (
 MODEL_SELECTION_MODES: Tuple[str, ...] = ("auto", "primary", "fast", "manual")
 PROMPT_MODES: Tuple[str, ...] = ("default", "custom")
 THINKING_LEVELS: Tuple[str, ...] = ("auto", "off", "low", "medium", "high")
-REPO_RULE_FILES: Tuple[str, ...] = ("VAZIR.md", "AGENTS.md")
-COMPAT_RULE_FILES: Tuple[str, ...] = ("CLAUDE.md", "GEMINI.md")
+REPO_RULE_FILES: Tuple[str, ...] = tuple(_SECURITY_DEFAULTS.get("repo_rule_files") or ("VAZIR.md", "AGENTS.md"))
+COMPAT_RULE_FILES: Tuple[str, ...] = tuple(_SECURITY_DEFAULTS.get("compat_rule_files") or ("CLAUDE.md", "GEMINI.md"))
 
-DEFAULT_CLI_SYSTEM_PROMPT = (
-    "You are vazir, an autonomous coding agent operating inside a local repository via CLI/TUI. "
+DEFAULT_CLI_SYSTEM_PROMPT = _load_default_text(
+    "system_prompt.md",
+    "You are vazir, an autonomous coding agent operating inside a local repository via CLI. "
     "Explore first with get_map, find_files, get_skeleton (supports with_deps and returns line ranges), "
     "grep, and read_file; for code analysis, review, or explanation questions without edits, read the relevant "
     "source files before answering and do not run tests unless asked or after making edits; "
-    "prefer apply_patch (search/replace, edits array, or start_line/end_line) and move_file for targeted changes; "
-    "verify edits via LSP feedback and run_command (tests/linters) before finishing; stay concise."
+    "prefer apply_patch (search/replace, edits array, or start_line/end_line), replace_symbol, and move_file for targeted changes; "
+    "verify edits via LSP feedback and run_command (tests/linters) before finishing; stay concise.",
+)
+
+DEFAULT_COOLDOWN_SEC = max(0, int(_MODELS_DEFAULTS.get("cooldown_sec", 90)))
+GEMINI_THINKING_BUDGETS: Dict[str, int] = {
+    str(k): int(v)
+    for k, v in (_MODELS_DEFAULTS.get("gemini_thinking_budgets") or {
+        "off": 0, "low": 1024, "medium": 4096, "high": 16384,
+    }).items()
+}
+ANTHROPIC_THINKING_BUDGETS: Dict[str, int] = {
+    str(k): int(v)
+    for k, v in (_MODELS_DEFAULTS.get("anthropic_thinking_budgets") or {
+        "low": 1024, "medium": 4096, "high": 12288,
+    }).items()
+}
+
+DEFAULT_SUMMARY_SYSTEM_PROMPT = str(
+    _PROMPTS_DEFAULTS.get("summary_system_prompt") or "You concisely summarize coding agent logs."
+)
+DEFAULT_SUMMARY_USER_PREFIX = str(
+    _PROMPTS_DEFAULTS.get("summary_user_prefix")
+    or "Summarize these earlier agent steps concisely in 5-8 bullet points, keeping file paths, function names, edits made, and errors:\n\n"
+)
+DEFAULT_PLAN_MODE_INSTRUCTIONS = str(
+    _PROMPTS_DEFAULTS.get("plan_mode_instructions")
+    or "[PLAN MODE — READ ONLY]\nFile modifications (write_file, apply_patch, replace_symbol, move_file, delete_file) "
+    "and mutating shell commands are disabled. Inspect the repository thoroughly and produce "
+    "a clear, actionable plan without attempting edits."
+)
+DEFAULT_VERIFY_FAIL_PREFIX = str(
+    _PROMPTS_DEFAULTS.get("verify_fail_prefix") or "Verification failed. Fix the issues:"
+)
+DEFAULT_LOOP_HINT = str(
+    _PROMPTS_DEFAULTS.get("loop_hint")
+    or "\n\n[LOOP HINT] Повторный вызов инструмента не дал прогресса. Перечитай нужный участок файла через read_file вместо повторного патча или измени подход."
 )
 
 MAX_CHECKPOINTS = 20
@@ -84,11 +158,14 @@ MAX_NOTES_BYTES = 20_000
 COMMAND_TIMEOUT = 120
 
 _DEFAULT_PROVIDER_HOSTS: Dict[str, Set[str]] = {
-    "openai": {"api.openai.com"},
-    "anthropic": {"api.anthropic.com"},
-    "gemini": {"generativelanguage.googleapis.com"},
-    "openrouter": {"openrouter.ai"},
-    "ollama": {"localhost", "127.0.0.1", "::1"},
+    str(k): set(v)
+    for k, v in (_MODELS_DEFAULTS.get("default_provider_hosts") or {
+        "openai": ["api.openai.com"],
+        "anthropic": ["api.anthropic.com"],
+        "gemini": ["generativelanguage.googleapis.com"],
+        "openrouter": ["openrouter.ai"],
+        "ollama": ["localhost", "127.0.0.1", "::1"],
+    }).items()
 }
 
 
@@ -120,12 +197,18 @@ class ModelConfig:
         return val
 
 
+_CLI_UI_DEFAULTS: Dict[str, Any] = _CLI_DEFAULTS.get("ui") if isinstance(_CLI_DEFAULTS.get("ui"), dict) else {}
+_CLI_BUDGET_DEFAULTS: Dict[str, Any] = _CLI_DEFAULTS.get("budget") if isinstance(_CLI_DEFAULTS.get("budget"), dict) else {}
+_CLI_PROJECT_DEFAULTS: Dict[str, Any] = _CLI_DEFAULTS.get("project") if isinstance(_CLI_DEFAULTS.get("project"), dict) else {}
+
+
 @dataclass
 class BudgetConfig:
-    max_steps: int = 20
-    max_cost_usd: float = 1.0
-    max_context_tokens: int = 120_000
-    max_tool_output_chars: int = 16_000
+    max_steps: int = int(_CLI_BUDGET_DEFAULTS.get("max_steps", 20))
+    max_cost_usd: float = float(_CLI_BUDGET_DEFAULTS.get("max_cost_usd", 1.0))
+    budget_warn_ratio: float = float(_CLI_BUDGET_DEFAULTS.get("budget_warn_ratio", 0.8))
+    max_context_tokens: int = int(_CLI_BUDGET_DEFAULTS.get("max_context_tokens", 120_000))
+    max_tool_output_chars: int = int(_CLI_BUDGET_DEFAULTS.get("max_tool_output_chars", 16_000))
 
 
 @dataclass
@@ -133,21 +216,26 @@ class ProjectConfig:
     ignore_dirs: Set[str] = field(default_factory=lambda: set(DEFAULT_IGNORE_DIRS))
     ignore_files: Set[str] = field(default_factory=lambda: set(DEFAULT_IGNORE_FILES))
     safe_command_prefixes: Set[str] = field(default_factory=lambda: set(SAFE_COMMAND_PREFIXES))
-    verification_commands: List[str] = field(default_factory=list)
-    notes_enabled: bool = True
-    auto_lsp_check: bool = True
-    auto_context_map: bool = True
-    confirm_edits: bool = False
-    max_checkpoints: int = MAX_CHECKPOINTS
-    command_timeout: int = COMMAND_TIMEOUT
+    denied_command_patterns: Set[str] = field(default_factory=lambda: set(DENIED_COMMAND_PATTERNS))
+    verification_commands: List[str] = field(default_factory=lambda: list(_CLI_PROJECT_DEFAULTS.get("verification_commands") or []))
+    notes_enabled: bool = bool(_CLI_PROJECT_DEFAULTS.get("notes_enabled", True))
+    auto_lsp_check: bool = bool(_CLI_PROJECT_DEFAULTS.get("auto_lsp_check", True))
+    auto_context_map: bool = bool(_CLI_PROJECT_DEFAULTS.get("auto_context_map", True))
+    confirm_edits: bool = bool(_CLI_PROJECT_DEFAULTS.get("confirm_edits", False))
+    max_checkpoints: int = int(_CLI_PROJECT_DEFAULTS.get("max_checkpoints", MAX_CHECKPOINTS))
+    command_timeout: int = int(_CLI_PROJECT_DEFAULTS.get("command_timeout", COMMAND_TIMEOUT))
 
 
 @dataclass
 class UIConfig:
-    mode: str = "cli"  # "cli" | "tui" | "classic" | "plain"
-    mouse_enabled: bool = False
-    show_logo: bool = True
-    max_history: int = 500
+    mode: str = str(_CLI_UI_DEFAULTS.get("mode", "cli"))  # "cli" | "classic" | "plain"
+    show_logo: bool = bool(_CLI_UI_DEFAULTS.get("show_logo", True))
+    max_history: int = int(_CLI_UI_DEFAULTS.get("max_history", 500))
+    submit_key: str = str(_CLI_UI_DEFAULTS.get("submit_key", "enter"))
+    auto_save_model: bool = bool(_CLI_UI_DEFAULTS.get("auto_save_model", True))
+    terminal_title: bool = bool(_CLI_UI_DEFAULTS.get("terminal_title", True))
+    notify_on_complete: bool = bool(_CLI_UI_DEFAULTS.get("notify_on_complete", True))
+    notify_threshold_sec: int = int(_CLI_UI_DEFAULTS.get("notify_threshold_sec", 15))
 
 
 @dataclass
@@ -192,6 +280,35 @@ def _normalize_ollama_url(raw: Optional[str]) -> str:
 
 
 def default_models() -> List[ModelConfig]:
+    raw_list = _MODELS_DEFAULTS.get("models")
+    if isinstance(raw_list, list) and raw_list:
+        models: List[ModelConfig] = []
+        for item in raw_list:
+            if not isinstance(item, dict) or not {"name", "provider", "model"} <= item.keys():
+                continue
+            ctx_raw = item.get("context_window")
+            models.append(ModelConfig(
+                name=str(item["name"]),
+                provider=str(item["provider"]).lower(),
+                model=str(item["model"]),
+                api_key_env=str(item["api_key_env"]) if item.get("api_key_env") else None,
+                base_url=str(item["base_url"]) if item.get("base_url") else None,
+                max_tokens=int(item.get("max_tokens", 4096)),
+                temperature=float(item.get("temperature", 0.2)),
+                timeout=int(item.get("timeout", 90)),
+                cost_per_1k_input=float(item.get("cost_per_1k_input", 0.0)),
+                cost_per_1k_output=float(item.get("cost_per_1k_output", 0.0)),
+                tier=str(item.get("tier", "primary")),
+                enabled=bool(item.get("enabled", True)),
+                priority=int(item.get("priority", 100)),
+                context_window=int(ctx_raw) if ctx_raw is not None else None,
+                thinking_level=str(item["thinking_level"]) if item.get("thinking_level") else None,
+            ))
+        if models:
+            tmp_cfg = VazirConfig(models=models)
+            _apply_env_overrides(tmp_cfg)
+            return tmp_cfg.models
+
     openai_url = os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1")
     anthropic_url = os.environ.get("ANTHROPIC_BASE_URL", "https://api.anthropic.com/v1")
     gemini_url = os.environ.get("GEMINI_BASE_URL", "https://generativelanguage.googleapis.com/v1beta")
@@ -255,32 +372,6 @@ def default_models() -> List[ModelConfig]:
             thinking_level="low",
         ),
         ModelConfig(
-            name="gemini-helium",
-            provider="gemini",
-            model="gemini-helium",
-            api_key_env="GEMINI_API_KEY",
-            base_url=gemini_url,
-            max_tokens=16384,
-            cost_per_1k_input=0.0015,
-            cost_per_1k_output=0.0075,
-            tier="primary",
-            priority=32,
-            thinking_level="medium",
-        ),
-        ModelConfig(
-            name="gemini-hydrogen",
-            provider="gemini",
-            model="gemini-4-hydrogen",
-            api_key_env="GEMINI_API_KEY",
-            base_url=gemini_url,
-            max_tokens=16384,
-            cost_per_1k_input=0.0015,
-            cost_per_1k_output=0.0075,
-            tier="primary",
-            priority=34,
-            thinking_level="medium",
-        ),
-        ModelConfig(
             name="gemini-flash-lite",
             provider="gemini",
             model="gemini-3.5-flash-lite",
@@ -293,18 +384,6 @@ def default_models() -> List[ModelConfig]:
             priority=38,
         ),
         ModelConfig(
-            name="gemini-lite",
-            provider="gemini",
-            model="gemini-3.1-flash-lite",
-            api_key_env="GEMINI_API_KEY",
-            base_url=gemini_url,
-            max_tokens=8192,
-            cost_per_1k_input=0.00025,
-            cost_per_1k_output=0.0015,
-            tier="fast",
-            priority=40,
-        ),
-        ModelConfig(
             name="openrouter-default",
             provider="openrouter",
             model=os.environ.get("VAZIR_OPENROUTER_MODEL", "anthropic/claude-sonnet-4"),
@@ -312,15 +391,6 @@ def default_models() -> List[ModelConfig]:
             base_url="https://openrouter.ai/api/v1",
             tier="primary",
             priority=50,
-        ),
-        ModelConfig(
-            name="openrouter-fast",
-            provider="openrouter",
-            model="google/gemini-2.5-flash",
-            api_key_env="OPENROUTER_API_KEY",
-            base_url="https://openrouter.ai/api/v1",
-            tier="fast",
-            priority=55,
         ),
         ModelConfig(
             name="ollama-local",
@@ -391,10 +461,11 @@ def merge_ollama_models(cfg: VazirConfig, discovered: List[str], *, base_url: Op
 @dataclass
 class VazirConfig:
     models: List[ModelConfig] = field(default_factory=default_models)
-    selection_mode: str = "auto"  # "auto" | "primary" | "fast" | "manual"
-    active_model: Optional[str] = None
-    allow_fallback: bool = True
-    thinking_level: str = "auto"  # "auto" | "off" | "low" | "medium" | "high"
+    selection_mode: str = str(_MODELS_DEFAULTS.get("selection_mode", "auto"))  # "auto" | "primary" | "fast" | "manual"
+    active_model: Optional[str] = _MODELS_DEFAULTS.get("active_model")
+    allow_fallback: bool = bool(_MODELS_DEFAULTS.get("allow_fallback", True))
+    thinking_level: str = str(_MODELS_DEFAULTS.get("thinking_level", "auto"))  # "auto" | "off" | "low" | "medium" | "high"
+    cooldown_sec: int = DEFAULT_COOLDOWN_SEC
     budget: BudgetConfig = field(default_factory=BudgetConfig)
     project: ProjectConfig = field(default_factory=ProjectConfig)
     ui: UIConfig = field(default_factory=UIConfig)
@@ -480,6 +551,7 @@ def save_models_config(cfg: VazirConfig, target_dir: Optional[Path] = None) -> P
         "active_model": cfg.active_model,
         "allow_fallback": cfg.allow_fallback,
         "thinking_level": cfg.thinking_level,
+        "cooldown_sec": cfg.cooldown_sec,
         "models": [
             _model_to_dict(m)
             for m in cfg.models
@@ -497,13 +569,18 @@ def save_cli_config(cfg: VazirConfig, target_dir: Optional[Path] = None) -> Path
     payload = {
         "ui": {
             "mode": cfg.ui.mode,
-            "mouse_enabled": cfg.ui.mouse_enabled,
             "show_logo": cfg.ui.show_logo,
             "max_history": cfg.ui.max_history,
+            "submit_key": cfg.ui.submit_key,
+            "auto_save_model": cfg.ui.auto_save_model,
+            "terminal_title": cfg.ui.terminal_title,
+            "notify_on_complete": cfg.ui.notify_on_complete,
+            "notify_threshold_sec": cfg.ui.notify_threshold_sec,
         },
         "budget": {
             "max_steps": cfg.budget.max_steps,
             "max_cost_usd": cfg.budget.max_cost_usd,
+            "budget_warn_ratio": cfg.budget.budget_warn_ratio,
             "max_context_tokens": cfg.budget.max_context_tokens,
             "max_tool_output_chars": cfg.budget.max_tool_output_chars,
         },
@@ -638,6 +715,8 @@ def _apply_models_dict(cfg: VazirConfig, raw: Dict[str, Any], *, trusted: bool =
         tl = str(raw["thinking_level"]).lower()
         if tl in THINKING_LEVELS:
             cfg.thinking_level = tl
+    if "cooldown_sec" in raw and raw["cooldown_sec"] is not None:
+        cfg.cooldown_sec = _safe_int(raw.get("cooldown_sec"), cfg.cooldown_sec, min_val=0)
     if isinstance(raw.get("models"), list):
         parsed: List[ModelConfig] = []
         for item in raw["models"]:
@@ -686,20 +765,35 @@ def _apply_cli_dict(cfg: VazirConfig, raw: Dict[str, Any], *, trusted: bool = Tr
     if isinstance(raw.get("ui"), dict):
         u = raw["ui"]
         mode = str(u.get("mode") or cfg.ui.mode).lower()
-        if mode in ("cli", "tui", "classic", "plain"):
+        if mode in ("cli", "classic", "plain"):
             cfg.ui.mode = mode
-        if "mouse_enabled" in u and u["mouse_enabled"] is not None:
-            cfg.ui.mouse_enabled = bool(u["mouse_enabled"])
         if "show_logo" in u and u["show_logo"] is not None:
             cfg.ui.show_logo = bool(u["show_logo"])
         if "max_history" in u:
             cfg.ui.max_history = _safe_int(u.get("max_history"), cfg.ui.max_history, min_val=10)
+        if u.get("submit_key") is not None:
+            sk = str(u["submit_key"]).strip().lower()
+            if sk in ("enter", "ctrl+enter"):
+                cfg.ui.submit_key = sk
+        if "auto_save_model" in u and u["auto_save_model"] is not None:
+            cfg.ui.auto_save_model = bool(u["auto_save_model"])
+        if "terminal_title" in u and u["terminal_title"] is not None:
+            cfg.ui.terminal_title = bool(u["terminal_title"])
+        if "notify_on_complete" in u and u["notify_on_complete"] is not None:
+            cfg.ui.notify_on_complete = bool(u["notify_on_complete"])
+        if "notify_threshold_sec" in u:
+            cfg.ui.notify_threshold_sec = _safe_int(
+                u.get("notify_threshold_sec"), cfg.ui.notify_threshold_sec, min_val=0
+            )
 
     if isinstance(raw.get("budget"), dict):
         b = raw["budget"]
         cfg.budget = BudgetConfig(
             max_steps=_safe_int(b.get("max_steps"), cfg.budget.max_steps, min_val=1),
             max_cost_usd=_safe_float(b.get("max_cost_usd"), cfg.budget.max_cost_usd, min_val=0.0),
+            budget_warn_ratio=_safe_float(
+                b.get("budget_warn_ratio"), cfg.budget.budget_warn_ratio, min_val=0.0
+            ),
             max_context_tokens=_safe_int(b.get("max_context_tokens"), cfg.budget.max_context_tokens, min_val=1),
             max_tool_output_chars=_safe_int(
                 b.get("max_tool_output_chars"), cfg.budget.max_tool_output_chars, min_val=1
@@ -723,6 +817,10 @@ def _apply_cli_dict(cfg: VazirConfig, raw: Dict[str, Any], *, trusted: bool = Tr
                 cfg.warnings.append(
                     "Игнорировано safe_command_prefixes из конфига проекта (требуется явное доверие)."
                 )
+        if isinstance(p.get("denied_command_patterns"), list) and p["denied_command_patterns"]:
+            cfg.project.denied_command_patterns |= {
+                str(x) for x in p["denied_command_patterns"] if str(x).strip()
+            }
         if isinstance(p.get("verification_commands"), list):
             cfg.project.verification_commands = [
                 str(x) for x in p["verification_commands"] if str(x).strip()
