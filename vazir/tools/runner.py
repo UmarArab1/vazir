@@ -13,7 +13,7 @@ import time
 from collections import deque
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Deque, Dict, Iterable, Optional, Tuple, Union
+from typing import Any, Callable, Deque, Dict, Iterable, List, Optional, Tuple, Union
 
 from vazir.core.config import COMMAND_TIMEOUT, SAFE_COMMAND_PREFIXES, SHELL_META
 
