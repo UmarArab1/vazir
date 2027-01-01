@@ -427,11 +427,13 @@ def test_runner_confirm_fn_lsp_and_ui(tmp_path: Path, capsys):
     assert sent == [{"jsonrpc": "2.0", "id": 99, "result": [{}]}]
 
     ui = VazirUI(force_plain=True)
+    assert ui.force_plain is True
     ui.show_event("diff", "-a\n+b")
     captured = capsys.readouterr().out
     assert "+b" in captured
 
     ui_auto = VazirUI()
+    assert ui_auto.force_plain is False
     ui_auto.show_info("  - gemini-default [key found] /tree [depth]")
     out_auto = capsys.readouterr().out
     assert "[key found]" in out_auto
