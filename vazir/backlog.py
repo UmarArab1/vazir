@@ -280,22 +280,21 @@ def _solve_single_ticket(
                 ui.show_error(f"git commit не удался: {cm_out}")
                 return TicketResult(ticket_path.name, branch, False, cm_out, state.last_steps, state.last_cost_usd)
             ui.show_info(f"Коммит создан в {branch}: {commit_msg}")
-if create_pr:
-    pr_confirm = worker_loop.confirm_fn if use_worktree else loop.confirm_fn
-    ok_pr, pr_msg = gh_create_pr(
-        commit_msg,
-        body=f"Автоматический PR для тикета `{ticket_path.name}`.",
-        base=base_branch,
-        head=branch,
-        draft=draft_pr,
-        root=work_root,
-        confirm_fn=pr_confirm,
-    )
-    if ok_pr:
-        ui.show_info(f"PR создан: {pr_msg}")
-    else:
-        ui.show_warning(f"Не удалось создать PR для {branch}: {pr_msg}")
-
+            if create_pr:
+                pr_confirm = worker_loop.confirm_fn if use_worktree else loop.confirm_fn
+                ok_pr, pr_msg = gh_create_pr(
+                    commit_msg,
+                    body=f"Автоматический PR для тикета `{ticket_path.name}`.",
+                    base=base_branch,
+                    head=branch,
+                    draft=draft_pr,
+                    root=work_root,
+                    confirm_fn=pr_confirm,
+                )
+                if ok_pr:
+                    ui.show_info(f"PR создан: {pr_msg}")
+                else:
+                    ui.show_warning(f"Не удалось создать PR для {branch}: {pr_msg}")
         else:
             ui.show_warning(f"По тикету {ticket_path.name} не осталось изменений для коммита.")
 
