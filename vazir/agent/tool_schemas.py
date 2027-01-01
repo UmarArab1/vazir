@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, List
+from typing import Any, Dict, FrozenSet, List
 
 TOOL_SCHEMAS: List[Dict[str, Any]] = [
     {
@@ -371,6 +371,50 @@ TOOL_SCHEMAS: List[Dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "run_subagent",
+            "description": (
+                "Delegate a focused subtask to an isolated subagent with its own context window. "
+                "Use role='explorer' (fast read-only codebase search), 'reviewer' (fresh-context diff review), "
+                "'tester' (test failure diagnosis), 'coder' (isolated edits), or a custom agent profile name."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "task": {"type": "string"},
+                    "role": {"type": "string", "default": "explorer"},
+                    "tier": {"type": "string", "enum": ["auto", "fast", "primary"]},
+                    "max_steps": {"type": "integer", "default": 8},
+                    "read_only": {"type": "boolean"},
+                },
+                "required": ["task"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "enable_toolset",
+            "description": (
+                "Enable an additional toolset for this session when needed: "
+                "'net_ops' (port_probe, listening_ports, download_file, ssh_exec), "
+                "'system' (system_info, process_list/kill, service_control, background tasks, clipboard, open_target, notify), "
+                "'desktop' (screen_capture, ui_tree, mouse_click, key_type)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "category": {
+                        "type": "string",
+                        "enum": ["net_ops", "system", "desktop"],
+                    }
+                },
+                "required": ["category"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "web_fetch",
             "description": "Fetch a web page or JSON endpoint (HTML stripped to clean text, SSRF-protected).",
             "parameters": {
@@ -454,7 +498,7 @@ TOOL_SCHEMAS: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "gh_issue",
-            "description": "Read a GitHub issue or pull request using the `gh` CLI (read-only).",
+            "description": "Read a GitHub issue or pull request (gh CLI with REST API fallback, read-only).",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -463,6 +507,171 @@ TOOL_SCHEMAS: List[Dict[str, Any]] = [
                     "repo": {"type": "string", "default": ""},
                 },
                 "required": ["number"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "gh_pr",
+            "description": "Read full GitHub PR context: changed files, inline review comments, CI checks, and diff.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "number": {"type": "integer"},
+                    "repo": {"type": "string", "default": ""},
+                    "include_diff": {"type": "boolean", "default": True},
+                    "include_reviews": {"type": "boolean", "default": True},
+                    "include_checks": {"type": "boolean", "default": True},
+                },
+                "required": ["number"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "gh_run",
+            "description": "Inspect GitHub Actions workflow runs and failed step logs.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "run_id": {"type": "integer"},
+                    "branch": {"type": "string", "default": ""},
+                    "failed_only": {"type": "boolean", "default": True},
+                    "repo": {"type": "string", "default": ""},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "gh_list",
+            "description": "List open or closed issues/PRs in a GitHub repository.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "kind": {"type": "string", "enum": ["issue", "pr"], "default": "issue"},
+                    "state": {"type": "string", "enum": ["open", "closed", "all"], "default": "open"},
+                    "label": {"type": "string", "default": ""},
+                    "limit": {"type": "integer", "default": 15},
+                    "repo": {"type": "string", "default": ""},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "gh_search",
+            "description": "Search issues, PRs, or code across GitHub.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    "scope": {"type": "string", "enum": ["issues", "prs", "code"], "default": "issues"},
+                    "repo": {"type": "string", "default": ""},
+                    "limit": {"type": "integer", "default": 10},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "gh_blob",
+            "description": "Read a file or directory listing from a remote GitHub repository without cloning.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "repo": {"type": "string"},
+                    "path": {"type": "string", "default": ""},
+                    "ref": {"type": "string", "default": "HEAD"},
+                },
+                "required": ["repo"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "gh_alerts",
+            "description": "Read Dependabot or Code Scanning security alerts for a GitHub repository.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "kind": {"type": "string", "enum": ["dependabot", "code-scanning"], "default": "dependabot"},
+                    "state": {"type": "string", "default": "open"},
+                    "repo": {"type": "string", "default": ""},
+                    "limit": {"type": "integer", "default": 15},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "gh_create_pr",
+            "description": "Push current branch and create a GitHub Pull Request (draft by default; requires confirmation).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string"},
+                    "body": {"type": "string", "default": ""},
+                    "base": {"type": "string", "default": ""},
+                    "head": {"type": "string", "default": ""},
+                    "draft": {"type": "boolean", "default": True},
+                    "repo": {"type": "string", "default": ""},
+                },
+                "required": ["title"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "gh_comment",
+            "description": "Post a comment on a GitHub issue or pull request (always requires confirmation).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "number": {"type": "integer"},
+                    "body": {"type": "string"},
+                    "kind": {"type": "string", "enum": ["issue", "pr"], "default": "issue"},
+                    "repo": {"type": "string", "default": ""},
+                },
+                "required": ["number", "body"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "gh_post_review",
+            "description": "Post a Pull Request review with optional inline comments (always requires confirmation).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "number": {"type": "integer"},
+                    "body": {"type": "string"},
+                    "event": {"type": "string", "enum": ["COMMENT", "APPROVE", "REQUEST_CHANGES"], "default": "COMMENT"},
+                    "comments": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "path": {"type": "string"},
+                                "line": {"type": "integer"},
+                                "body": {"type": "string"},
+                            },
+                            "required": ["path", "line", "body"],
+                        },
+                    },
+                    "repo": {"type": "string", "default": ""},
+                },
+                "required": ["number", "body"],
             },
         },
     },
@@ -660,6 +869,7 @@ WRITE_TOOLS = frozenset({
     "write_file", "apply_patch", "replace_symbol", "move_file", "delete_file",
     "download_file", "clipboard_write", "start_background", "stop_task",
     "process_kill", "ssh_exec", "open_target", "mouse_click", "key_type",
+    "gh_create_pr", "gh_comment", "gh_post_review",
 })
 HOST_READ_TOOLS = frozenset({"screen_capture", "ui_tree"})
 FULL_CONTROL_TOOLS = frozenset({"process_kill", "mouse_click", "key_type"})
@@ -668,5 +878,22 @@ PARALLEL_READ_TOOLS = frozenset({
     "read_file", "read_files", "get_skeleton", "grep", "find_files", "get_map",
     "git_status", "git_diff", "git_log", "system_info", "process_list",
     "listening_ports", "port_probe",
+    "gh_issue", "gh_pr", "gh_run", "gh_list", "gh_search", "gh_blob", "gh_alerts",
 })
 READ_ONLY_TOOLS = PARALLEL_READ_TOOLS | LSP_READ_TOOLS
+
+DEFERRED_TOOLSETS: Dict[str, FrozenSet[str]] = {
+    "net_ops": frozenset({"port_probe", "listening_ports", "download_file", "ssh_exec"}),
+    "system": frozenset({
+        "system_info", "process_list", "process_kill", "service_control",
+        "start_background", "task_output", "stop_task", "clipboard_read",
+        "clipboard_write", "open_target", "desktop_notify",
+    }),
+    "desktop": frozenset({"screen_capture", "ui_tree", "mouse_click", "key_type"}),
+}
+
+TOOL_TO_TOOLSET: Dict[str, str] = {
+    tool_name: cat
+    for cat, names in DEFERRED_TOOLSETS.items()
+    for tool_name in names
+}

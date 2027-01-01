@@ -8,47 +8,67 @@
 
 ## Ключевые возможности
 
-- **Интерактивный CLI и REPL:** оформление на `rich` с `Tab`-дополнением команд и `@file`-упоминаний через `prompt_toolkit`, стримингом ответа/мыслей модели и Markdown-рендером.
-- **Мультипровайдерный каскад LLM:** поддержка OpenAI, Anthropic, Gemini, OpenRouter и локальной Ollama (с автообнаружением локальных моделей), режимы выбора (`auto`, `primary`, `fast`, `manual`), стриминг ответа и мыслей модели.
+- **Интерактивный CLI и REPL:** оформление на `rich` с `Tab`-дополнением команд и `@file`-упоминаний (включая `@path:L1-L2` и `@path#Symbol`) через `prompt_toolkit`, стримингом ответа/мыслей модели и Markdown-рендером.
+- **Мультипровайдерный каскад LLM:** поддержка OpenAI, Anthropic, Gemini, OpenRouter и локальной Ollama (с HTTP keep-alive пулом соединений, мгновенным прерыванием зависшего стрима по `Esc`/`Ctrl+C`, автообнаружением локальных и облачных моделей), отображение официальных имён моделей поставщика (`gpt-4.1`, `claude-...`, `gemini-...`), режимы выбора (`auto`, `primary`, `fast`, `manual`).
+- **Агенты и субагенты (`run_subagent`):** делегирование подзадач изолированным субагентам (`explorer` на `fast`-модели с параллельным запуском, независимый `reviewer`, `tester`, `coder` и пользовательские профили `.vazir/agents/*.md`) с суб-бюджетами, контролем глубины и пробросом флага `[TAINT]`.
+- **Экономия контекста (`enable_toolset`):** редкие категории инструментов (`net_ops`, `system`, `desktop`) подключаются по требованию, не раздувая каждый запрос; история сжимается с сохранением скелетов редактируемых файлов.
+- **GitHub-интеграция для модели:** чтение Issues/PR (включая diff, inline review-комментарии и статусы CI), логов упавших Actions (`gh_run`), поиск по GitHub, чтение удалённых файлов (`gh_blob`), алерты безопасности (`gh_alerts`) и создание Draft PR / комментариев / ревью с подтверждением (через `gh` CLI или REST API с `GITHUB_TOKEN`).
+- **Автономный бэклог (`vazir backlog`):** решение тикетов из `.ai/tickets/` в отдельных ветках или изолированных `git worktree` (включая параллельный режим `--parallel`), импорт из GitHub Issues (`--from-github`) и автосоздание Draft PR (`--pr`).
 - **Управление сессиями (`SessionManager`):** автоматическое сохранение диалогов, токенов, шагов, стоимости и стека `/undo` по проектам в `~/.config/vazir/sessions`.
 - **Самодиагностика окружения (`vazir doctor` / `/doctor`):** проверка конфигов, переменных окружения API-ключей, доступности Ollama, git и LSP-серверов.
-- **Безопасные правки с чекпоинтами:** атомарная запись файлов (с сохранением CRLF/LF), откат всей задачи (`/undo`), пошаговый откат (`/rewind`), интерактивное подтверждение правок (`--confirm-edits`) и защита путей/секретов.
+- **Безопасные правки с чекпоинтами:** атомарная запись файлов (с сохранением CRLF/LF), откат всей задачи (`/undo`), пошаговый откат (`/rewind`), интерактивное подтверждение правок (`--confirm-edits`), защита путей/секретов и автоматическая редакция токенов (`redact_secrets`) в выводе инструментов.
 - **Контекстный движок:** карта кода, дерево проекта, поиск файлов по маскам (`find_files`), `grep`, универсальный экстрактор скелетов (AST для Python и сканер для C-family) со строковыми диапазонами, постоянная память `.ai/NOTES.md`.
 - **LSP-обратная связь:** автодиагностика изменённых файлов через LSP-клиент (`pyright-langserver`/`pylsp`, `typescript-language-server`, `rust-analyzer`, `gopls`).
-- **Песочница команд:** белый список доверенных команд, блокировка инъекций, интерактивный запрос подтверждения и завершение процессов по таймауту.
+- **Песочница команд:** белый список доверенных команд, усиленная токенная блокировка опасных команд, интерактивный запрос подтверждения и завершение процессов по таймауту.
 
 ## Структура репозитория
 
 ```text
 vazir/
-├── cli.py              # Парсер CLI аргументов, запуск REPL и одноразовых задач
+├── cli.py              # Парсер CLI аргументов, запуск REPL, skills, backlog и одноразовых задач
+├── cli_commands.py     # Обработка slash-команд интерактивного CLI и пользовательских команд
+├── cli_ui.py           # Таблицы rich, справка и табовое меню настроек /settings
 ├── ui.py               # Вывод на rich (diff, Markdown, стриминг) с fallback на stdout
 ├── defaults/           # Встроенные настройки и шаблоны по умолчанию (.json / .md)
 ├── core/
 │   ├── config.py       # Загрузка и слияние многоуровневых конфигов (.json / .toml)
 │   ├── doctor.py       # Диагностика окружения, ключей, Ollama и LSP
 │   ├── safety.py       # Менеджер чекпоинтов, откат задач (/undo, /rewind)
-│   ├── security.py     # Фильтры секретов и проверка путей внутри проекта (is_secret, resolve_inside)
-│   ├── sessions.py     # Сохранение и загрузка сессий (SessionManager / SessionRecord)
+│   ├── security.py     # Фильтры секретов, redact_secrets и проверка путей (is_secret, resolve_inside)
+│   ├── sessions.py     # Сохранение, загрузка и Markdown-экспорт сессий (SessionManager)
+│   ├── settings_service.py # Общий сервис применения настроек для CLI и Web UI
+│   ├── updater.py      # Проверка обновлений и самообновление из GitHub Releases
 │   └── __init__.py
 ├── context/
+│   ├── extensions.py   # Загрузчик навыков SKILL.md, команд, агентов, расширений и хуков
 │   ├── mapper.py       # Сканирование проекта, рендер дерева файлов, GitDetector
-│   ├── notes.py        # Управление локальной памятью проекта (.ai/NOTES.md)
-│   ├── skeleton.py     # Универсальный AST/C-family экстрактор скелетов кода
+│   ├── notes.py        # Управление локальной памятью проекта (.ai/NOTES.md) и VAZIR.md/AGENTS.md
+│   ├── skeleton.py     # Универсальный AST/C-family экстрактор скелетов кода и импортов
 │   └── __init__.py
 ├── tools/
-│   ├── fs.py           # Файловые инструменты (read, write, patch, delete, grep, diff)
+│   ├── fs.py           # Файловые инструменты (read, write, patch, replace_symbol, grep, diff)
+│   ├── github.py       # Инструменты GitHub (gh CLI + REST API fallback с GITHUB_TOKEN)
 │   ├── lsp.py          # JSON-RPC клиент к pyright / tsserver / rust-analyzer / gopls
+│   ├── mcp.py          # Zero-dependency MCP-клиент (stdio и Streamable HTTP)
+│   ├── net.py          # Веб/сетевые инструменты (web_fetch, web_search, http_request, ssh, ports)
 │   ├── runner.py       # Выполнение команд в песочнице с лимитами и стримингом
+│   ├── system.py       # Системные инструменты ОС и BackgroundTaskManager
+│   ├── desktop.py      # Визуальный контроль ОС (скриншоты, UI tree, ввод)
 │   └── __init__.py
-├── backlog.py          # Пакетный решатель тикетов из .ai/tickets/ в отдельных ветках git
+├── backlog.py          # Решатель тикетов из .ai/tickets/ или GitHub Issues (ветки / worktree / PR)
 ├── web.py              # Состояние WebAppState, SSE-вещание, автоподбор порта и запуск Web UI
 ├── web_routes.py       # HTTP/SSE диспетчер Web UI (делегирует в web_handlers/*)
 ├── web_handlers/       # Доменные обработчики (sessions, settings, git, tickets, tasks)
 ├── web_static/         # Модульный фронтенд (index/settings/tickets.html, partials/, js/, icons, PWA)
 └── agent/
     ├── loop.py         # Автономный ReAct-цикл (LLM -> Tool Call -> LSP check -> Verification)
-    ├── router.py       # Мультипровайдерный роутер моделей с каскадом и стримингом
+    ├── router.py       # Мультипровайдерный роутер моделей с каскадом, отменой и стримингом
+    ├── providers/      # Адаптеры OpenAI, Anthropic, Gemini, Ollama, HTTP keep-alive пул и discovery
+    ├── context_manager.py # Автоконтекст, @path:L1-L2/#Symbol, сжатие истории и Prompt Cache
+    ├── subagents.py    # Изолированные субагенты (explorer, reviewer, tester, coder, .vazir/agents/*.md)
+    ├── tool_registry.py # Реестр и диспетчер инструментов с секрет-редакцией
+    ├── tool_schemas.py # JSON-схемы инструментов и отложенные наборы DEFERRED_TOOLSETS
+    ├── history.py      # Утилиты подсчёта токенов и целостности пар tool_calls
     └── __init__.py
 ```
 
@@ -106,6 +126,16 @@ vazir "добавь unit-тесты для модуля config"
 git diff | vazir --plan "найди баги"
 vazir --json "найди TODO"
 
+# Установка и управление навыками (совместимо со структурой vercel-labs/skills, anthropics/skills и др.)
+vazir skills add https://github.com/vercel-labs/skills --skill find-skills
+vazir skills add owner/repo --list
+vazir skills add ./local-skills --project
+vazir skills remove find-skills
+
+# Пакетное решение тикетов (включая GitHub Issues, git worktree и авто-PR)
+vazir backlog --worktree --parallel 2
+vazir backlog --from-github --label "vazir" --pr
+
 # Диагностика окружения (и проверка ответа моделей через --ping)
 vazir doctor
 vazir doctor --ping
@@ -115,6 +145,14 @@ vazir doctor --ping
 |---|---|
 | `task` | Необязательная задача для автономного одноразового запуска |
 | `--ping` | Проверить доступность готовых моделей реальным запросом (для `doctor`) |
+| `--skill <name>` | Имя навыка при установке через `vazir skills add` (можно указывать несколько раз) |
+| `--project`, `-p` | Установить/удалить навык в `.vazir/skills` текущего проекта |
+| `--list` | Показать доступные навыки в репозитории без установки |
+| `--worktree` | Изолировать задачи `vazir backlog` во временных `git worktree` |
+| `--parallel <N>` | Число параллельных воркеров `vazir backlog` (1–4, автоматически включает `worktree`) |
+| `--from-github` | Импортировать открытые GitHub Issues в `.ai/tickets/` перед запуском `backlog` |
+| `--label <label>` | Фильтр по label для `--from-github` |
+| `--pr` | Автоматически пушить ветки и создавать Draft PR после решения тикетов `backlog` |
 | `--classic` | Минималистичный inline CLI (режим по умолчанию) |
 | `--config <path>` | Путь к явному файлу конфигурации (`.json` или `.toml`) |
 | `--model <name>` | Имя конфигурации модели, ID модели или провайдер |
@@ -137,7 +175,8 @@ vazir doctor --ping
 | `/plan [on\|off]` | Режим планирования (read-only без правок) |
 | `/think [auto\|off\|low\|medium\|high]` | Управление глубиной рассуждений модели |
 | `/compact` | Ручное сжатие истории диалога через `fast`-модель |
-| `/skills` | Показать обнаруженные навыки (`SKILL.md`) |
+| `/skills [add\|remove]` | Список навыков (`SKILL.md`) или установка из GitHub/папки (`--skill`, `--project`, `--list`) |
+| `/review [staged]` | Запустить независимого субагента-ревьюера по текущему `git diff` |
 | `/mcp [import\|reload]` | Статус, импорт и перезагрузка MCP-серверов |
 | `/extensions [add\|remove\|reload]` | Управление расширениями и пользовательскими командами |
 | `/doctor [--ping]` | Запустить диагностику окружения, зависимостей и (опционально) пинг моделей |
@@ -160,8 +199,9 @@ vazir doctor --ping
 | `/checkpoints [id]` | Список чекпоинтов или детали файлов внутри снимка |
 | `/rewind [id] [path]` | Откат последнего/указанного чекпоинта или восстановление одного файла |
 | `/commit` | Сгенерировать commit message по `git diff --cached` и подтвердить коммит |
+| `/release-notes [tag]` | Сгенерировать Markdown release notes по `git log` |
 | `/exec <cmd>` (`!<cmd>`) | Выполнить команду через `ExecutionRunner` |
-| `/models` | Таблица доступных моделей и статус каскада (с `cooldown`) |
+| `/models [refresh]` | Таблица доступных моделей (с именами поставщика и `cooldown`); `refresh` обновляет список из облачных API |
 | `/model [name\|№\|auto]` | Выбрать модель по имени, подстроке или номеру (без аргумента — интерактивный выбор) |
 | `/mode [auto\|primary\|fast\|manual]` | Режим автовыбора моделей |
 | `/fallback [on\|off]` | Переключение резервных моделей каскада |
@@ -186,7 +226,7 @@ vazir doctor --ping
 
 ### Переменные окружения
 
-- Ключи API: `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY` (или `GOOGLE_API_KEY`), `OPENROUTER_API_KEY`.
+- Ключи API: `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY` (или `GOOGLE_API_KEY`), `OPENROUTER_API_KEY`, `GITHUB_TOKEN` / `GH_TOKEN` (fallback для GitHub REST API при отсутствии `gh` CLI).
 - Переопределение моделей/эндпоинтов по умолчанию: `VAZIR_OPENAI_MODEL`, `VAZIR_ANTHROPIC_MODEL`, `VAZIR_GEMINI_MODEL`, `VAZIR_OPENROUTER_MODEL`, `VAZIR_OLLAMA_MODEL`, `OPENAI_BASE_URL`, `ANTHROPIC_BASE_URL`, `GEMINI_BASE_URL`, `OLLAMA_HOST`, `VAZIR_CONFIG_DIR`.
 
 ### Пример `.vazir.json`
@@ -241,12 +281,14 @@ cost_per_1k_output = 0.008
 tier = "primary"
 ```
 
-## Совместимость: скиллы, команды, расширения, хуки и MCP
+## Совместимость: скиллы, субагенты, команды, расширения, хуки и MCP
 
-- **Навыки (`SKILL.md`):** автоматически подхватываются из `.vazir/skills`, `.agents/skills`, `.claude/skills`, `.gemini/skills`, `.codex/skills` (проект перекрывает `~/.config/vazir/skills` и пользовательские каталоги). В системный промпт попадает только индекс; полный текст загружается по требованию инструментом `load_skill`.
+- **Навыки (`SKILL.md`):** автоматически подхватываются из `.vazir/skills`, `.agents/skills`, `.claude/skills`, `.gemini/skills`, `.codex/skills`, `.cursor/skills`, `.opencode/skills` (проект перекрывает `~/.config/vazir/skills` и пользовательские каталоги). В системный промпт попадает только индекс; полный текст загружается инструментом `load_skill`. Новые навыки можно устанавливать напрямую из GitHub (как `npx skills add`):
+  `vazir skills add https://github.com/vercel-labs/skills --skill find-skills` (поддерживаются `--skill`, `--list`, `--project`, `owner/repo` и `/tree/<branch>/<path>`).
+- **Профили субагентов (`.vazir/agents/*.md`, `.claude/agents/*.md`, `.codex/agents/*.md`):** Markdown-файлы с YAML frontmatter (`name`, `description`, `tier`, `tools`, `max_steps`, `read_only`), доступные через инструмент `run_subagent` наряду со встроенными ролями `explorer`, `reviewer`, `tester`, `coder`.
 - **Пользовательские команды (`.md` / `.toml`):** сканируются из `.vazir/commands`, `.claude/commands`, `.gemini/commands` (с подстановкой `$ARGUMENTS` и `{{args}}`).
 - **Правила репозитория:** читаются `VAZIR.md` / `AGENTS.md`, а при их отсутствии — `CLAUDE.md` / `GEMINI.md`.
-- **Расширения:** совместимы с манифестами `vazir-extension.json`, `gemini-extension.json` и `.claude-plugin/plugin.json` (команда `/extensions add <path|git-url>`).
+- **Расширения:** совместимы с манифестами `vazir-extension.json`, `gemini-extension.json`, `.claude-plugin/plugin.json` и `.cursor-plugin/plugin.json` (команда `/extensions add <path|git-url>`), включая вложенные `skills/`, `commands/`, `agents/`, `hooks/` и `.mcp.json`.
 - **MCP-серверы (`.mcp.json` / `mcpServers`):** поддержка `stdio` (с фильтрацией секретных переменных окружения хоста) и Streamable HTTP (`url` / `httpUrl`), подстановка `${ENV_VAR}` и импорт командой `/mcp import` из `~/.claude.json`, `~/.gemini/settings.json` и `~/.codex/config.toml`.
 - **Хуки:** поддержка `PreToolUse`/`BeforeTool`, `PostToolUse`/`AfterTool`/`after_edit` и `Stop`/`AfterAgent` (JSON через `stdin`, блокировка через `exit code 2` или `{"decision": "deny"}`, подтверждение проектных хуков).
 
@@ -254,9 +296,9 @@ tier = "primary"
 
 Запустить браузерный интерфейс можно командой `vazir web` (или `/web [port]` прямо из REPL). По умолчанию используется `http://127.0.0.1:8765/`; если порт занят, сервер автоматически выбирает ближайший свободный и сообщает об этом в консоль. Доступ защищён одноразовым токеном (`X-Vazir-Token` / `HttpOnly` cookie) и проверкой `Host`/`Origin`.
 
-- **Чат (`index.html`):** стриминг ответов и мыслей, группировка инструментов с живым выводом `cmd_line`, очередь сообщений при занятом агенте, подсветка синтаксиса без внешних библиотек, дерево файлов, просмотрщик с нумерацией строк и выбором диапазона `@path:L1-L2`, разбивка расходов `cost_by_model`, просмотр живых логов `bg_tasks`, пофайловый Git-модал (`Unified` / `Split` + авто-коммит), сохранение превью скриншотов и автопереподключение SSE (`reconnecting…`).
+- **Чат (`index.html`):** стриминг ответов и мыслей, группировка инструментов и шагов субагентов с живым выводом `cmd_line`, очередь сообщений при занятом агенте, подсветка синтаксиса без внешних библиотек, дерево файлов, просмотрщик с нумерацией строк и выбором диапазона `@path:L1-L2`, отображение официальных имён моделей поставщика, разбивка расходов `cost_by_model`, просмотр живых логов `bg_tasks`, пофайловый Git-модал (`Unified` / `Split` + авто-коммит), сохранение превью скриншотов, очистка `?token=` из адресной строки и автопереподключение SSE (`reconnecting…`).
 - **Настройки (`settings.html`):** вкладки моделей/Ollama, бюджета и безопасности, системного промпта и `.ai/NOTES.md`, интерфейса, а также управление MCP (включая импорт), расширениями, хуками и запуском `Doctor --ping`.
-- **Тикеты (`tickets.html`):** создание, редактирование и удаление `.md`-тикетов в `.ai/tickets/`, запуск `run_backlog` с живым SSE-журналом и просмотр `git log` / `git diff` веток `vazir/*`.
+- **Тикеты (`tickets.html`):** создание, редактирование и удаление `.md`-тикетов в `.ai/tickets/`, импорт открытых GitHub Issues в бэклог, запуск `run_backlog` с живым SSE-журналом, просмотр `git log` / `git diff` веток `vazir/*` и создание Draft PR прямо из ветки.
 - **PWA:** подключён `manifest.webmanifest` — интерфейс можно установить из Chrome/Edge как отдельное окно приложения.
 
 | Горячая клавиша | Действие |

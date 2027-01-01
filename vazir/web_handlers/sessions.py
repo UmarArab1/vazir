@@ -9,9 +9,8 @@ from typing import TYPE_CHECKING, Any, Dict, Tuple
 
 from vazir.agent.loop import AgentState
 from vazir.agent.router import LLMMessage
-from vazir.cli_commands import session_to_markdown
 from vazir.core.config import PROMPT_MODES, THINKING_LEVELS, _atomic_write_text
-from vazir.core.sessions import SessionRecord, session_to_state, state_to_session
+from vazir.core.sessions import SessionRecord, session_to_markdown, session_to_state, state_to_session
 
 if TYPE_CHECKING:
     from vazir.web import WebAppState
@@ -22,9 +21,12 @@ def list_sessions(app: "WebAppState") -> Tuple[int, Dict[str, Any]]:
 
     items = [_serialize_session_summary(r) for r in app.session_mgr.list_sessions()]
     cur = app.session_ref.get("record")
+    with app._run_lock:
+        active_ids = sorted(app._active_runs.keys())
     return HTTPStatus.OK, {
         "ok": True,
         "active_id": cur.id if cur is not None else "",
+        "active_session_ids": active_ids,
         "sessions": items,
     }
 
@@ -77,8 +79,6 @@ def export_session(app: "WebAppState", sid: str, fmt: str) -> Tuple[int, Dict[st
 def load_session(app: "WebAppState", sid: str) -> Tuple[int, Dict[str, Any]]:
     from vazir.web import _serialize_messages_for_ui, _serialize_session_summary
 
-    if app._busy:
-        return HTTPStatus.CONFLICT, {"ok": False, "error": "Агент выполняет задачу. Сначала остановите её."}
     rec = app.session_mgr.load(sid)
     if rec is None:
         return HTTPStatus.NOT_FOUND, {"ok": False, "error": "Session not found"}
@@ -90,7 +90,12 @@ def load_session(app: "WebAppState", sid: str) -> Tuple[int, Dict[str, Any]]:
     app.cfg.active_model = app.router.active_model
     if rec.prompt_mode in PROMPT_MODES:
         app.cfg.prompts.active_prompt = rec.prompt_mode
-    loaded = session_to_state(rec, app.loop._build_system_prompt())
+    with app._run_lock:
+        running_ctx = app._active_runs.get(sid)
+    if running_ctx is not None:
+        loaded = running_ctx["state"]
+    else:
+        loaded = session_to_state(rec, app.loop._build_system_prompt())
     app.state = loaded
     app.session_ref["record"] = rec
     app._file_ops.clear()
@@ -111,7 +116,9 @@ def load_session(app: "WebAppState", sid: str) -> Tuple[int, Dict[str, Any]]:
 def new_session(app: "WebAppState", data: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
     from vazir.web import _serialize_session_summary
 
-    if app._busy:
+    with app._run_lock:
+        has_legacy_busy = app._busy and not app._active_runs
+    if has_legacy_busy:
         return HTTPStatus.CONFLICT, {"ok": False, "error": "Агент выполняет задачу. Сначала остановите её."}
     title = str(data.get("title", "") or "Новая сессия").strip()
     app.state = AgentState(
@@ -215,7 +222,9 @@ def rename_session(app: "WebAppState", sid: str, data: Dict[str, Any]) -> Tuple[
 
 def delete_session(app: "WebAppState", sid: str) -> Tuple[int, Dict[str, Any]]:
     current = app.session_ref.get("record")
-    if app._busy and current is not None and current.id == sid:
+    with app._run_lock:
+        sid_busy = sid in app._active_runs or (app._busy and not app._active_runs and current is not None and current.id == sid)
+    if sid_busy:
         return HTTPStatus.CONFLICT, {"ok": False, "error": "Агент работает в этой сессии. Сначала остановите его."}
     ok = app.session_mgr.delete(sid)
     app.delete_image_previews(sid)

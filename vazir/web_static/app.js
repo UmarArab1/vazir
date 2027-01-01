@@ -67,6 +67,8 @@
     el("btn-retry").addEventListener("click", A.retryLastTurn);
     el("btn-cancel").addEventListener("click", () => C.api("/api/cancel", { method: "POST" }));
     el("btn-toggle-right").addEventListener("click", () => el("app-shell").classList.toggle("right-collapsed"));
+const btnLeft = el("btn-toggle-left");
+if (btnLeft) btnLeft.addEventListener("click", () => el("app-shell").classList.toggle("left-collapsed"));
     el("btn-palette").addEventListener("click", A.openPalette);
     el("btn-diff").addEventListener("click", A.openGitModal);
     el("btn-git-panel").addEventListener("click", A.openGitModal);

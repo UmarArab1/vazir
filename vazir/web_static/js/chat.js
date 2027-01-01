@@ -83,9 +83,12 @@
     } else if (extras && extras.imagesCount > 0) {
       thumbsHtml = `<div class="msg-images-note"><span class="msg-img-badge">${C.icon("image", "", 13)} Изображений: ${extras.imagesCount}</span></div>`;
     }
+    const headLabelHtml = role === "assistant"
+      ? `<span class="msg-agent-head"><img class="msg-agent-anim" src="vazir_logo/animations/vazir-thinking-loader.svg" alt="" width="18" height="18" /><span>${R.escapeHtml(label)}</span></span>`
+      : `<span>${R.escapeHtml(label)}</span>`;
     const bodyHtml = role === "assistant" ? R.renderMarkdown(content) : R.escapeHtml(content).replace(/\n/g, "<br>");
     card.innerHTML =
-      `<div class="msg-head"><span>${R.escapeHtml(label)}</span><div class="msg-actions"></div></div>` +
+      `<div class="msg-head">${headLabelHtml}<div class="msg-actions"></div></div>` +
       thumbsHtml +
       `<div class="msg-body">${bodyHtml}</div>`;
     card.dataset.rawContent = content || "";
@@ -133,6 +136,12 @@
       state.thinkingTimer = null;
     }
     if (state.thinkingEl) {
+      const pre = state.thinkingEl.querySelector("pre");
+      if (!pre || !pre.textContent.trim()) {
+        state.thinkingEl.remove();
+        state.thinkingEl = null;
+        return;
+      }
       state.thinkingEl.classList.remove("active");
       const pulse = state.thinkingEl.querySelector(".thinking-pulse-icon");
       if (pulse) pulse.outerHTML = C.icon("brain", "", 13);
@@ -493,7 +502,8 @@
   }
 
   const slashCommands = [
-    { cmd: "/diff", hint: "Git статус, diff и коммит", run: () => A.openGitModal() },
+    { cmd: "/review", hint: "Ревью diff субагентом", run: () => dispatchPrompt("Вызови субагента reviewer для независимого ревью текущего git diff.", [], []) },
+{ cmd: "/diff", hint: "Git статус, diff и коммит", run: () => A.openGitModal() },
     { cmd: "/plan", hint: "Переключить PLAN mode", run: () => el("btn-plan-toggle").click() },
     { cmd: "/undo", hint: "Откатить последнюю задачу", run: () => undoLastTask() },
     { cmd: "/retry", hint: "Повторить последний запрос", run: () => retryLastTurn() },

@@ -5,7 +5,6 @@ from __future__ import annotations
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, Dict, List, Tuple
 
-from vazir.cli_commands import apply_setting
 from vazir.context.extensions import install_extension, remove_extension
 from vazir.context.notes import add_note, load_notes, notes_path
 from vazir.core.config import (
@@ -22,6 +21,7 @@ from vazir.core.config import (
     save_prompts_config,
 )
 from vazir.core.doctor import run_doctor
+from vazir.core.settings_service import apply_setting
 from vazir.tools.fs import write_text
 from vazir.tools.mcp import import_external_mcp_configs
 
@@ -73,17 +73,12 @@ def post_settings_short(app: "WebAppState", data: Dict[str, Any]) -> Tuple[int, 
         app.state.untrusted_external = False
         applied.append("untaint=true")
 
-    class _NoopUI:
-        def configure(self, _cfg: Any) -> None:
-            return
-
-    noop_ui: Any = _NoopUI()
     for k, v in data.items():
         if k in ("access_level", "plan_mode", "untaint", "persist"):
             continue
         val_str = ("on" if v else "off") if isinstance(v, bool) else str(v)
         ok_s, msg_s = apply_setting(
-            k, val_str, app.cfg, app.router, app.loop, app.state, noop_ui, persist=bool(data.get("persist", False))
+            k, val_str, app.cfg, app.router, app.loop, app.state, persist=bool(data.get("persist", False))
         )
         if ok_s:
             applied.append(msg_s)
@@ -205,11 +200,6 @@ def post_settings_full(app: "WebAppState", data: Dict[str, Any]) -> Tuple[int, D
     applied: List[str] = []
     errors: List[str] = []
 
-    class _NoopUI:
-        def configure(self, _cfg: Any) -> None:
-            return
-
-    noop_ui: Any = _NoopUI()
     if "access_level" in data:
         lvl = str(data["access_level"]).strip().lower()
         if lvl in ACCESS_LEVELS:
@@ -269,7 +259,7 @@ def post_settings_full(app: "WebAppState", data: Dict[str, Any]) -> Tuple[int, D
             continue
         val_str = ("on" if v else "off") if isinstance(v, bool) else str(v)
         ok_s, msg_s = apply_setting(
-            k, val_str, app.cfg, app.router, app.loop, app.state, noop_ui, persist=False
+            k, val_str, app.cfg, app.router, app.loop, app.state, persist=False
         )
         if ok_s:
             applied.append(msg_s)

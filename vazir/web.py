@@ -160,6 +160,8 @@ class WebAppState:
         self._clients_lock = threading.Lock()
         self._clients: List[queue.Queue[Optional[Tuple[str, Dict[str, Any]]]]] = []
         self._run_lock = threading.Lock()
+        self._active_runs: Dict[str, Dict[str, Any]] = {}
+        self._tls = threading.local()
         self._busy = False
         self._cancel_event = threading.Event()
         self._confirm_lock = threading.Lock()
@@ -167,6 +169,7 @@ class WebAppState:
         self._confirm_seq = 0
         self._file_ops: Dict[str, str] = {}
         self._live_step: str = ""
+        self._last_tool_output: str = ""
         self._lsp_cache: Optional[Tuple[float, Dict[str, List[str]]]] = None
         self._backlog_running: bool = False
         self._backlog_logs: List[Dict[str, str]] = []
@@ -180,10 +183,17 @@ class WebAppState:
         )
         self._install_loop_hooks()
 
+    def _current_event_sid(self) -> str:
+        tls_sid = getattr(self._tls, "session_id", "")
+        if tls_sid:
+            return str(tls_sid)
+        rec = self.session_ref.get("record")
+        return rec.id if rec is not None else ""
+
     def _install_loop_hooks(self) -> None:
         self.loop.on_event = self._on_loop_event
-        self.loop.on_token = lambda chunk: self.broadcast("token", {"text": chunk})
-        self.loop.on_thinking = lambda chunk: self.broadcast("thinking", {"text": chunk})
+        self.loop.on_token = lambda chunk: self.broadcast("token", {"text": chunk, "session_id": self._current_event_sid()})
+        self.loop.on_thinking = lambda chunk: self.broadcast("thinking", {"text": chunk, "session_id": self._current_event_sid()})
         self.loop.confirm_fn = self._confirm_command
         self.loop.edit_confirm_fn = self._confirm_edit
 
@@ -341,15 +351,35 @@ class WebAppState:
                 pass
 
     def _on_loop_event(self, kind: str, message: str) -> None:
+        sid = self._current_event_sid()
+        run_ctx = self._active_runs.get(sid) if sid else None
+        if kind == "tool_output":
+            if run_ctx is not None:
+                run_ctx["last_tool_output"] = message
+            else:
+                self._last_tool_output = message
+            return
         if kind == "tool_call":
-            self._live_step = message.strip().splitlines()[0][:72]
-            self.broadcast("tool_call", {"message": message, "live_step": self._live_step})
+            step_txt = message.strip().splitlines()[0][:72]
+            if run_ctx is not None:
+                run_ctx["live_step"] = step_txt
+            self._live_step = step_txt
+            self.broadcast("tool_call", {"message": message, "live_step": step_txt, "session_id": sid})
         elif kind == "tool_result":
-            self._live_step = "Анализирую результат..."
+            step_txt = "Анализирую результат..."
+            if run_ctx is not None:
+                run_ctx["live_step"] = step_txt
+                out_txt = str(run_ctx.pop("last_tool_output", "") or "")
+            else:
+                out_txt = self._last_tool_output
+                self._last_tool_output = ""
+            self._live_step = step_txt
             self.broadcast("tool_result", {
                 "message": message,
                 "ok": ": FAIL" not in message and not message.endswith("FAIL"),
-                "live_step": self._live_step,
+                "output": out_txt,
+                "live_step": step_txt,
+                "session_id": sid,
             })
         elif kind == "diff":
             file_path = ""
@@ -359,28 +389,42 @@ class WebAppState:
                     file_path = raw_p[2:] if raw_p.startswith("b/") else raw_p
                     break
             if file_path and file_path != "/dev/null":
-                self._file_ops[file_path] = "modified"
+                if run_ctx is not None:
+                    run_ctx["file_ops"][file_path] = "modified"
+                else:
+                    self._file_ops[file_path] = "modified"
             self.save_diff(message)
-            self.broadcast("diff", {"diff": message, "path": file_path})
+            self.broadcast("diff", {"diff": message, "path": file_path, "session_id": sid})
+        elif kind == "subagent":
+            step_txt = message.strip().splitlines()[0][:72]
+            if run_ctx is not None:
+                run_ctx["live_step"] = step_txt
+            self._live_step = step_txt
+            self.broadcast("subagent", {"message": message, "live_step": step_txt, "session_id": sid})
         elif kind == "plan":
-            self.broadcast("plan", {"message": message, "items": list(self.state.plan_items)})
+            items_src = run_ctx["state"].plan_items if run_ctx is not None else self.state.plan_items
+            self.broadcast("plan", {"message": message, "items": list(items_src), "session_id": sid})
         elif kind == "taint":
             tainted = message.strip() not in ("0", "false", "off", "")
             self.broadcast("state", self.snapshot_status())
             if tainted:
-                self.broadcast("taint", {"untrusted_external": True})
+                self.broadcast("taint", {"untrusted_external": True, "session_id": sid})
         elif kind in ("budget", "limit", "cancelled"):
-            self.broadcast("error", {"message": message, "kind": kind})
+            self.broadcast("error", {"message": message, "kind": kind, "session_id": sid})
         elif kind == "cmd_line":
-            self.broadcast("cmd_line", {"line": message})
+            self.broadcast("cmd_line", {"line": message, "session_id": sid})
         elif kind in ("thinking_start", "thinking_end", "thinking_stream_end", "stream_end"):
+            step_txt = self._live_step
             if kind == "thinking_start":
-                self._live_step = "Размышляю..."
+                step_txt = "Размышляю..."
             elif kind in ("thinking_end", "thinking_stream_end"):
-                self._live_step = "Формулирую ответ..."
-            self.broadcast(kind, {"message": message, "live_step": self._live_step})
+                step_txt = "Формулирую ответ..."
+            if run_ctx is not None:
+                run_ctx["live_step"] = step_txt
+            self._live_step = step_txt
+            self.broadcast(kind, {"message": message, "live_step": step_txt, "session_id": sid})
         else:
-            self.broadcast("tool_result", {"message": f"[{kind}] {message}", "ok": True})
+            self.broadcast("tool_result", {"message": f"[{kind}] {message}", "ok": True, "session_id": sid})
 
     def _request_confirm(self, kind: str, title: str, detail: str = "") -> str:
         evt = threading.Event()
@@ -466,8 +510,23 @@ class WebAppState:
             prompt_mode_st = st.prompt_mode
         budget_tok = self.loop._effective_context_budget()
         rec = self.session_ref.get("record")
+        cur_sid = rec.id if rec is not None else ""
+        with self._run_lock:
+            active_ids = sorted(self._active_runs.keys())
+            cur_run = self._active_runs.get(cur_sid)
+            if cur_run is not None:
+                cur_busy = True
+                cur_live = str(cur_run.get("live_step", "") or "")
+            elif self._active_runs:
+                cur_busy = False
+                cur_live = ""
+            else:
+                cur_busy = bool(self._busy)
+                cur_live = self._live_step if self._busy else ""
         return {
-            "busy": self._busy,
+            "busy": cur_busy,
+            "any_busy": bool(active_ids or self._busy),
+            "active_session_ids": active_ids,
             "backlog_running": self._backlog_running,
             "access_level": self.loop.access_level,
             "plan_mode": bool(self.loop.plan_mode or plan_mode_st),
@@ -494,7 +553,7 @@ class WebAppState:
             "total_thinking_tokens": total_think,
             "last_model": last_model,
             "undo_available": undo_avail,
-            "live_step": self._live_step if self._busy else "",
+            "live_step": cur_live,
             "plan_items": plan_copy,
             "files": [{"path": k, "op": v} for k, v in sorted(touched.items())],
             "tasks": self.loop.bg_tasks.list_tasks(),
@@ -514,14 +573,37 @@ class WebAppState:
         return rec
 
     def start_chat(self, message: str, *, images: Optional[List[Dict[str, str]]] = None) -> Tuple[bool, str]:
+        rec_cur = self.session_ref.get("record") or self.persist_session()
+        run_sid = rec_cur.id
+        run_state = self.state
+        cancel_ev = threading.Event()
         with self._run_lock:
-            if self._busy or self._backlog_running:
-                return False, "Агент уже выполняет задачу."
+            if self._backlog_running or run_sid in self._active_runs:
+                return False, "В этой сессии агент уже выполняет задачу."
+            run_ctx: Dict[str, Any] = {
+                "session_id": run_sid,
+                "state": run_state,
+                "cancel_event": cancel_ev,
+                "live_step": "Отправка запроса...",
+                "file_ops": {},
+                "last_tool_output": "",
+            }
+            self._active_runs[run_sid] = run_ctx
             self._busy = True
             self._live_step = "Отправка запроса..."
-            self._cancel_event = threading.Event()
+            self._cancel_event = cancel_ev
+
+        def _save_run_session() -> SessionRecord:
+            rec_save = self.session_mgr.load(run_sid) or rec_cur
+            state_to_session(rec_save, run_state, self.router, self.cfg)
+            self.session_mgr.save(rec_save)
+            cur_ref = self.session_ref.get("record")
+            if cur_ref is not None and cur_ref.id == run_sid:
+                cur_ref.title = rec_save.title
+            return rec_save
 
         def _worker() -> None:
+            self._tls.session_id = run_sid
             try:
                 self.broadcast("state", self.snapshot_status())
                 if images:
@@ -531,49 +613,58 @@ class WebAppState:
                         if isinstance(im, dict) and im.get("data")
                     ]
                     if clean_imgs:
-                        img_idx = len(self.state.messages)
-                        self.state.messages.append(
-                            LLMMessage(role="user", content="[Прикреплённое изображение]", images=clean_imgs)
-                        )
-                        rec_cur = self.session_ref.get("record") or self.persist_session()
-                        self.save_image_preview(rec_cur.id, img_idx, clean_imgs)
+                        with self.loop._state_lock:
+                            img_idx = len(run_state.messages)
+                            run_state.messages.append(
+                                LLMMessage(role="user", content="[Прикреплённое изображение]", images=clean_imgs)
+                            )
+                        self.save_image_preview(run_sid, img_idx, clean_imgs)
                 answer, _ = self.loop.run(
                     message,
-                    state=self.state,
-                    cancel_event=self._cancel_event,
+                    state=run_state,
+                    cancel_event=cancel_ev,
                 )
-                rec = self.persist_session()
+                rec_done = _save_run_session()
                 self.broadcast("done", {
                     "answer": answer,
-                    "session_id": rec.id,
+                    "session_id": rec_done.id,
                     "status": self.snapshot_status(),
-                    "messages": _serialize_messages_for_ui(self.state, self.load_image_previews(rec.id)),
+                    "messages": _serialize_messages_for_ui(run_state, self.load_image_previews(rec_done.id)),
                 })
             except TaskCancelled:
-                rec_c = self.persist_session() if len(self.state.messages) > 1 else None
+                rec_c = _save_run_session() if len(run_state.messages) > 1 else None
                 self.broadcast("done", {
                     "answer": "Задача остановлена пользователем.",
                     "cancelled": True,
+                    "session_id": run_sid,
                     "status": self.snapshot_status(),
                     "messages": _serialize_messages_for_ui(
-                        self.state, self.load_image_previews(rec_c.id) if rec_c else {}
+                        run_state, self.load_image_previews(rec_c.id) if rec_c else {}
                     ),
                 })
             except RouterError as exc:
-                self.broadcast("error", {"message": str(exc)})
+                self.broadcast("error", {"message": str(exc), "session_id": run_sid})
             except Exception as exc:
-                self.broadcast("error", {"message": f"Внутренняя ошибка: {exc}"})
+                self.broadcast("error", {"message": f"Внутренняя ошибка: {exc}", "session_id": run_sid})
             finally:
                 with self._run_lock:
-                    self._busy = False
-                    self._live_step = ""
+                    self._active_runs.pop(run_sid, None)
+                    self._busy = bool(self._active_runs)
+                    if not self._active_runs:
+                        self._live_step = ""
                 self.broadcast("state", self.snapshot_status())
 
-        threading.Thread(target=_worker, daemon=True, name="vazir-web-agent").start()
+        threading.Thread(target=_worker, daemon=True, name=f"vazir-web-agent-{run_sid[-6:]}").start()
         return True, "started"
 
-    def cancel_chat(self) -> None:
-        self._cancel_event.set()
+    def cancel_chat(self, session_id: Optional[str] = None) -> None:
+        target_sid = session_id or (self.session_ref["record"].id if self.session_ref.get("record") else "")
+        with self._run_lock:
+            ctx = self._active_runs.get(target_sid)
+            if ctx is not None:
+                ctx["cancel_event"].set()
+            else:
+                self._cancel_event.set()
         with self._confirm_lock:
             if self._pending_confirm is not None:
                 self._pending_confirm["choice"] = "deny"

@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import List, Optional, Tuple
 
 from vazir.agent.loop import AgentLoop, AgentState
+from vazir.agent.providers.discovery import discover_cloud_models, merge_discovered_models
 from vazir.agent.router import LLMMessage, ModelRouter, RouterError
 from vazir.cli_ui import (
     can_run_settings_tui,
@@ -20,7 +21,8 @@ from vazir.cli_ui import (
     show_models_status,
     show_session_history,
 )
-from vazir.context.extensions import install_extension, remove_extension
+from vazir.agent.subagents import run_subagent_task
+from vazir.context.extensions import install_extension, install_skill, remove_extension, remove_skill
 from vazir.context.mapper import (
     GitDetector,
     build_changed_summary,
@@ -38,9 +40,7 @@ from vazir.core.config import (
     discover_ollama_models,
     load_config,
     merge_ollama_models,
-    save_cli_config,
     save_models_config,
-    save_prompts_config,
 )
 from vazir.core.doctor import format_doctor_report, run_doctor
 from vazir.core.safety import SafetyManager
@@ -49,8 +49,13 @@ from vazir.core.sessions import (
     SessionManager,
     SessionRecord,
     extract_user_prompt_text,
+    session_to_markdown,
     session_to_state,
     state_to_session,
+)
+from vazir.core.settings_service import (
+    apply_setting as _core_apply_setting,
+    parse_bool_arg,
 )
 from vazir.tools.fs import grep, read_file
 from vazir.tools.lsp import LSPManager
@@ -95,15 +100,6 @@ def resolve_custom_command(line: str, loop: AgentLoop) -> Optional[str]:
     return spec.render(arg.strip())
 
 
-def parse_bool_arg(raw: str) -> Optional[bool]:
-    low = raw.strip().lower()
-    if low in ("on", "1", "true", "yes", "да"):
-        return True
-    if low in ("off", "0", "false", "no", "нет"):
-        return False
-    return None
-
-
 def apply_setting(
     key: str,
     val: str,
@@ -115,95 +111,9 @@ def apply_setting(
     *,
     persist: bool = False,
 ) -> Tuple[bool, str]:
-    k = key.strip().lower()
-    v = val.strip()
-    target_file = "cli"
-    if k == "submit_key":
-        low = v.lower()
-        if low not in ("enter", "ctrl+enter"):
-            return False, "Допустимые значения submit_key: enter, ctrl+enter"
-        cfg.ui.submit_key = low
-        ui.configure(cfg.ui)
-    elif k in ("auto_save_model", "terminal_title", "notify_on_complete", "show_logo"):
-        b = parse_bool_arg(v)
-        if b is None:
-            return False, f"Ожидается on/off для {k}"
-        setattr(cfg.ui, k, b)
-        ui.configure(cfg.ui)
-    elif k in ("notify_threshold_sec", "max_steps", "cooldown_sec"):
-        try:
-            num = int(v)
-        except ValueError:
-            return False, f"Ожидается целое число для {k}"
-        if k == "notify_threshold_sec":
-            cfg.ui.notify_threshold_sec = max(0, num)
-            ui.configure(cfg.ui)
-        elif k == "max_steps":
-            cfg.budget.max_steps = max(1, num)
-        else:
-            cfg.cooldown_sec = max(0, num)
-            router.cooldown_sec = cfg.cooldown_sec
-            target_file = "models"
-    elif k in ("max_cost_usd", "budget_warn_ratio"):
-        try:
-            fnum = float(v)
-        except ValueError:
-            return False, f"Ожидается число для {k}"
-        if k == "max_cost_usd":
-            cfg.budget.max_cost_usd = max(0.0, fnum)
-        else:
-            cfg.budget.budget_warn_ratio = max(0.0, min(1.0, fnum))
-    elif k == "allow_fallback":
-        b = parse_bool_arg(v)
-        if b is None:
-            return False, "Ожидается on/off для allow_fallback"
-        router.allow_fallback = b
-        cfg.allow_fallback = b
-        target_file = "models"
-    elif k == "selection_mode":
-        ok, msg = router.set_selection_mode(v)
-        if not ok:
-            return False, msg
-        cfg.selection_mode = router.selection_mode
-        cfg.active_model = router.active_model
-        target_file = "models"
-    elif k == "thinking_level":
-        ok, msg = router.set_thinking_level(v)
-        if not ok:
-            return False, msg
-        cfg.thinking_level = router.thinking_level
-        if state is not None:
-            state.thinking_level = router.thinking_level
-        target_file = "models"
-    elif k in ("auto_context_map", "auto_lsp_check", "notes_enabled", "confirm_edits"):
-        b = parse_bool_arg(v)
-        if b is None:
-            return False, f"Ожидается on/off для {k}"
-        setattr(cfg.project, k, b)
-        if k == "confirm_edits":
-            loop.confirm_edits = b
-        if k == "notes_enabled" and state is not None:
-            loop.refresh_system_prompt(state)
-    elif k == "active_prompt":
-        low = v.lower()
-        if low not in PROMPT_MODES:
-            return False, f"Допустимые значения active_prompt: {', '.join(PROMPT_MODES)}"
-        cfg.prompts.active_prompt = low
-        if state is not None:
-            state.prompt_mode = low
-            loop.refresh_system_prompt(state)
-        target_file = "prompts"
-    else:
-        return False, f"Неизвестный параметр настройки: '{key}'"
-
-    if persist:
-        if target_file == "models":
-            save_models_config(cfg)
-        elif target_file == "prompts":
-            save_prompts_config(cfg)
-        else:
-            save_cli_config(cfg)
-    return True, f"Настройка {k} = {v}" + (" (сохранено)" if persist else "")
+    return _core_apply_setting(
+        key, val, cfg, router, loop, state, on_ui_change=ui.configure, persist=persist
+    )
 
 
 def resolve_session_record(mgr: SessionManager, query: str) -> Optional[SessionRecord]:
@@ -220,33 +130,6 @@ def resolve_session_record(mgr: SessionManager, query: str) -> Optional[SessionR
         return rec
     matches = [item for item in items if item.id.startswith(target_id) or item.id.endswith(target_id)]
     return matches[0] if len(matches) == 1 else None
-
-
-def session_to_markdown(rec: SessionRecord) -> str:
-    lines = [f"# Сессия: {rec.title or rec.id}", ""]
-    if rec.created_at or rec.updated_at:
-        lines.append(f"- ID: `{rec.id}` | Обновлена: `{rec.updated_at or rec.created_at}`")
-    lines.append(
-        f"- Модель: `{rec.active_model or rec.selection_mode}` | Шаги: {rec.total_steps} | "
-        f"Токены: ↑{rec.total_input_tokens} ↓{rec.total_output_tokens} | Стоимость: `${rec.total_cost_usd:.4f}`"
-    )
-    lines.append("")
-    for m in rec.messages:
-        role = m.get("role", "")
-        content = str(m.get("content", "") or "")
-        if role == "user":
-            txt = extract_user_prompt_text(content)
-            if not txt or txt.startswith("Verification failed."):
-                continue
-            lines.extend(["## Вы", "", txt, ""])
-        elif role == "assistant":
-            if content.strip():
-                lines.extend(["## vazir", "", content.strip(), ""])
-            elif m.get("tool_calls"):
-                calls = ", ".join(str(tc.get("name", "")) for tc in (m.get("tool_calls") or []))
-                lines.append(f"> Вызов инструментов: `{calls}`")
-                lines.append("")
-    return "\n".join(lines).rstrip() + "\n"
 
 
 def _handle_retry_command(
@@ -480,6 +363,44 @@ def handle_slash_command(
         _handle_retry_command(loop, state, ui)
     elif cmd == "/commit":
         _handle_commit_command(root, router, ui, auto_confirm=auto_confirm)
+    elif cmd == "/release-notes":
+        tag = arg.strip()
+        if not tag:
+            res_t = subprocess.run(
+                ["git", "describe", "--tags", "--abbrev=0"],
+                cwd=root, capture_output=True, encoding="utf-8", errors="replace",
+            )
+            tag = (res_t.stdout or "").strip() if res_t.returncode == 0 else ""
+        rev_spec = f"{tag}..HEAD" if tag else "HEAD~20..HEAD"
+        res_log = subprocess.run(
+            ["git", "log", "--oneline", "--no-merges", rev_spec],
+            cwd=root, capture_output=True, encoding="utf-8", errors="replace",
+        )
+        commits_txt = (res_log.stdout or "").strip()
+        if not commits_txt:
+            ui.show_info("Новых коммитов для release notes не найдено.")
+            return True
+        candidates = router.fast_models() or router.available_models()
+        if not candidates:
+            ui.show_info(commits_txt)
+            return True
+        msgs = [
+            LLMMessage(
+                role="system",
+                content="Summarize these git commits into concise Markdown Release Notes grouped by Features, Fixes, and Other.",
+            ),
+            LLMMessage(role="user", content=f"Since: {tag or 'recent'}\n\n{commits_txt[:10000]}"),
+        ]
+        notes_out = ""
+        for cfg_m in candidates:
+            try:
+                resp = router._call_provider(cfg_m, msgs, None, thinking_override="off")
+                if resp.content.strip():
+                    notes_out = resp.content.strip()
+                    break
+            except Exception:
+                continue
+        ui.show_answer(notes_out or commits_txt, already_streamed=False)
     elif cmd == "/restore":
         parts = arg.split(maxsplit=1) if arg else []
         if not parts:
@@ -602,7 +523,22 @@ def handle_slash_command(
     elif cmd == "/models":
         ollama_cfg = next((m for m in cfg.models if m.provider == "ollama"), None)
         tags = _discover_ollama(ollama_cfg.base_url if ollama_cfg else None, timeout=0.5)
-        if tags and merge_ollama_models(cfg, tags, base_url=ollama_cfg.base_url if ollama_cfg else None):
+        changed_m = bool(tags and merge_ollama_models(cfg, tags, base_url=ollama_cfg.base_url if ollama_cfg else None))
+        if arg.lower() == "refresh":
+            added_cloud = 0
+            for prov in ("openai", "gemini", "openrouter"):
+                sample = next((m for m in cfg.models if m.provider == prov and m.resolve_api_key()), None)
+                if sample is None:
+                    continue
+                key_val = sample.resolve_api_key() or ""
+                found_ids = discover_cloud_models(prov, key_val, base_url=sample.base_url, timeout=3.0)
+                added_cloud += merge_discovered_models(
+                    cfg, prov, found_ids, api_key_env=sample.api_key_env, base_url=sample.base_url
+                )
+            if added_cloud:
+                changed_m = True
+                ui.show_info(f"Обнаружено новых облачных моделей: {added_cloud}")
+        if changed_m:
             router.models = list(cfg.models)
         show_models_status(ui, router)
     elif cmd == "/model":
@@ -1119,16 +1055,83 @@ def handle_slash_command(
             state.last_cost_usd = 0.0
             state.last_model = ""
         ui.show_info("История диалога очищена (стек чекпоинтов /undo сохранён).")
-    elif cmd == "/skills":
-        skills = loop.extensions.skills
-        if not skills:
-            ui.show_info(
-                "Навыки (SKILL.md) не найдены. Поддерживаются: "
-                ".vazir/skills, .agents/skills, .claude/skills, .gemini/skills, .codex/skills."
-            )
+    elif cmd == "/review":
+        staged_flag = arg.strip().lower() == "staged"
+        ok_d, diff_out = GitDetector.get_diff(root, staged=staged_flag)
+        if not ok_d:
+            ui.show_error(diff_out)
+            return True
+        if diff_out == "Изменений (diff) нет.":
+            ui.show_info("Нет изменений для ревью.")
+            return True
+        rev_task = (
+            f"Проведи независимое код-ревью текущих {'staged ' if staged_flag else ''}изменений. "
+            "Изучи git_diff и затронутые файлы, найди баги, крайние случаи и нарушения правил проекта.\n\n"
+            f"```diff\n{diff_out[:12000]}\n```"
+        )
+        ok_r, rev_out, _ = run_subagent_task(loop, {"task": rev_task, "role": "reviewer"}, state)
+        if ok_r:
+            ui.show_answer(rev_out, already_streamed=False)
         else:
-            rows = [[s.name, s.source, s.description[:72]] for _, s in sorted(skills.items())]
-            render_table(ui, "Навыки (Agent Skills)", [("Имя", "bold cyan"), ("Источник", "dim"), ("Описание", "")], rows)
+            ui.show_error(rev_out)
+    elif cmd == "/skills":
+        import shlex
+
+        try:
+            toks = shlex.split(arg) if arg else []
+        except ValueError:
+            toks = arg.split()
+        sub_low = toks[0].lower() if toks else ""
+        if sub_low in ("add", "install"):
+            skill_names: List[str] = []
+            list_only = False
+            proj_scope = False
+            src_parts: List[str] = []
+            idx_t = 1
+            while idx_t < len(toks):
+                tok = toks[idx_t]
+                if tok == "--skill" and idx_t + 1 < len(toks):
+                    skill_names.extend(x.strip() for x in toks[idx_t + 1].split(",") if x.strip())
+                    idx_t += 2
+                elif tok.startswith("--skill="):
+                    skill_names.extend(x.strip() for x in tok.split("=", 1)[1].split(",") if x.strip())
+                    idx_t += 1
+                elif tok in ("--project", "-p"):
+                    proj_scope = True
+                    idx_t += 1
+                elif tok == "--list":
+                    list_only = True
+                    idx_t += 1
+                else:
+                    src_parts.append(tok)
+                    idx_t += 1
+            src_str = " ".join(src_parts).strip()
+            t_dir = (root / ".vazir" / "skills") if proj_scope else None
+            ok_s, msg_s = install_skill(src_str, skill_names=skill_names, target_base=t_dir, list_only=list_only)
+            if ok_s and not list_only:
+                loop.reload_extensions()
+                if state is not None:
+                    loop.refresh_system_prompt(state)
+            (ui.show_info if ok_s else ui.show_warning)(msg_s)
+        elif sub_low in ("remove", "rm", "uninstall"):
+            proj_scope = "--project" in toks or "-p" in toks
+            rest_names = [t for t in toks[1:] if t not in ("--project", "-p")]
+            t_dir = (root / ".vazir" / "skills") if proj_scope else None
+            ok_s, msg_s = remove_skill(" ".join(rest_names), target_base=t_dir)
+            if ok_s:
+                loop.reload_extensions()
+                if state is not None:
+                    loop.refresh_system_prompt(state)
+            (ui.show_info if ok_s else ui.show_warning)(msg_s)
+        else:
+            skills = loop.extensions.skills
+            if not skills:
+                ui.show_info(
+                    "Навыки (SKILL.md) не найдены. Установка: /skills add <url|owner/repo> [--skill <name>]."
+                )
+            else:
+                rows = [[s.name, s.source, s.description[:72]] for _, s in sorted(skills.items())]
+                render_table(ui, "Навыки (Agent Skills)", [("Имя", "bold cyan"), ("Источник", "dim"), ("Описание", "")], rows)
     elif cmd == "/mcp":
         sub, _, _ = arg.partition(" ")
         sub_low = sub.strip().lower()

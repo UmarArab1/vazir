@@ -377,6 +377,20 @@ def _patch_in_memory(content: str, search: str, replace: str) -> Tuple[bool, str
         return False, (
             f"Неоднозначное совпадение: найдено {len(hits)} подходящих мест (строки: {line_list})."
         ), content, 0, 0
+    matched_span = n
+    if not hits:
+        # Fallback: игнорируем разницу в пустых строках, если непустые trimmed-строки совпадают однозначно.
+        wanted_ne = [w for w in wanted if w]
+        if len(wanted_ne) >= 2:
+            file_ne = [(idx, s) for idx, s in enumerate(stripped) if s]
+            ne_hits: List[Tuple[int, int]] = []
+            m = len(wanted_ne)
+            for j in range(len(file_ne) - m + 1):
+                if [file_ne[k][1] for k in range(j, j + m)] == wanted_ne:
+                    ne_hits.append((file_ne[j][0], file_ne[j + m - 1][0]))
+            if len(ne_hits) == 1:
+                hits = [ne_hits[0][0]]
+                matched_span = ne_hits[0][1] - ne_hits[0][0] + 1
     if not hits:
         hint = _closest_snippet_hint(content, search)
         base_msg = "Блок search не найден в файле. Возможно, реальный код отличается от предположений модели."
@@ -384,11 +398,16 @@ def _patch_in_memory(content: str, search: str, replace: str) -> Tuple[bool, str
 
     start = hits[0]
     if raw_replace == "":
-        new_content = '\n'.join(lines[:start] + lines[start + n:])
+        new_content = '\n'.join(lines[:start] + lines[start + matched_span:])
         return True, "Патч успешно применен (smart tabs/indent match)", new_content, start, 0
 
     anchor = next(i for i, l in enumerate(search_lines) if l.strip())
-    file_indent = _indent_of(lines[start + anchor])
+    anchor_text = search_lines[anchor].strip()
+    file_anchor_idx = next(
+        (idx for idx in range(start, start + matched_span) if lines[idx].strip() == anchor_text),
+        start + min(anchor, matched_span - 1),
+    )
+    file_indent = _indent_of(lines[file_anchor_idx])
     search_indent = _indent_of(search_lines[anchor])
 
     adapted: List[str] = []
@@ -399,7 +418,7 @@ def _patch_in_memory(content: str, search: str, replace: str) -> Tuple[bool, str
         adapted_indent = _adapt_indent(_indent_of(line), search_indent, file_indent)
         adapted.append(adapted_indent + line.lstrip())
 
-    new_content = '\n'.join(lines[:start] + adapted + lines[start + n:])
+    new_content = '\n'.join(lines[:start] + adapted + lines[start + matched_span:])
     return True, "Патч успешно применен (smart tabs/indent match)", new_content, start, len(adapted)
 
 
@@ -633,6 +652,25 @@ def _find_python_symbol(tree: ast.Module, symbol: str) -> Optional[ast.AST]:
                 return None
             scope = found.body
     return node
+
+
+def find_python_symbol_span(source: str, symbol: str) -> Optional[Tuple[int, int]]:
+    """Находит диапазон строк (1-based, inclusive) для top-level символа или Class.method."""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return None
+    node = _find_python_symbol(tree, symbol)
+    if node is None:
+        return None
+    start_ln = getattr(node, "lineno", None)
+    end_ln = getattr(node, "end_lineno", None)
+    if start_ln is None or end_ln is None:
+        return None
+    decs = getattr(node, "decorator_list", None) or []
+    if decs:
+        start_ln = min([start_ln] + [getattr(d, "lineno", start_ln) for d in decs])
+    return (start_ln, end_ln)
 
 
 def replace_symbol(

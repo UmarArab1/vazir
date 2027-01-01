@@ -8,6 +8,7 @@
 
   let currentTheme = C.applyTheme(C.getTheme());
   let source = null;
+  let activeBranchName = "";
 
   function renderLogs(logs) {
     const box = el("backlog-logs");
@@ -113,6 +114,7 @@ if (!window.confirm(`Удалить тикет ${name}?`)) return;
 
   async function viewBranch(branchName) {
     try {
+      activeBranchName = branchName;
       const r = await C.api(`/api/tickets/branches/diff?branch=${encodeURIComponent(branchName)}`);
       el("branch-diff-title").textContent = `${r.base}..${r.branch}`;
       el("branch-log-box").textContent = r.log || "(нет новых коммитов)";
@@ -179,6 +181,36 @@ if (!window.confirm(`Удалить тикет ${name}?`)) return;
       currentTheme = C.applyTheme(currentTheme === "dark" ? "light" : "dark");
     });
     el("btn-refresh-tickets").addEventListener("click", () => loadTickets().catch((e) => C.toast(e.message, "err")));
+const impBtn = el("btn-import-gh-tickets");
+if (impBtn) {
+  impBtn.addEventListener("click", async () => {
+    const label = window.prompt("Фильтр label GitHub Issues (пусто — все открытые):", "") || "";
+    try {
+      const r = await C.api("/api/tickets/import-github", { method: "POST", body: { label } });
+      renderTickets(r);
+      C.toast(`Импортировано из GitHub: ${(r.imported || []).length}`, "ok");
+    } catch (err) {
+      C.toast(err.message, "err");
+    }
+  });
+}
+const prBtn = el("btn-create-branch-pr");
+if (prBtn) {
+  prBtn.addEventListener("click", async () => {
+    if (!activeBranchName) return;
+    const title = window.prompt("Заголовок Draft PR:", `Backlog: ${activeBranchName}`);
+    if (!title) return;
+    try {
+      const r = await C.api("/api/tickets/branches/pr", {
+        method: "POST",
+        body: { branch: activeBranchName, title, draft: true },
+      });
+      C.toast(r.message || "PR создан", "ok");
+    } catch (err) {
+      C.toast(err.message, "err");
+    }
+  });
+}
     el("btn-create-ticket").addEventListener("click", async () => {
       const title = el("ticket-title").value.trim();
       const content = el("ticket-content").value.trim();

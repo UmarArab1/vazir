@@ -86,7 +86,9 @@ _REPL_COMMAND_ITEMS: Tuple[Tuple[str, str], ...] = (
     ("/restore", "Восстановить файл из чекпоинта"),
     ("/checkpoints", "Список чекпоинтов (или детали чекпоинта по ID)"),
     ("/rewind", "Откат последнего или указанного чекпоинта"),
-    ("/commit", "Сгенерировать сообщение по staged diff и сделать commit"),
+    ("/review", "Независимое ревью diff субагентом-критиком"),
+("/commit", "Сгенерировать сообщение по staged diff и сделать commit"),
+("/release-notes", "Сгенерировать Markdown release notes по git log"),
     ("/exec", "Выполнить команду через ExecutionRunner (алиас: !cmd)"),
     ("/models", "Таблица доступных моделей и статус каскада"),
     ("/model", "Выбрать активную модель или вернуть каскад"),
@@ -952,7 +954,11 @@ class VazirUI:
             if self.console is not None:
                 self.console.print(text, markup=False, highlight=False)
             else:
-                print(text)
+                try:
+                    print(text)
+                except UnicodeEncodeError:
+                    enc = getattr(sys.stdout, "encoding", None) or "ascii"
+                    print(text.encode(enc, errors="replace").decode(enc, errors="replace"))
 
     def show_warning(self, text: str) -> None:
         with self._lock:
@@ -1082,6 +1088,8 @@ class VazirUI:
             if kind == "stream_end":
                 self.end_stream()
                 return
+            if kind == "tool_output":
+                return
             if kind == "taint":
                 self._prompt_ctx["untrusted_external"] = (message.strip() not in ("0", "false", "off", ""))
                 return
@@ -1168,6 +1176,7 @@ class VazirUI:
                     icon, style = {
                         "tool_call": ("▸", "cyan"),
                         "tool_result": ("✓", "green"),
+                        "subagent": ("↳", "blue"),
                         "verify": ("⚡", "magenta"),
                         "budget": ("!", "yellow"),
                         "limit": ("⚠", "yellow"),

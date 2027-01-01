@@ -40,6 +40,23 @@ class ExecutionRunner:
             p_norm = " ".join(pat.strip().lower().split())
             if p_norm and p_norm in norm:
                 return pat
+        # Дополнительная защита от обхода пробелами/флагами (например `git -C . reset --hard`, `rm -rf /*`).
+        try:
+            tokens = [t.strip("\"'").lower() for t in shlex.split(cmd, posix=True)]
+        except ValueError:
+            tokens = norm.split()
+        if tokens:
+            head = Path(tokens[0]).name
+            if head == "rm" and any(t.startswith("-") and "r" in t and "f" in t for t in tokens[1:]):
+                if any(t in ("/", "/*", "~", "~/", "$home") for t in tokens[1:]):
+                    return "rm -rf /"
+            if head == "git":
+                if "reset" in tokens and "--hard" in tokens:
+                    return "git reset --hard"
+                if "push" in tokens and ("--force" in tokens or "-f" in tokens):
+                    return "git push --force"
+                if "clean" in tokens and any(t.startswith("-") and "f" in t and "d" in t for t in tokens):
+                    return "git clean -fd"
         return None
 
     @staticmethod

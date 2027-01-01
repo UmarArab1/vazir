@@ -1,6 +1,7 @@
 """Фильтры безопасности путей и секретов."""
 
 import json
+import re
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
@@ -68,6 +69,44 @@ def resolve_host_path(root: Path, raw_path: str, *, access_level: str = "repo") 
     if BACKUP_DIR_NAME in resolved.parts or is_host_sensitive(resolved):
         return None
     return resolved
+
+
+_SECRET_TOKEN_PATTERNS = (
+    re.compile(r'\bsk-(?:proj-|ant-|svcacct-)?[A-Za-z0-9_-]{20,}\b'),
+    re.compile(r'\bAIza[0-9A-Za-z_-]{30,}\b'),
+    re.compile(r'\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{25,}\b'),
+    re.compile(r'\bgithub_pat_[A-Za-z0-9_]{30,}\b'),
+    re.compile(r'\bAKIA[0-9A-Z]{16}\b'),
+    re.compile(r'(?i)(authorization:\s*bearer\s+|bearer\s+)([A-Za-z0-9._\-+/=]{24,})'),
+)
+
+
+def redact_secrets(text: str, *, root: Optional[Path] = None) -> str:
+    """Маскирует API-ключи и секреты из .env перед передачей вывода инструмента в LLM."""
+    if not text:
+        return text
+    out = text
+    for pat in _SECRET_TOKEN_PATTERNS:
+        if pat.groups >= 2:
+            out = pat.sub(r'\1[REDACTED]', out)
+        else:
+            out = pat.sub('[REDACTED]', out)
+    if root is not None:
+        env_file = root / ".env"
+        if env_file.is_file():
+            try:
+                if env_file.stat().st_size <= 65_536:
+                    for raw_ln in env_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                        ln = raw_ln.strip()
+                        if not ln or ln.startswith("#") or "=" not in ln:
+                            continue
+                        _, _, val = ln.partition("=")
+                        val = val.strip().strip("\"'")
+                        if len(val) >= 8 and val not in ("changeme", "localhost", "127.0.0.1") and val in out:
+                            out = out.replace(val, "[REDACTED_ENV]")
+            except OSError:
+                pass
+    return out
 
 
 def log_system_action(root: Path, action: str, detail: str, *, access_level: str = "repo") -> None:

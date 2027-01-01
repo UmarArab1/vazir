@@ -36,23 +36,31 @@
         if (!state.holdQueue) A.flushNextQueued();
       }
     });
+    const isForActiveSession = (data) =>
+      !data || !data.session_id || !state.status.session_id || data.session_id === state.status.session_id;
+
     es.addEventListener("thinking_start", (ev) => {
       const data = JSON.parse(ev.data || "{}");
+      if (!isForActiveSession(data)) return;
       state.liveStep = data.live_step || "Размышляю...";
-      A.ensureThinkingBox();
       A.setTabStatus("thinking");
     });
     es.addEventListener("thinking", (ev) => {
       const data = JSON.parse(ev.data);
+      if (!isForActiveSession(data)) return;
+      if (!data.text) return;
       const box = A.ensureThinkingBox();
-      box.querySelector("pre").textContent += data.text || "";
+      box.querySelector("pre").textContent += data.text;
       A.setTabStatus("thinking");
     });
-    es.addEventListener("thinking_stream_end", () => {
+    es.addEventListener("thinking_stream_end", (ev) => {
+      const data = JSON.parse(ev.data || "{}");
+      if (!isForActiveSession(data)) return;
       A.finishThinkingBox();
     });
     es.addEventListener("token", (ev) => {
       const data = JSON.parse(ev.data);
+      if (!isForActiveSession(data)) return;
       if (!state.streamEl) {
         A.finishThinkingBox();
         state.liveStep = "Генерирую ответ...";
@@ -72,7 +80,9 @@
         });
       }
     });
-    es.addEventListener("stream_end", () => {
+    es.addEventListener("stream_end", (ev) => {
+      const data = JSON.parse(ev.data || "{}");
+      if (!isForActiveSession(data)) return;
       if (state.streamEl) {
         state.streamEl.classList.remove("streaming");
         state.lastAssistantEl = state.streamEl;
@@ -81,31 +91,42 @@
       state.streamBuf = "";
     });
     es.addEventListener("tool_call", (ev) => {
+      const data = JSON.parse(ev.data);
+      if (!isForActiveSession(data)) return;
       A.finishThinkingBox();
       if (state.streamEl) {
         state.streamEl.classList.remove("streaming");
         state.lastAssistantEl = state.streamEl;
         state.streamEl = null;
       }
-      const data = JSON.parse(ev.data);
       if (data.live_step) state.liveStep = data.live_step;
       A.appendToolRow(data.message || "", "running");
     });
     es.addEventListener("cmd_line", (ev) => {
       const data = JSON.parse(ev.data || "{}");
+      if (!isForActiveSession(data)) return;
       A.appendCmdLine(data.line || "");
+    });
+    es.addEventListener("subagent", (ev) => {
+      const data = JSON.parse(ev.data || "{}");
+      if (!isForActiveSession(data)) return;
+      if (data.live_step) state.liveStep = data.live_step;
+      A.appendCmdLine(`↳ ${data.message || ""}`);
     });
     es.addEventListener("tool_result", (ev) => {
       const data = JSON.parse(ev.data);
+      if (!isForActiveSession(data)) return;
       if (data.live_step) state.liveStep = data.live_step;
-      A.appendToolRow(data.message || "", data.ok ? "ok" : "fail");
+      A.appendToolRow(data.message || "", data.ok ? "ok" : "fail", data.output || "");
     });
     es.addEventListener("diff", (ev) => {
       const data = JSON.parse(ev.data);
+      if (!isForActiveSession(data)) return;
       A.appendDiffCard(data.path || "", data.diff || "");
     });
     es.addEventListener("plan", (ev) => {
       const data = JSON.parse(ev.data);
+      if (!isForActiveSession(data)) return;
       A.renderPlan(data.items || []);
     });
     es.addEventListener("confirm_request", (ev) => {
@@ -115,12 +136,19 @@
       if (ev.data) {
         try {
           const data = JSON.parse(ev.data);
-          A.appendMessage("error", data.message || "Ошибка");
+          if (isForActiveSession(data)) A.appendMessage("error", data.message || "Ошибка");
+          else C.toast(data.message || "Ошибка в фоновой сессии", "err");
         } catch (_) {}
       }
     });
     es.addEventListener("done", (ev) => {
       const data = JSON.parse(ev.data);
+      if (!isForActiveSession(data)) {
+        if (data.status) A.renderStatus(data.status);
+        A.loadSessions();
+        C.toast(data.cancelled ? "Фоновая сессия остановлена" : "Ответ готов в фоновой сессии", "ok");
+        return;
+      }
       const elapsed = state.statusStartTs ? (Date.now() - state.statusStartTs) / 1000 : 0;
       A.finishThinkingBox();
       if (state.streamEl) {

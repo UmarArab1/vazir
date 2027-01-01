@@ -19,6 +19,7 @@ from vazir.cli_commands import (
     resolve_session_record as _resolve_session_record,
     sync_ui_custom_commands as _sync_ui_custom_commands,
 )
+from vazir.context.extensions import install_skill, load_extensions_registry, remove_skill
 from vazir.cli_ui import (
     INTERACTIVE_HELP,
     show_session_history as _show_session_history,
@@ -181,6 +182,8 @@ def _create_loop(
             return
         if kind == "stream_end":
             ui.end_stream()
+            return
+        if kind == "tool_output":
             return
         ui.show_event(kind, msg)
 
@@ -626,6 +629,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--host", type=str, default="127.0.0.1", help="Хост для vazir web (по умолчанию 127.0.0.1)")
     p.add_argument("--no-browser", action="store_true", help="Не открывать браузер автоматически для vazir web")
     p.add_argument("--tickets-dir", type=str, default=".ai/tickets", help="Папка с тикетами для vazir backlog")
+    p.add_argument("--worktree", action="store_true", help="Изолировать задачи backlog в git worktree")
+    p.add_argument("--parallel", type=int, default=1, help="Число параллельных воркеров для vazir backlog")
+    p.add_argument("--from-github", action="store_true", help="Импортировать открытые GitHub Issues в backlog")
+    p.add_argument("--label", type=str, default="", help="Фильтр label для --from-github")
+    p.add_argument("--pr", action="store_true", help="Открывать Draft PR на GitHub после решения тикета backlog")
+    p.add_argument("--skill", action="append", default=[], help="Имя скилла для vazir skills add (можно повторять)")
+    p.add_argument("--project", "-p", action="store_true", help="Установить/удалить скилл в .vazir/skills проекта")
+    p.add_argument("--list", action="store_true", dest="list_only", help="Показать список скиллов без установки")
     p.add_argument("--plain", action="store_true", help="Отключить rich-оформление (чистый текст)")
     p.add_argument("--classic", action="store_true", help="Минималистичный inline CLI (режим по умолчанию)")
     return p
@@ -707,6 +718,32 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             )
         )
 
+    if args.task and args.task[0].lower() == "skills":
+        sub = args.task[1].lower() if len(args.task) > 1 else "list"
+        target_dir = (root / ".vazir" / "skills") if args.project else None
+        if sub in ("add", "install"):
+            src = " ".join(args.task[2:]).strip()
+            ok_sk, msg_sk = install_skill(
+                src,
+                skill_names=list(args.skill or []),
+                target_base=target_dir,
+                list_only=bool(args.list_only),
+            )
+            (ui.show_info if ok_sk else ui.show_error)(msg_sk)
+            sys.exit(0 if ok_sk else 1)
+        if sub in ("remove", "rm", "uninstall"):
+            name_sk = " ".join(args.task[2:]).strip()
+            ok_sk, msg_sk = remove_skill(name_sk, target_base=target_dir)
+            (ui.show_info if ok_sk else ui.show_error)(msg_sk)
+            sys.exit(0 if ok_sk else 1)
+        reg = load_extensions_registry(root)
+        if not reg.skills:
+            ui.show_info("Навыки не найдены.")
+        else:
+            for sk_name, sk in sorted(reg.skills.items()):
+                ui.show_info(f"  {sk_name} [{sk.source}] — {sk.description}")
+        sys.exit(0)
+
     if task_text.lower() == "backlog":
         from vazir.backlog import run_backlog
 
@@ -730,7 +767,15 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             access_level=access_level,
             close_lsp_on_finish=False,
         )
-        sys.exit(run_backlog(root, cfg, router, lsp, loop, ui, tickets_dir=args.tickets_dir))
+        sys.exit(run_backlog(
+    root, cfg, router, lsp, loop, ui,
+    tickets_dir=args.tickets_dir,
+    use_worktree=bool(args.worktree),
+    parallel=int(args.parallel or 1),
+    from_github=bool(args.from_github),
+    gh_label=str(args.label or ""),
+    create_pr=bool(args.pr),
+))
 
     piped_stdin = ""
     if not sys.stdin.isatty():

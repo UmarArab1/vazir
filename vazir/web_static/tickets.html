@@ -40,10 +40,16 @@
       <section class="tickets-col">
         <div class="pane-head">
           <h2>Новый тикет</h2>
-          <button class="btn btn-sm" id="btn-refresh-tickets">
-            <svg class="ui-svg" width="14" height="14" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-refresh"/></svg>
-            <span>Обновить</span>
-          </button>
+          <div style="display:flex;gap:6px;align-items:center">
+            <button class="btn btn-sm" id="btn-import-gh-tickets" title="Импортировать открытые GitHub Issues">
+              <svg class="ui-svg" width="14" height="14" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-download"/></svg>
+              <span>GitHub Issues</span>
+            </button>
+            <button class="btn btn-sm" id="btn-refresh-tickets">
+              <svg class="ui-svg" width="14" height="14" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-refresh"/></svg>
+              <span>Обновить</span>
+            </button>
+          </div>
         </div>
         <div class="ticket-form">
           <input id="ticket-title" class="input" type="text" placeholder="Заголовок задачи (например: Исправить парсер конфига)" />
@@ -83,7 +89,13 @@
         <div class="branch-diff-wrap hidden" id="branch-diff-wrap">
           <div class="pane-head">
             <span class="mono-cell" id="branch-diff-title"></span>
-            <button class="btn btn-ghost btn-sm" id="btn-close-branch-diff">Закрыть</button>
+            <div style="display:flex;gap:6px;align-items:center">
+              <button class="btn btn-primary btn-sm" id="btn-create-branch-pr">
+                <svg class="ui-svg" width="13" height="13" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-git-branch"/></svg>
+                <span>Создать PR</span>
+              </button>
+              <button class="btn btn-ghost btn-sm" id="btn-close-branch-diff">Закрыть</button>
+            </div>
           </div>
           <pre class="modal-code branch-log-box" id="branch-log-box"></pre>
           <div class="modal-code viewer-code branch-diff-box" id="branch-diff-box"></div>

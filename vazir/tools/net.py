@@ -422,34 +422,7 @@ def web_search(
     return True, "\n".join(lines)
 
 
-def gh_issue(
-    number: int,
-    *,
-    kind: str = "issue",
-    repo: str = "",
-    root: Optional[Path] = None,
-) -> Tuple[bool, str]:
-    """Читает GitHub Issue или Pull Request через установленный `gh` CLI (read-only)."""
-    if not shutil.which("gh"):
-        return False, "Утилита `gh` (GitHub CLI) не найдена в PATH."
-    sub = "pr" if kind.strip().lower() == "pr" else "issue"
-    cmd = ["gh", sub, "view", str(int(number)), "--comments"]
-    if repo.strip():
-        cmd.extend(["--repo", repo.strip()])
-    try:
-        res = subprocess.run(
-            cmd,
-            cwd=root,
-            capture_output=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=20,
-        )
-    except (OSError, subprocess.SubprocessError) as e:
-        return False, f"Ошибка запуска gh: {e}"
-    if res.returncode != 0:
-        return False, (res.stderr or res.stdout or f"gh exited with {res.returncode}").strip()
-    return True, f"{_UNTRUSTED_BANNER}\n{res.stdout.strip()[:24_000]}"
+from vazir.tools.github import gh_issue  # noqa: E402,F401
 
 
 def ssh_exec(

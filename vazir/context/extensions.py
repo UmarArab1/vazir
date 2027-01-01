@@ -24,7 +24,21 @@ from vazir.core.config import (
 )
 from vazir.tools.runner import ExecutionRunner
 
-_COMPAT_CLI_DIRS: Tuple[str, ...] = (".codex", ".gemini", ".claude", ".agents")
+_COMPAT_CLI_DIRS: Tuple[str, ...] = (".codex", ".gemini", ".claude", ".agents", ".cursor", ".opencode")
+
+
+@dataclass
+class AgentProfileSpec:
+    name: str
+    description: str
+    prompt: str
+    path: Path
+    source: str = "user"
+    tier: str = "auto"
+    model: Optional[str] = None
+    tools: List[str] = field(default_factory=list)
+    max_steps: int = 10
+    read_only: bool = True
 
 
 @dataclass
@@ -97,12 +111,14 @@ class ExtensionSpec:
     context_files: List[Path] = field(default_factory=list)
     skills_dirs: List[Path] = field(default_factory=list)
     commands_dirs: List[Path] = field(default_factory=list)
+    agents_dirs: List[Path] = field(default_factory=list)
 
 
 @dataclass
 class ExtensionRegistry:
     skills: Dict[str, SkillSpec] = field(default_factory=dict)
     commands: Dict[str, CustomCommand] = field(default_factory=dict)
+    agents: Dict[str, AgentProfileSpec] = field(default_factory=dict)
     extensions: List[ExtensionSpec] = field(default_factory=list)
     mcp_servers: Dict[str, MCPServerConfig] = field(default_factory=dict)
     hooks: List[HookRule] = field(default_factory=list)
@@ -223,11 +239,75 @@ def _scan_commands_dir(directory: Path, *, source: str) -> List[CustomCommand]:
     return found
 
 
+def _scan_agents_dir(directory: Path, *, source: str) -> List[AgentProfileSpec]:
+    if not directory.is_dir():
+        return []
+    found: List[AgentProfileSpec] = []
+    for p in sorted(directory.glob("*.md")):
+        if not p.is_file():
+            continue
+        try:
+            raw = p.read_text(encoding="utf-8-sig", errors="replace")
+        except OSError:
+            continue
+        meta, body = _split_frontmatter(raw)
+        prompt = body.strip()
+        if not prompt:
+            continue
+        name = str(meta.get("name") or p.stem).strip()
+        desc = str(meta.get("description") or "").strip() or (
+            next((ln.strip("# ").strip() for ln in prompt.splitlines() if ln.strip()), f"Агент {name}")[:140]
+        )
+        raw_tools = meta.get("tools") or meta.get("allowed-tools") or meta.get("allowed_tools") or []
+        if isinstance(raw_tools, str):
+            tools = [x.strip() for x in raw_tools.split(",") if x.strip()]
+        elif isinstance(raw_tools, list):
+            tools = [str(x).strip() for x in raw_tools if str(x).strip()]
+        else:
+            tools = []
+        tier_raw = str(meta.get("tier") or meta.get("model_tier") or "auto").strip().lower()
+        tier = tier_raw if tier_raw in ("auto", "fast", "primary") else "auto"
+        model_val = str(meta.get("model") or "").strip() or None
+        if model_val in ("fast", "primary"):
+            tier = model_val
+            model_val = None
+        try:
+            max_steps = max(1, min(30, int(meta.get("max_steps") or 10)))
+        except (TypeError, ValueError):
+            max_steps = 10
+        ro_raw = str(meta.get("read_only", "")).strip().lower()
+        if ro_raw in ("false", "0", "no"):
+            read_only = False
+        elif ro_raw in ("true", "1", "yes"):
+            read_only = True
+        else:
+            write_markers = {"write_file", "apply_patch", "replace_symbol", "move_file", "delete_file", "run_command"}
+            read_only = not bool(set(tools) & write_markers)
+        found.append(AgentProfileSpec(
+            name=name,
+            description=desc,
+            prompt=prompt,
+            path=p,
+            source=source,
+            tier=tier,
+            model=model_val,
+            tools=tools,
+            max_steps=max_steps,
+            read_only=read_only,
+        ))
+    return found
+
+
 def _parse_extension_dir(ext_dir: Path, *, source: str, trusted: bool) -> Optional[ExtensionSpec]:
     if not ext_dir.is_dir():
         return None
     manifest: Dict[str, Any] = {}
-    for rel in ("vazir-extension.json", "gemini-extension.json", ".claude-plugin/plugin.json"):
+    for rel in (
+        "vazir-extension.json",
+        "gemini-extension.json",
+        ".claude-plugin/plugin.json",
+        ".cursor-plugin/plugin.json",
+    ):
         cand = ext_dir / rel
         if cand.is_file():
             try:
@@ -281,8 +361,9 @@ def _parse_extension_dir(ext_dir: Path, *, source: str, trusted: bool) -> Option
 
     skills_dirs = [ext_dir / "skills"] if (ext_dir / "skills").is_dir() else []
     commands_dirs = [ext_dir / "commands"] if (ext_dir / "commands").is_dir() else []
+    agents_dirs = [ext_dir / "agents"] if (ext_dir / "agents").is_dir() else []
 
-    if not (manifest or mcp_servers or hooks or context_files or skills_dirs or commands_dirs):
+    if not (manifest or mcp_servers or hooks or context_files or skills_dirs or commands_dirs or agents_dirs):
         return None
     return ExtensionSpec(
         name=name,
@@ -297,6 +378,7 @@ def _parse_extension_dir(ext_dir: Path, *, source: str, trusted: bool) -> Option
         context_files=context_files,
         skills_dirs=skills_dirs,
         commands_dirs=commands_dirs,
+        agents_dirs=agents_dirs,
     )
 
 
@@ -313,6 +395,7 @@ def load_extensions_registry(
 
     skill_roots: List[Tuple[Path, str]] = []
     cmd_roots: List[Tuple[Path, str]] = []
+    agent_roots: List[Tuple[Path, str]] = []
 
     if include_user:
         for cli_dir in _COMPAT_CLI_DIRS:
@@ -322,6 +405,10 @@ def load_extensions_registry(
         for cli_dir in (".gemini", ".claude"):
             cmd_roots.append((home / cli_dir / "commands", f"user:{cli_dir}"))
         cmd_roots.append((u_cfg / "commands", "user:vazir"))
+
+        for cli_dir in (".claude", ".codex", ".agents"):
+            agent_roots.append((home / cli_dir / "agents", f"user:{cli_dir}"))
+        agent_roots.append((u_cfg / "agents", "user:vazir"))
 
         user_ext_root = u_cfg / "extensions"
         if user_ext_root.is_dir():
@@ -344,6 +431,8 @@ def load_extensions_registry(
             skill_roots.append((sd, f"ext:{ext.name}"))
         for cd in ext.commands_dirs:
             cmd_roots.append((cd, f"ext:{ext.name}"))
+        for ad in ext.agents_dirs:
+            agent_roots.append((ad, f"ext:{ext.name}"))
         reg.mcp_servers.update(ext.mcp_servers)
         reg.hooks.extend(ext.hooks)
         for cf in ext.context_files:
@@ -364,6 +453,10 @@ def load_extensions_registry(
         cmd_roots.append((root / cli_dir / "commands", f"project:{cli_dir}"))
     cmd_roots.append((root / PROJECT_CONFIG_DIR_NAME / "commands", "project:vazir"))
 
+    for cli_dir in (".claude", ".codex", ".agents"):
+        agent_roots.append((root / cli_dir / "agents", f"project:{cli_dir}"))
+    agent_roots.append((root / PROJECT_CONFIG_DIR_NAME / "agents", "project:vazir"))
+
     for sd, src in skill_roots:
         for sk in _scan_skills_dir(sd, source=src):
             reg.skills[sk.name] = sk
@@ -371,6 +464,10 @@ def load_extensions_registry(
     for cd, src in cmd_roots:
         for cmd in _scan_commands_dir(cd, source=src):
             reg.commands[cmd.name] = cmd
+
+    for ad, src in agent_roots:
+        for ag in _scan_agents_dir(ad, source=src):
+            reg.agents[ag.name] = ag
 
     return reg
 
@@ -451,6 +548,167 @@ def remove_extension(name: str, target_base: Optional[Path] = None) -> Tuple[boo
         return False, f"Расширение '{clean}' не найдено."
     shutil.rmtree(dest)
     return True, f"Расширение '{clean}' удалено."
+
+
+def _discover_skills_in_source(src_dir: Path) -> List[SkillSpec]:
+    """Ищет SKILL.md в корне, skills/*, .{agents,claude,vazir,codex,gemini,cursor}/skills/* и вложенно."""
+    found: List[SkillSpec] = []
+    seen_dirs: Set[Path] = set()
+
+    def _add_skill_dir(d: Path) -> None:
+        resolved = d.resolve()
+        if resolved in seen_dirs or not (resolved / "SKILL.md").is_file():
+            return
+        try:
+            raw = (resolved / "SKILL.md").read_text(encoding="utf-8-sig", errors="replace")
+        except OSError:
+            return
+        meta, body = _split_frontmatter(raw)
+        name = str(meta.get("name") or resolved.name).strip()
+        desc = str(meta.get("description") or "").strip() or (
+            next((ln.strip("# ").strip() for ln in body.splitlines() if ln.strip()), f"Навык {name}")[:160]
+        )
+        seen_dirs.add(resolved)
+        found.append(SkillSpec(name=name, description=desc, path=resolved / "SKILL.md", base_dir=resolved, source="remote"))
+
+    if (src_dir / "SKILL.md").is_file():
+        _add_skill_dir(src_dir)
+    for rel in ("skills", ".agents/skills", ".claude/skills", ".vazir/skills", ".codex/skills", ".gemini/skills", ".cursor/skills"):
+        cand = src_dir / rel
+        if cand.is_dir():
+            for sk in _scan_skills_dir(cand, source="remote"):
+                if sk.base_dir.resolve() not in seen_dirs:
+                    seen_dirs.add(sk.base_dir.resolve())
+                    found.append(sk)
+    if not found:
+        for p in sorted(src_dir.rglob("SKILL.md")):
+            rel_parts = p.relative_to(src_dir).parts
+            if any(part in (".git", "node_modules", "__pycache__") for part in rel_parts) or len(rel_parts) > 5:
+                continue
+            _add_skill_dir(p.parent)
+    return found
+
+
+def _parse_skill_source(source: str) -> Tuple[str, Optional[str], str]:
+    """Разбирает локальный путь, owner/repo или GitHub URL (включая /tree/<branch>/<subpath>)."""
+    raw = source.strip().strip("\"'")
+    m_tree = re.match(
+        r'^(https://github\.com/[^/]+/[^/]+?)(?:\.git)?/tree/([^/]+)(?:/(.*))?$',
+        raw.rstrip("/"),
+    )
+    if m_tree:
+        repo_url = m_tree.group(1) + ".git"
+        return repo_url, m_tree.group(2), (m_tree.group(3) or "").strip("/")
+    if raw.startswith(("https://", "http://", "ssh://", "git@")):
+        clean_url = raw.rstrip("/")
+        if clean_url.startswith("https://github.com/") and not clean_url.endswith(".git"):
+            clean_url += ".git"
+        return clean_url, None, ""
+    if re.match(r'^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$', raw) and not Path(raw).expanduser().exists():
+        return f"https://github.com/{raw}.git", None, ""
+    return raw, None, ""
+
+
+def install_skill(
+    source: str,
+    *,
+    skill_names: Optional[List[str]] = None,
+    target_base: Optional[Path] = None,
+    list_only: bool = False,
+    overwrite: bool = True,
+) -> Tuple[bool, str]:
+    """Устанавливает один или несколько SKILL.md из GitHub/git-репозитория или локальной папки."""
+    import tempfile
+
+    parsed_src, branch, subpath = _parse_skill_source(source)
+    if not parsed_src:
+        return False, "Укажите путь, owner/repo или URL репозитория со скиллами."
+
+    dest_base = target_base or (user_config_dir() / "skills")
+    tmp_obj: Optional[tempfile.TemporaryDirectory[str]] = None
+    try:
+        local_p = Path(parsed_src).expanduser()
+        if local_p.is_dir():
+            scan_root = local_p.resolve()
+        elif parsed_src.startswith(("https://", "http://", "ssh://", "git@")):
+            tmp_obj = tempfile.TemporaryDirectory(prefix="vazir_skill_")
+            clone_dir = Path(tmp_obj.name) / "repo"
+            cmd = ["git", "clone", "--depth", "1"]
+            if branch:
+                cmd.extend(["--branch", branch])
+            cmd.extend([parsed_src, str(clone_dir)])
+            try:
+                res = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace", timeout=60)
+            except (OSError, subprocess.SubprocessError) as e:
+                return False, f"Не удалось клонировать {parsed_src}: {e}"
+            if res.returncode != 0:
+                return False, f"Ошибка git clone: {(res.stderr or res.stdout).strip()}"
+            scan_root = (clone_dir / subpath).resolve() if subpath else clone_dir.resolve()
+            if not scan_root.is_dir():
+                return False, f"Подкаталог '{subpath}' не найден в репозитории."
+        else:
+            return False, f"Источник не найден или не поддерживается: {source}"
+
+        available = _discover_skills_in_source(scan_root)
+        if not available:
+            return False, f"В источнике '{source}' не найдено ни одного SKILL.md."
+
+        if list_only:
+            lines = [f"Доступные навыки в {source} ({len(available)}):"]
+            for sk in available:
+                lines.append(f"  - {sk.name}: {sk.description[:90]}")
+            return True, "\n".join(lines)
+
+        wanted_low = {s.strip().lower() for s in (skill_names or []) if s and s.strip()}
+        if wanted_low:
+            selected = [
+                sk for sk in available
+                if sk.name.lower() in wanted_low or sk.base_dir.name.lower() in wanted_low
+            ]
+            if not selected:
+                avail_names = ", ".join(sk.name for sk in available[:25])
+                return False, f"Навыки {', '.join(sorted(wanted_low))} не найдены. Доступные: {avail_names}"
+        else:
+            selected = available
+
+        dest_base.mkdir(parents=True, exist_ok=True)
+        installed: List[str] = []
+        for sk in selected:
+            slug = "".join(ch if ch.isalnum() or ch in ("-", "_", ".") else "-" for ch in sk.name).strip("-") or sk.base_dir.name
+            dst = (dest_base / slug).resolve()
+            if not dst.is_relative_to(dest_base.resolve()):
+                continue
+            if dst.exists():
+                if not overwrite:
+                    continue
+                shutil.rmtree(dst)
+            shutil.copytree(sk.base_dir, dst, ignore=shutil.ignore_patterns(".git", "__pycache__"))
+            installed.append(f"{sk.name} -> {dst}")
+
+        if not installed:
+            return False, "Ни один навык не был установлен."
+        return True, f"Установлено навыков ({len(installed)}):\n" + "\n".join(f"  ✓ {x}" for x in installed)
+    finally:
+        if tmp_obj is not None:
+            tmp_obj.cleanup()
+
+
+def remove_skill(name: str, target_base: Optional[Path] = None) -> Tuple[bool, str]:
+    clean = name.strip()
+    if not clean:
+        return False, "Укажите имя навыка."
+    base = target_base or (user_config_dir() / "skills")
+    if not base.is_dir():
+        return False, f"Навык '{clean}' не найден."
+    cand = (base / clean).resolve()
+    if cand.is_relative_to(base.resolve()) and cand.is_dir():
+        shutil.rmtree(cand)
+        return True, f"Навык '{clean}' удалён."
+    for sk in _scan_skills_dir(base, source="user"):
+        if sk.name.lower() == clean.lower():
+            shutil.rmtree(sk.base_dir)
+            return True, f"Навык '{sk.name}' удалён."
+    return False, f"Навык '{clean}' не найден в {base}."
 
 
 def run_hooks(

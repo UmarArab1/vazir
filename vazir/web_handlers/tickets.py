@@ -10,8 +10,9 @@ from http import HTTPStatus
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Tuple
 
-from vazir.backlog import _current_branch, _list_tickets, _slugify, run_backlog
+from vazir.backlog import _current_branch, _list_tickets, _slugify, import_github_tickets, run_backlog
 from vazir.core.config import _atomic_write_text
+from vazir.tools.github import gh_create_pr
 
 if TYPE_CHECKING:
     from vazir.web import WebAppState

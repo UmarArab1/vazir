@@ -122,7 +122,11 @@
   const shell = el("app-shell");
   const narrow = window.matchMedia("(max-width: 1080px)").matches;
   shell.classList.toggle("right-collapsed", narrow || localStorage.getItem("vazir_right_closed") === "1");
+  if (!narrow && localStorage.getItem("vazir_left_closed") === "1") shell.classList.add("left-collapsed");
   new MutationObserver(() => {
-    if (!narrow) localStorage.setItem("vazir_right_closed", shell.classList.contains("right-collapsed") ? "1" : "0");
+    if (!narrow) {
+      localStorage.setItem("vazir_right_closed", shell.classList.contains("right-collapsed") ? "1" : "0");
+      localStorage.setItem("vazir_left_closed", shell.classList.contains("left-collapsed") ? "1" : "0");
+    }
   }).observe(shell, { attributes: true, attributeFilter: ["class"] });
 })();

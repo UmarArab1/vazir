@@ -2,108 +2,51 @@
 
 from __future__ import annotations
 
-import ast
 import json
 import re
-import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
+from vazir.agent import context_manager as _ctx_mgr
 from vazir.agent import history as _history
 from vazir.agent.router import LLMMessage, ModelRouter, TaskCancelled, ToolCall
+from vazir.agent.subagents import is_read_only_subagent_call
+from vazir.agent.tool_registry import dispatch_registered_tool
 from vazir.agent.tool_schemas import (
     FULL_CONTROL_TOOLS as _FULL_CONTROL_TOOLS,
     HOST_READ_TOOLS as _HOST_READ_TOOLS,
     PARALLEL_READ_TOOLS as _PARALLEL_READ_TOOLS,
     TOOL_SCHEMAS,
+    TOOL_TO_TOOLSET as _TOOL_TO_TOOLSET,
     WRITE_TOOLS as _WRITE_TOOLS,
 )
-from vazir.context.mapper import (
-    GitDetector,
-    collect_files,
-    estimate_tokens,
-    filter_entries,
-    find_files,
-    render_code_map,
-    render_full_map,
-)
-from vazir.context.extensions import (
-    ExtensionRegistry,
-    extension_context_block,
-    load_extensions_registry,
-    run_hooks,
-    skills_index_block,
-)
-from vazir.context.notes import add_note, notes_block, repo_rules_block
-from vazir.context.skeleton import UniversalImportTracer, UniversalSkeletonExtractor
+from vazir.context.extensions import ExtensionRegistry, load_extensions_registry, run_hooks
+from vazir.context.mapper import estimate_tokens
+from vazir.context.notes import notes_block
 from vazir.core.config import (
     DEFAULT_CLI_SYSTEM_PROMPT,
     DEFAULT_LOOP_HINT,
-    DEFAULT_PLAN_MODE_INSTRUCTIONS,
     DEFAULT_VERIFY_FAIL_PREFIX,
-    PLAN_SAFE_COMMANDS,
-    SHELL_META,
     HookRule,
     VazirConfig,
 )
 from vazir.core.safety import SafetyManager
-from vazir.core.security import resolve_host_path, resolve_inside
-from vazir.tools.desktop import key_type, mouse_click, screen_capture, ui_tree
-from vazir.tools.fs import (
-    compute_diff,
-    delete_file,
-    grep,
-    move_file,
-    patch_file,
-    preview_patch,
-    read_file,
-    read_files,
-    read_source,
-    replace_symbol,
-    write_file,
-)
+from vazir.core.security import resolve_inside
+from vazir.tools.fs import compute_diff, find_python_symbol_span, preview_patch, read_source
 from vazir.tools.lsp import LSPManager
 from vazir.tools.mcp import MCPManager
-from vazir.tools.net import (
-    download_file,
-    gh_issue,
-    http_request,
-    listening_ports,
-    port_probe,
-    ssh_exec,
-    web_fetch,
-    web_search,
-)
 from vazir.tools.runner import ExecutionRunner
-from vazir.tools.system import (
-    BackgroundTaskManager,
-    clipboard_read,
-    clipboard_write,
-    desktop_notify,
-    open_target,
-    process_kill,
-    process_list,
-    service_control,
-    system_info,
-)
+from vazir.tools.system import BackgroundTaskManager
 
 
-_PLAN_SAFE_COMMANDS = PLAN_SAFE_COMMANDS
 _VERIFY_FAIL_PREFIX = DEFAULT_VERIFY_FAIL_PREFIX
 _MAX_VERIFY_RETRIES = 3
 _LOOP_WINDOW_SIZE = 8
 
 SYSTEM_PROMPT = DEFAULT_CLI_SYSTEM_PROMPT
-
-_NOTE_PREFIX = "Записать в .ai/NOTES.md:"
-_NOTE_HINT = (
-    "When you learn a durable project fact (convention, architecture decision, gotcha), "
-    "propose it with add_note before the final answer. The user approves every note; "
-    "do not repeat a rejected one."
-)
 
 
 @dataclass
@@ -144,6 +87,7 @@ class AgentState:
     thinking_level: str = ""
     plan_mode: bool = False
     plan_items: List[Dict[str, str]] = field(default_factory=list)
+    enabled_toolsets: Set[str] = field(default_factory=set)
     untrusted_external: bool = False
     total_cost_usd: float = 0.0
     total_input_tokens: int = 0
@@ -186,6 +130,12 @@ class AgentLoop:
         access_level: Optional[str] = None,
         close_lsp_on_finish: bool = True,
         close_mcp_on_finish: Optional[bool] = None,
+        depth: int = 0,
+        tier_override: Optional[str] = None,
+        model_override: Optional[str] = None,
+        allowed_tools: Optional[Set[str]] = None,
+        agent_label: str = "",
+        custom_system_prompt: Optional[str] = None,
     ) -> None:
         self.root = root.resolve()
         self.config = config
@@ -216,6 +166,12 @@ class AgentLoop:
         self.bg_tasks = BackgroundTaskManager()
         self.close_lsp_on_finish = close_lsp_on_finish
         self.close_mcp_on_finish = close_lsp_on_finish if close_mcp_on_finish is None else close_mcp_on_finish
+        self.depth = depth
+        self.tier_override = tier_override
+        self.model_override = model_override
+        self.allowed_tools = set(allowed_tools) if allowed_tools is not None else None
+        self.agent_label = agent_label
+        self.custom_system_prompt = custom_system_prompt
         self._active_cancel_event: Optional[threading.Event] = None
         self._state_lock = threading.RLock()
         self._lsp_lock = threading.Lock()
@@ -314,6 +270,14 @@ class AgentLoop:
             return "Снимок экрана"
         if name == "ui_tree":
             return "UI-дерево окон"
+        if name == "run_subagent":
+            return f"Субагент [{args.get('role', 'explorer')}]: {str(args.get('task', ''))[:60]}"
+        if name in ("gh_issue", "gh_pr"):
+            return f"GitHub {name} #{args.get('number', '')}"
+        if name == "gh_run":
+            return f"GitHub Actions {args.get('run_id') or args.get('branch') or 'latest'}"
+        if name in ("gh_list", "gh_search", "gh_blob", "gh_alerts", "gh_create_pr", "gh_comment", "gh_post_review"):
+            return f"GitHub {name}"
         if name.startswith("mcp_"):
             return f"MCP {name}"
         return f"{name}({args})"
@@ -401,16 +365,25 @@ class AgentLoop:
     def _is_plan_mode(self, state: Optional[AgentState] = None) -> bool:
         return bool(self.plan_mode or (state is not None and state.plan_mode))
 
-    def _is_parallel_read_tool(self, tool_name: str) -> bool:
+    def _is_parallel_read_tool(self, tool_name: str, args: Any = None) -> bool:
+        if tool_name == "run_subagent":
+            return is_read_only_subagent_call(self, args)
         if tool_name in _PARALLEL_READ_TOOLS:
             return True
         return self.mcp.has_tool(tool_name) and self.mcp.is_read_only_tool(tool_name)
 
     def _active_tool_schemas(self, state: Optional[AgentState] = None) -> List[Dict[str, Any]]:
         plan_mode = self._is_plan_mode(state)
+        enabled_sets: Set[str] = set(state.enabled_toolsets) if state is not None else set()
+        if self.access_level in ("host-read", "full-control"):
+            enabled_sets.update(("system", "desktop"))
         schemas: List[Dict[str, Any]] = []
         for schema in TOOL_SCHEMAS:
-            fn_name = (schema.get("function") or {}).get("name")
+            fn_name = str((schema.get("function") or {}).get("name") or "")
+            if self.allowed_tools is not None and fn_name not in self.allowed_tools:
+                continue
+            if self.depth >= 1 and fn_name == "run_subagent":
+                continue
             if plan_mode and fn_name in _WRITE_TOOLS:
                 continue
             if fn_name in _HOST_READ_TOOLS and self.access_level not in ("host-read", "full-control"):
@@ -422,6 +395,9 @@ class AgentLoop:
             if fn_name == "ask_user" and self.ask_fn is None:
                 continue
             if fn_name == "load_skill" and not self.extensions.skills:
+                continue
+            toolset = _TOOL_TO_TOOLSET.get(fn_name)
+            if toolset and toolset not in enabled_sets and self.allowed_tools is None:
                 continue
             schemas.append(schema)
         if self.mcp.servers:
@@ -444,163 +420,50 @@ class AgentLoop:
             for it in items
         )
 
-    def _build_system_prompt(self, state: Optional[AgentState] = None) -> str:
-        parts: List[str] = [
-            SYSTEM_PROMPT,
-            f"[ENVIRONMENT]\nOS: {sys.platform} | Python: {sys.executable}",
-        ]
-        mode = (state.prompt_mode if state and state.prompt_mode else self.config.prompts.active_prompt).lower()
-        custom = self.config.prompts.custom_prompt.strip()
-        if mode == "custom" and custom:
-            parts.append(f"[USER INSTRUCTIONS]\n{custom}")
-        repo_rules = repo_rules_block(self.root).strip()
-        if repo_rules:
-            parts.append(repo_rules)
-        ext_ctx = extension_context_block(self.extensions).strip()
-        if ext_ctx:
-            parts.append(ext_ctx)
-        skills_idx = skills_index_block(self.extensions).strip()
-        if skills_idx:
-            parts.append(skills_idx)
-        if self.config.project.notes_enabled:
-            notes = notes_block(self.root).strip()
-            if notes:
-                parts.append(notes)
-            parts.append(_NOTE_HINT)
-        if self.access_level != "repo":
-            parts.append(f"[ACCESS LEVEL: {self.access_level}]")
-        if self._is_plan_mode(state):
-            parts.append(DEFAULT_PLAN_MODE_INSTRUCTIONS)
-        return "\n\n".join(parts)
+    def _build_system_prompt(self, state: Optional[AgentState] = None, *, include_notes: bool = True) -> str:
+        base = _ctx_mgr.build_system_prompt(
+            self.root,
+            self.config,
+            self.extensions,
+            prompt_mode=state.prompt_mode if state and state.prompt_mode else self.config.prompts.active_prompt,
+            plan_mode=self._is_plan_mode(state),
+            access_level=self.access_level,
+            include_notes=include_notes,
+        )
+        if self.custom_system_prompt:
+            base = f"{base}\n\n[SUBAGENT ROLE: {self.agent_label or 'subagent'}]\n{self.custom_system_prompt}"
+        elif self.depth == 0 and self.extensions.agents:
+            idx_lines = ["AVAILABLE SUBAGENT PROFILES (pass role=<name> to run_subagent):"]
+            for aname, prof in sorted(self.extensions.agents.items()):
+                idx_lines.append(f"- {aname}: {prof.description}")
+            base = f"{base}\n\n" + "\n".join(idx_lines)
+        return base
 
     def refresh_system_prompt(self, state: AgentState) -> None:
-        """Обновляет system-сообщение в состоянии после смены режима промпта."""
-        prompt_text = self._build_system_prompt(state)
-        if state.messages and state.messages[0].role == "system":
-            if state.messages[0].content != prompt_text:
+        """Обновляет system-сообщение при смене режима без лишней инвалидации Prompt Cache из-за заметок."""
+        has_sys = bool(state.messages and state.messages[0].role == "system")
+        prompt_text = self._build_system_prompt(state, include_notes=not has_sys)
+        if has_sys:
+            cur = state.messages[0].content
+            if cur != prompt_text:
+                # Сохраняем исходный блок заметок в system[0], если они не менялись структурно.
+                if "PROJECT NOTES (.ai/NOTES.md):" in cur and "PROJECT NOTES (.ai/NOTES.md):" not in prompt_text:
+                    prompt_text = self._build_system_prompt(state, include_notes=True)
                 state.messages[0].content = prompt_text
         else:
             state.messages.insert(0, LLMMessage(role="system", content=prompt_text))
 
     def _build_auto_context(self) -> str:
-        try:
-            if self.root == Path.home().resolve():
-                return ""
-        except OSError:
-            pass
-        entries, _ = collect_files(
-            self.root,
-            all_files=False,
-            ignore_dirs=self.config.project.ignore_dirs,
-            ignore_files=self.config.project.ignore_files,
-            max_files=500,
-        )
-        if not entries:
-            return ""
-        tree_map = render_code_map(self.root, entries, depth=2)
-        if len(tree_map) > 3500:
-            head = tree_map[:3500]
-            if "\n" in head:
-                head = head.rsplit("\n", 1)[0]
-            tree_map = head + "\n... (карта сокращена)"
-        return f"[AUTO CONTEXT MAP (depth=2)]\n{tree_map}"
+        return _ctx_mgr.build_auto_context(self.root, self.config)
 
     def expand_file_mentions(self, text: str) -> str:
         """Подкладывает содержимое/скелеты файлов (включая @path:L1-L2 и @path#Symbol) в текст задачи."""
-        matches = re.findall(
-            r'(?<!\w)@([A-Za-z0-9_.\-/\\]+(?::L?\d+(?:-L?\d+)?)?(?:#[A-Za-z0-9_.]+)?)',
-            text,
-        )
-        if not matches:
-            return text
-        seen: set[str] = set()
-        blocks: List[str] = []
-        for raw in matches:
-            token = raw.rstrip(".,;:!?)\"'`")
-            sym_name = ""
-            line_start: Optional[int] = None
-            line_end: Optional[int] = None
-            if "#" in token:
-                token, sym_name = token.split("#", 1)
-            m_lines = re.match(r'^(.+?):L?(\d+)(?:-L?(\d+))?$', token)
-            if m_lines:
-                rel_clean = m_lines.group(1)
-                line_start = max(1, int(m_lines.group(2)))
-                line_end = max(line_start, int(m_lines.group(3))) if m_lines.group(3) else line_start
-            else:
-                rel_clean = token
-            target = resolve_inside(self.root, rel_clean)
-            if target is None or not target.is_file():
-                continue
-            norm = target.relative_to(self.root).as_posix()
-            dedup_key = f"{norm}:{line_start or ''}..{line_end or ''}#{sym_name}"
-            if dedup_key in seen:
-                continue
-            seen.add(dedup_key)
-            try:
-                src = read_source(target)
-            except (OSError, ValueError):
-                continue
-            label = norm
-            if sym_name and target.suffix.lower() == ".py":
-                span = self._find_python_symbol_span(src, sym_name)
-                if span is not None:
-                    line_start, line_end = span
-                    label = f"{norm}#{sym_name} (L{line_start}-L{line_end})"
-            if line_start is not None:
-                ok, body = read_file(self.root, norm, line_start, line_end, max_lines=400)
-                content = body if ok else src
-                if not sym_name:
-                    label = f"{norm}:L{line_start}" + (f"-L{line_end}" if line_end and line_end != line_start else "")
-            elif len(src) <= 12_000:
-                ok, body = read_file(self.root, norm)
-                content = body if ok else src
-            else:
-                content = UniversalSkeletonExtractor.extract(src, target)
-            blocks.append(f"[ATTACHED FILE: {label}]\n{content}")
-        if not blocks:
-            return text
-        return text + "\n\n" + "\n\n".join(blocks)
+        return _ctx_mgr.expand_file_mentions(self.root, text)
 
     @staticmethod
     def _find_python_symbol_span(source: str, symbol: str) -> Optional[Tuple[int, int]]:
         """Находит диапазон строк (1-based, inclusive) для top-level символа или Class.method."""
-        try:
-            tree = ast.parse(source)
-        except SyntaxError:
-            return None
-
-        parts = [p for p in symbol.split(".") if p]
-        if not parts:
-            return None
-
-        nodes = tree.body
-        target_node: Optional[ast.AST] = None
-        if len(parts) == 1:
-            for node in nodes:
-                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name == parts[0]:
-                    target_node = node
-                    break
-        elif len(parts) == 2:
-            cls_name, method_name = parts
-            for node in nodes:
-                if isinstance(node, ast.ClassDef) and node.name == cls_name:
-                    for sub in node.body:
-                        if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)) and sub.name == method_name:
-                            target_node = sub
-                            break
-                    break
-
-        if target_node is None:
-            return None
-        end_ln = getattr(target_node, "end_lineno", None)
-        start_ln = getattr(target_node, "lineno", None)
-        if start_ln is None or end_ln is None:
-            return None
-        decors = getattr(target_node, "decorator_list", None) or []
-        if decors:
-            start_ln = min([start_ln] + [getattr(d, "lineno", start_ln) for d in decors])
-        return (start_ln, end_ln)
+        return find_python_symbol_span(source, symbol)
 
     def _preview_replace_symbol_diff(self, old_text: str, norm: str, symbol: str, replacement: str) -> str:
         span = self._find_python_symbol_span(old_text, symbol)
@@ -699,37 +562,7 @@ class AgentLoop:
 
     def compact_history(self, state: AgentState) -> Tuple[bool, str]:
         """Ручное сжатие истории сессии (/compact) через fast-модель или усечение tool-выводов."""
-        msgs = state.messages
-        if len(msgs) <= 3:
-            return True, "История и так компактна — сжимать нечего."
-        before_tok = self._messages_tokens(msgs)
-        compacted_tools = 0
-        for idx in range(1, len(msgs)):
-            if msgs[idx].role == "tool" and len(msgs[idx].content) > 200:
-                msgs[idx].content = "[previous tool output compacted]"
-                compacted_tools += 1
-
-        summary_used = False
-        if len(msgs) > 6:
-            cut_end = max(2, len(msgs) - 2)
-            while cut_end > 2 and cut_end < len(msgs) and msgs[cut_end].role == "tool":
-                cut_end -= 1
-            if cut_end > 2:
-                to_summarize = msgs[1:cut_end]
-                chunks = self._format_chunk_for_summary(to_summarize)
-                if chunks and self.router.fast_models():
-                    summary = self.router.summarize_history("\n".join(chunks))
-                    if summary:
-                        note = LLMMessage(role="user", content=f"[Сводка ранних шагов (/compact)]\n{summary}")
-                        del msgs[1:cut_end]
-                        self._sanitize_tool_pairs(msgs)
-                        msgs.insert(1, note)
-                        summary_used = True
-        after_tok = self._messages_tokens(msgs)
-        with self._state_lock:
-            state.read_cache.clear()
-        mode = "суммаризация fast-моделью" if summary_used else f"усечено tool-выводов: {compacted_tools}"
-        return True, f"Контекст сжат ({mode}): ~{before_tok} -> ~{after_tok} токенов."
+        return _ctx_mgr.compact_history(state, self.router, self._state_lock)
 
     def _trim_history(
         self,
@@ -739,90 +572,15 @@ class AgentLoop:
         tools: Optional[List[Dict[str, Any]]] = None,
     ) -> None:
         """Сжимает старые tool-выводы и ходы с сохранением исходной задачи и целостности tool_calls."""
-        raw_budget = self._effective_context_budget()
-        if raw_budget <= 0:
-            return
-
-        tool_tokens = self._tools_tokens(tools)
-        budget = raw_budget
-        if tool_tokens > 0 and raw_budget > tool_tokens + 512:
-            budget = raw_budget - tool_tokens
-        if raw_budget > tool_tokens + 2048:
-            budget -= min(1024, budget // 8)
-
-        if self._messages_tokens(messages) <= budget:
-            return
-
-        trimmed = False
-        keep_tail = 4
-        cutoff = max(1, len(messages) - keep_tail)
-        for idx in range(1, cutoff):
-            if messages[idx].role == "tool" and len(messages[idx].content) > 200:
-                messages[idx].content = "[previous tool output omitted to fit context budget]"
-                trimmed = True
-                if self._messages_tokens(messages) <= budget:
-                    if state is not None:
-                        with self._state_lock:
-                            state.read_cache.clear()
-                    return
-
-        removed_chunks: List[str] = []
-        while len(messages) > 3 and self._messages_tokens(messages) > budget:
-            genuine_user_indices = [
-                i for i, m in enumerate(messages[1:], 1)
-                if m.role == "user" and not m.content.startswith(_VERIFY_FAIL_PREFIX)
-            ]
-            if len(genuine_user_indices) >= 2:
-                chunk = messages[genuine_user_indices[0]:genuine_user_indices[1]]
-                removed_chunks.extend(self._format_chunk_for_summary(chunk))
-                del messages[genuine_user_indices[0]:genuine_user_indices[1]]
-                trimmed = True
-                continue
-
-            step_start = 2 if (len(messages) > 2 and messages[1].role == "user") else 1
-            if step_start >= len(messages) - 1:
-                break
-            if messages[step_start].role == "user":
-                step_end = step_start + 1
-            else:
-                step_end = step_start + 1
-                while step_end < len(messages) and messages[step_end].role == "tool":
-                    step_end += 1
-            if step_end >= len(messages):
-                break
-            chunk = messages[step_start:step_end]
-            removed_chunks.extend(self._format_chunk_for_summary(chunk))
-            del messages[step_start:step_end]
-            trimmed = True
-
-        # Аварийный проход для сверхдлинных ответов инструментов в оставшемся хвосте
-        if self._messages_tokens(messages) > budget:
-            for idx in range(1, len(messages)):
-                if messages[idx].role == "tool" and len(messages[idx].content) > 400:
-                    messages[idx].content = messages[idx].content[:350] + "\n... [truncated to fit context budget]"
-                    trimmed = True
-                    if self._messages_tokens(messages) <= budget:
-                        break
-
-        self._sanitize_tool_pairs(messages)
-
-        if removed_chunks and self.router.fast_models():
-            remaining_tokens = budget - self._messages_tokens(messages) - 16
-            if remaining_tokens > 10:
-                summary = self.router.summarize_history("\n".join(removed_chunks))
-                if summary:
-                    max_summary_chars = max(60, int(remaining_tokens * 3.0))
-                    if len(summary) > max_summary_chars:
-                        summary = summary[:max_summary_chars].rstrip() + "..."
-                    note = LLMMessage(role="user", content=f"[Сводка ранних шагов (fast model)]\n{summary}")
-                    if len(messages) > 1 and messages[1].role == "user":
-                        messages[1].content = f"{note.content}\n\n{messages[1].content}"
-                    else:
-                        messages.insert(1, note)
-
-        if trimmed and state is not None:
-            with self._state_lock:
-                state.read_cache.clear()
+        _ctx_mgr.trim_history(
+            self.root,
+            messages,
+            state,
+            self.router,
+            self._effective_context_budget(),
+            self._state_lock,
+            tools=tools,
+        )
 
     def _norm_rel(self, rel: str) -> str:
         resolved = resolve_inside(self.root, rel)
@@ -880,13 +638,9 @@ class AgentLoop:
         state: Optional[AgentState] = None,
         step_idx: int = 0,
     ) -> ToolResult:
-        """Исполняет один инструмент, строит diff и при изменении файла запускает LSP."""
+        """Исполняет один инструмент через ToolRegistry, строит diff и запускает LSP."""
         args = call.arguments if isinstance(call.arguments, dict) else {}
         name = call.name
-        modified: Optional[str] = None
-        diff_text = ""
-        images: List[Dict[str, str]] = []
-        max_cp = self.config.project.max_checkpoints
         eff_auto_confirm = self.auto_confirm and not (state is not None and state.untrusted_external)
 
         if self._is_plan_mode(state) and name in _WRITE_TOOLS:
@@ -913,606 +667,18 @@ class AgentLoop:
                 return ToolResult(name=name, ok=False, output=f"Отклонено хуком PreToolUse: {h_msg}")
             pre_hook_notes = h_msg
 
-        if name == "read_file":
-            try:
-                start_line = int(args["start_line"]) if args.get("start_line") is not None else 1
-                end_line = int(args["end_line"]) if args.get("end_line") is not None else None
-            except (TypeError, ValueError):
-                return ToolResult(
-                    name=name,
-                    ok=False,
-                    output="Некорректные аргументы start_line/end_line (ожидаются целые числа).",
-                )
-            rel = str(args.get("path", ""))
-            target = resolve_inside(self.root, rel)
-            norm = self._norm_rel(rel)
-            sig = self._file_sig(target) if target is not None and target.is_file() else None
-            cache_key = (norm, start_line, end_line)
-            if state is not None and sig is not None:
-                with self._state_lock:
-                    cached_entry = state.read_cache.get(cache_key, (0, -1, -1))
-                if cached_entry[1:] == sig:
-                    return ToolResult(
-                        name=name,
-                        ok=True,
-                        output=f"[Файл {norm} (lines {start_line}-{end_line or 'EOF'}) не менялся со шага {cached_entry[0]}]",
-                    )
-            if target is None and self.access_level != "repo":
-                host_p = resolve_host_path(self.root, rel, access_level=self.access_level)
-                if host_p is not None and host_p.is_file():
-                    try:
-                        h_lines = read_source(host_p).split("\n")
-                        h_total = len(h_lines)
-                        s_ln = max(1, start_line)
-                        e_ln = h_total if end_line is None else min(h_total, end_line)
-                        if end_line is None and (e_ln - s_ln + 1) > 400:
-                            e_ln = s_ln + 399
-                        w = len(str(e_ln))
-                        numbered = [f"{i:>{w}} | {h_lines[i - 1]}" for i in range(s_ln, e_ln + 1)]
-                        ok, out = True, "\n".join([f"# {host_p} (lines {s_ln}-{e_ln} of {h_total})", *numbered])
-                    except (OSError, ValueError) as exc:
-                        ok, out = False, f"Не удалось прочитать {rel}: {exc}"
-                else:
-                    ok, out = False, f"Заблокировано или файл не найден (access={self.access_level}): {rel}"
-            else:
-                ok, out = read_file(self.root, rel, start_line, end_line, max_lines=400)
-                if ok and state is not None and sig is not None:
-                    with self._state_lock:
-                        state.read_cache[cache_key] = (step_idx, sig[0], sig[1])
-                        state.file_read_versions[norm] = sig
-        elif name == "read_files":
-            raw_files = args.get("files")
-            if not isinstance(raw_files, list):
-                ok, out = False, "Ожидается массив files."
-            else:
-                ok, out = read_files(self.root, raw_files, max_lines_each=400)
-                if ok and state is not None:
-                    with self._state_lock:
-                        for entry in raw_files[:20]:
-                            if isinstance(entry, dict) and entry.get("path"):
-                                p_rel = str(entry["path"])
-                                t = resolve_inside(self.root, p_rel)
-                                if t is not None and t.is_file():
-                                    s = self._file_sig(t)
-                                    if s is not None:
-                                        state.file_read_versions[self._norm_rel(p_rel)] = s
-        elif name == "replace_symbol":
-            rel = str(args.get("path", ""))
-            symbol = str(args.get("symbol", ""))
-            replacement = str(args.get("replacement", ""))
-            norm = self._norm_rel(rel)
-            target = resolve_inside(self.root, rel)
-            if state is not None and target is not None:
-                with self._state_lock:
-                    known_sig = state.file_read_versions.get(norm)
-                if known_sig is not None:
-                    cur_sig = self._file_sig(target)
-                    if cur_sig is not None and cur_sig != known_sig:
-                        return ToolResult(
-                            name=name,
-                            ok=False,
-                            output=(
-                                f"Файл {norm} изменился после последнего чтения — "
-                                "перечитайте его через read_file перед replace_symbol."
-                            ),
-                        )
-            old_text = self._snapshot_text(rel)
-            ok, out = replace_symbol(self.root, rel, symbol, replacement, max_checkpoints=max_cp)
-            if ok:
-                modified = norm
-                if old_text is not None:
-                    new_text = self._snapshot_text(rel) or ""
-                    diff_text = compute_diff(old_text, new_text, modified)
-                self._invalidate_file_cache(state, modified)
-                if state is not None and target is not None:
-                    sig = self._file_sig(target)
-                    if sig is not None:
-                        with self._state_lock:
-                            state.file_read_versions[modified] = sig
-        elif name == "get_skeleton":
-            rel = str(args.get("path", ""))
-            target = resolve_inside(self.root, rel)
-            if target is None:
-                ok, out = False, f"Заблокировано (вне проекта, секрет или пустой путь): {rel}"
-            elif not target.is_file():
-                ok, out = False, f"Файл не найден: {rel}"
-            else:
-                try:
-                    raw = read_source(target)
-                    skel = UniversalSkeletonExtractor.extract(raw, target)
-                    if args.get("with_deps"):
-                        deps = sorted(UniversalImportTracer.trace(target, self.root))[:6]
-                        parts = [skel]
-                        for dep in deps:
-                            try:
-                                dep_raw = read_source(dep)
-                                dep_rel = dep.relative_to(self.root).as_posix()
-                                parts.append(
-                                    f"# --- DEPENDENCY SKELETON: {dep_rel} ---\n"
-                                    + UniversalSkeletonExtractor.extract(dep_raw, dep)
-                                )
-                            except (OSError, ValueError):
-                                continue
-                        skel = "\n\n".join(parts)
-                    ok, out = True, skel
-                except (OSError, ValueError) as e:
-                    ok, out = False, f"Не удалось прочитать {rel}: {e}"
-        elif name == "write_file":
-            rel = str(args.get("path", ""))
-            content = str(args.get("content", ""))
-            norm = self._norm_rel(rel)
-            target = resolve_inside(self.root, rel)
-            if state is not None and target is not None:
-                with self._state_lock:
-                    known_sig = state.file_read_versions.get(norm)
-                if known_sig is not None:
-                    cur_sig = self._file_sig(target)
-                    if cur_sig is not None and cur_sig != known_sig:
-                        return ToolResult(
-                            name=name,
-                            ok=False,
-                            output=(
-                                f"Файл {norm} изменился после последнего чтения — "
-                                "перечитайте его через read_file перед write_file."
-                            ),
-                        )
-            old_text = self._snapshot_text(rel) or ""
-            ok, out = write_file(self.root, rel, content, max_checkpoints=max_cp)
-            if ok:
-                modified = norm
-                diff_text = compute_diff(old_text, content.replace("\r\n", "\n"), modified)
-                self._invalidate_file_cache(state, modified)
-                if state is not None and target is not None:
-                    sig = self._file_sig(target)
-                    if sig is not None:
-                        with self._state_lock:
-                            state.file_read_versions[modified] = sig
-        elif name == "apply_patch":
-            rel = str(args.get("path", ""))
-            norm = self._norm_rel(rel)
-            target = resolve_inside(self.root, rel)
-            known_sig: Optional[Tuple[int, int]] = None
-            if state is not None:
-                with self._state_lock:
-                    known_sig = state.file_read_versions.get(norm)
-            if target is not None and known_sig is not None:
-                cur_sig = self._file_sig(target)
-                if cur_sig is not None and cur_sig != known_sig:
-                    return ToolResult(
-                        name=name,
-                        ok=False,
-                        output=(
-                            f"Файл {norm} изменился после последнего чтения — "
-                            "перечитайте его через read_file перед apply_patch."
-                        ),
-                    )
-            old_text = self._snapshot_text(rel)
-            raw_edits = args.get("edits")
-            edits: Optional[List[Tuple[str, str]]] = None
-            if isinstance(raw_edits, list):
-                parsed_edits: List[Tuple[str, str]] = []
-                for item in raw_edits:
-                    if not isinstance(item, dict):
-                        return ToolResult(name=name, ok=False, output="Некорректный элемент в edits (ожидается объект).")
-                    parsed_edits.append((str(item.get("search", "")), str(item.get("replace", ""))))
-                edits = parsed_edits
-
-            start_ln: Optional[int] = None
-            end_ln: Optional[int] = None
-            if args.get("start_line") is not None or args.get("end_line") is not None:
-                try:
-                    start_ln = int(args["start_line"])
-                    end_ln = int(args["end_line"])
-                except (KeyError, TypeError, ValueError):
-                    return ToolResult(
-                        name=name,
-                        ok=False,
-                        output="Некорректные аргументы start_line/end_line для правки по диапазону строк.",
-                    )
-
-            ok, out = patch_file(
-                self.root,
-                rel,
-                str(args.get("search", "")),
-                str(args.get("replace", "")),
-                edits=edits,
-                start_line=start_ln,
-                end_line=end_ln,
-                max_checkpoints=max_cp,
-            )
-            if ok:
-                modified = norm
-                if old_text is not None:
-                    new_text = self._snapshot_text(rel) or ""
-                    diff_text = compute_diff(old_text, new_text, modified)
-                self._invalidate_file_cache(state, modified)
-                if state is not None and target is not None:
-                    sig = self._file_sig(target)
-                    if sig is not None:
-                        with self._state_lock:
-                            state.file_read_versions[modified] = sig
-            elif state is not None and known_sig is None:
-                out += "\nПодсказка: сначала прочитайте актуальный текст файла через read_file."
-        elif name == "move_file":
-            src_rel = str(args.get("path", ""))
-            dst_rel = str(args.get("to", ""))
-            ok, out = move_file(self.root, src_rel, dst_rel, max_checkpoints=max_cp)
-            if ok:
-                src_norm = self._norm_rel(src_rel)
-                dst_norm = self._norm_rel(dst_rel)
-                self._invalidate_file_cache(state, src_norm)
-                self._invalidate_file_cache(state, dst_norm)
-                modified = dst_norm
-        elif name == "delete_file":
-            rel = str(args.get("path", ""))
-            old_text = self._snapshot_text(rel) or ""
-            ok, out = delete_file(self.root, rel, max_checkpoints=max_cp)
-            if ok:
-                modified = self._norm_rel(rel)
-                diff_text = compute_diff(old_text, "", modified)
-                self._invalidate_file_cache(state, modified)
-        elif name == "grep":
-            ok, out = grep(
-                self.root,
-                str(args.get("pattern", "")),
-                file_glob=args.get("file_glob"),
-                ignore_case=bool(args.get("ignore_case", False)),
-                ignore_dirs=self.config.project.ignore_dirs,
-                ignore_files=self.config.project.ignore_files,
-            )
-        elif name == "git_status":
-            ok, out = GitDetector.get_status_summary(self.root)
-        elif name == "git_diff":
-            ok, out = GitDetector.get_diff(
-                self.root,
-                path=str(args.get("path", "") or ""),
-                staged=bool(args.get("staged", False)),
-            )
-        elif name == "git_log":
-            try:
-                cnt = int(args.get("count", 10))
-            except (TypeError, ValueError):
-                cnt = 10
-            ok, out = GitDetector.get_log(self.root, count=cnt, path=str(args.get("path", "") or ""))
-        elif name == "get_symbols":
-            with self._lsp_lock:
-                ok, out = self.lsp.get_symbols(str(args.get("path", "")))
-        elif name == "find_definition":
-            try:
-                ln = int(args.get("line", 1))
-                col = int(args.get("column", 1))
-            except (TypeError, ValueError):
-                ok, out = False, "Некорректные аргументы line/column."
-            else:
-                with self._lsp_lock:
-                    ok, out = self.lsp.find_definition(str(args.get("path", "")), ln, col)
-        elif name == "find_references":
-            try:
-                ln = int(args.get("line", 1))
-                col = int(args.get("column", 1))
-            except (TypeError, ValueError):
-                ok, out = False, "Некорректные аргументы line/column."
-            else:
-                with self._lsp_lock:
-                    ok, out = self.lsp.find_references(str(args.get("path", "")), ln, col)
-        elif name == "check_file":
-            with self._lsp_lock:
-                lsp_ok, diags, status = self.lsp.check_file(str(args.get("path", "")))
-            if diags:
-                diag_text = "\n".join(d.format() for d in diags[:30])
-                out = f"{status}\n{diag_text}"
-            else:
-                out = status
-            ok = lsp_ok
-        elif name == "update_plan":
-            raw_items = args.get("items")
-            if not isinstance(raw_items, list):
-                ok, out = False, "Ожидается массив items."
-            else:
-                cleaned: List[Dict[str, str]] = []
-                for it in raw_items[:30]:
-                    if isinstance(it, dict) and str(it.get("text", "")).strip():
-                        st_val = str(it.get("status", "pending")).lower()
-                        if st_val not in ("pending", "in_progress", "done"):
-                            st_val = "pending"
-                        cleaned.append({"text": str(it["text"]).strip(), "status": st_val})
-                had_plan = bool(state is not None and state.plan_items)
-                if state is not None:
-                    state.plan_items = cleaned
-                formatted = self._format_plan_items(cleaned) or "(план пуст)"
-                done_count = sum(1 for it in cleaned if it.get("status") == "done")
-                total_count = len(cleaned)
-                all_done = total_count > 0 and done_count == total_count
-                if not had_plan or all_done or total_count == 0:
-                    self._emit("plan", formatted)
-                else:
-                    active = next((it for it in cleaned if it.get("status") == "in_progress"), None)
-                    if active is None:
-                        active = next((it for it in cleaned if it.get("status") == "pending"), cleaned[-1])
-                    icons = {"done": "[x]", "in_progress": "[~]", "pending": "[ ]"}
-                    icon = icons.get(active.get("status", "pending"), "[ ]")
-                    self._emit("plan", f"✓ План {done_count}/{total_count}: {icon} {active.get('text', '')}")
-                ok, out = True, f"План обновлён ({len(cleaned)} шагов):\n{formatted}"
-        elif name == "ask_user":
-            question = str(args.get("question", "")).strip()
-            raw_opts = args.get("options") or []
-            options = [str(o) for o in raw_opts if str(o).strip()] if isinstance(raw_opts, list) else []
-            if not question:
-                ok, out = False, "Пустой вопрос."
-            elif self.ask_fn is None:
-                ok, out = False, "Интерактивный ввод ask_user недоступен в этом режиме."
-            else:
-                answer = self.ask_fn(question, options)
-                ok, out = True, answer or "(пользователь оставил ответ пустым)"
-        elif name == "run_command":
-            cmd_str = str(args.get("command", "")).strip()
-            if self._is_plan_mode(state):
-                allowed_plan = not SHELL_META.search(cmd_str) and any(
-                    cmd_str == p or cmd_str.startswith(p + " ") for p in _PLAN_SAFE_COMMANDS
-                )
-                if not allowed_plan:
-                    return ToolResult(
-                        name=name,
-                        ok=False,
-                        output=f"Режим /plan (read-only): команда '{cmd_str}' недоступна.",
-                    )
-            ok, out = ExecutionRunner.run_streaming(
-                cmd_str,
-                self.root,
-                on_line=lambda line: self._emit("cmd_line", line),
-                timeout=self.config.project.command_timeout,
-                extra_prefixes=self.config.project.safe_command_prefixes,
-                denied_patterns=self.config.project.denied_command_patterns,
-                auto_confirm=eff_auto_confirm,
-                confirm_fn=self.confirm_fn,
-                cancel_event=self._active_cancel_event,
-            )
-        elif name == "get_map":
-            all_files = bool(args.get("all_files", False))
-            sub_path = str(args.get("path", "") or "")
-            try:
-                depth = int(args.get("depth", 0))
-            except (TypeError, ValueError):
-                depth = 0
-            entries, hidden = collect_files(
-                self.root,
-                all_files=all_files,
-                ignore_dirs=self.config.project.ignore_dirs,
-                ignore_files=self.config.project.ignore_files,
-            )
-            entries = filter_entries(entries, sub_path)
-            out = (
-                render_full_map(self.root, entries, hidden, depth)
-                if all_files
-                else render_code_map(self.root, entries, depth=depth)
-            )
-            ok = True
-        elif name == "find_files":
-            ok, out = find_files(
-                self.root,
-                pattern=str(args.get("pattern", "*") or "*"),
-                sub_path=str(args.get("path", "") or ""),
-                ignore_dirs=self.config.project.ignore_dirs,
-                ignore_files=self.config.project.ignore_files,
-            )
-        elif name == "add_note":
-            note = " ".join(str(args.get("text", "")).split())
-            if not note:
-                ok, out = False, "Пустая заметка."
-            # auto_confirm намеренно не учитывается: заметка попадает во все следующие системные промпты
-            elif self.confirm_fn is None or not self.confirm_fn(f"{_NOTE_PREFIX} {note}"):
-                ok, out = False, "Пользователь не подтвердил заметку, она не записана."
-            else:
-                ok, out = add_note(self.root, note)
-        elif name == "load_skill":
-            req = str(args.get("name", "")).strip()
-            skill = self.extensions.skills.get(req)
-            if skill is None:
-                low = req.lower()
-                skill = next((s for k, s in self.extensions.skills.items() if k.lower() == low), None)
-            if skill is None:
-                avail_names = ", ".join(sorted(self.extensions.skills)) or "(нет установленных навыков)"
-                ok, out = False, f"Навык '{req}' не найден. Доступные: {avail_names}"
-            else:
-                ok, out = True, skill.load_body()
-        elif name == "web_fetch":
-            ok, out = web_fetch(
-                str(args.get("url", "")),
-                allow_local_net=self.config.project.allow_local_net,
-                max_chars=int(args.get("max_chars", 24000) or 24000),
-            )
-            if ok and state is not None:
-                with self._state_lock:
-                    state.untrusted_external = True
-                self._emit("taint", "1")
-        elif name == "web_search":
-            ok, out = web_search(
-                str(args.get("query", "")),
-                provider=self.config.project.search_provider,
-                limit=int(args.get("limit", 5) or 5),
-                search_url=self.config.project.search_url,
-            )
-            if ok and state is not None:
-                with self._state_lock:
-                    state.untrusted_external = True
-                self._emit("taint", "1")
-        elif name == "http_request":
-            ok, out, is_ext = http_request(
-                str(args.get("method", "GET")),
-                str(args.get("url", "")),
-                headers=args.get("headers") if isinstance(args.get("headers"), dict) else None,
-                json_body=args.get("json_body"),
-                body=str(args["body"]) if args.get("body") is not None else None,
-                allow_local_net=True,
-                auto_confirm=eff_auto_confirm,
-                confirm_fn=self.confirm_fn,
-            )
-            if ok and is_ext and state is not None:
-                with self._state_lock:
-                    state.untrusted_external = True
-                self._emit("taint", "1")
-        elif name == "port_probe":
-            try:
-                p_num = int(args.get("port", 0))
-            except (TypeError, ValueError):
-                ok, out = False, "Некорректный номер порта."
-            else:
-                ok, out = port_probe(str(args.get("host", "")), p_num, check_tls=bool(args.get("check_tls", False)))
-        elif name == "listening_ports":
-            ok, out = listening_ports(str(args.get("filter", "") or ""))
-        elif name == "download_file":
-            ok, out = download_file(
-                str(args.get("url", "")),
-                str(args.get("path", "")),
-                self.root,
-                expected_sha256=str(args.get("sha256", "") or ""),
-                allow_local_net=self.config.project.allow_local_net,
-                auto_confirm=eff_auto_confirm,
-                confirm_fn=self.confirm_fn,
-            )
-        elif name == "gh_issue":
-            try:
-                num = int(args.get("number", 0))
-            except (TypeError, ValueError):
-                ok, out = False, "Некорректный номер issue/PR."
-            else:
-                ok, out = gh_issue(
-                    num,
-                    kind=str(args.get("kind", "issue") or "issue"),
-                    repo=str(args.get("repo", "") or ""),
-                    root=self.root,
-                )
-                if ok and state is not None:
-                    with self._state_lock:
-                        state.untrusted_external = True
-                    self._emit("taint", "1")
-        elif name == "ssh_exec":
-            ok, out = ssh_exec(
-                str(args.get("host", "")),
-                str(args.get("command", "")),
-                self.root,
-                denied_patterns=self.config.project.denied_command_patterns,
-                auto_confirm=eff_auto_confirm,
-                confirm_fn=self.confirm_fn,
-                access_level=self.access_level,
-            )
-        elif name == "system_info":
-            ok, out = system_info(self.root)
-        elif name == "process_list":
-            ok, out = process_list(str(args.get("filter", "") or ""))
-        elif name == "process_kill":
-            try:
-                pid = int(args.get("pid", -1))
-            except (TypeError, ValueError):
-                ok, out = False, "Некорректный PID."
-            else:
-                ok, out = process_kill(
-                    pid,
-                    self.root,
-                    access_level=self.access_level,
-                    auto_confirm=eff_auto_confirm,
-                    confirm_fn=self.confirm_fn,
-                )
-        elif name == "service_control":
-            svc_action = str(args.get("action", "status") or "status")
-            if self._is_plan_mode(state) and svc_action.strip().lower() != "status":
-                ok, out = False, "Режим /plan (read-only): изменение состояния служб отключено."
-            else:
-                ok, out = service_control(
-                    str(args.get("name", "")),
-                    svc_action,
-                    self.root,
-                    access_level=self.access_level,
-                    auto_confirm=eff_auto_confirm,
-                    confirm_fn=self.confirm_fn,
-                )
-        elif name == "start_background":
-            ok, out = self.bg_tasks.start_background(
-                str(args.get("command", "")),
-                self.root,
-                extra_prefixes=self.config.project.safe_command_prefixes,
-                denied_patterns=self.config.project.denied_command_patterns,
-                auto_confirm=eff_auto_confirm,
-                confirm_fn=self.confirm_fn,
-                access_level=self.access_level,
-            )
-        elif name == "task_output":
-            try:
-                tail = int(args.get("tail", 80) or 80)
-            except (TypeError, ValueError):
-                tail = 80
-            ok, out = self.bg_tasks.task_output(str(args.get("task_id", "")), tail=tail)
-        elif name == "stop_task":
-            ok, out = self.bg_tasks.stop_task(
-                str(args.get("task_id", "")),
-                self.root,
-                access_level=self.access_level,
-            )
-        elif name == "clipboard_read":
-            ok, out = clipboard_read()
-        elif name == "clipboard_write":
-            ok, out = clipboard_write(str(args.get("text", "")))
-        elif name == "open_target":
-            ok, out = open_target(
-                str(args.get("target", "")),
-                self.root,
-                access_level=self.access_level,
-                auto_confirm=eff_auto_confirm,
-                confirm_fn=self.confirm_fn,
-            )
-        elif name == "desktop_notify":
-            ok, out = desktop_notify(str(args.get("title", "vazir")), str(args.get("message", "")))
-        elif name == "screen_capture":
-            ok, out, b64 = screen_capture(
-                self.root,
-                save_path=str(args.get("path", "") or ""),
-                access_level=self.access_level,
-            )
-            if ok and b64:
-                images.append({"mime_type": "image/png", "data": b64})
-        elif name == "ui_tree":
-            ok, out = ui_tree(
-                str(args.get("window_title", "") or ""),
-                access_level=self.access_level,
-            )
-        elif name == "mouse_click":
-            try:
-                mx, my = int(args.get("x", 0)), int(args.get("y", 0))
-            except (TypeError, ValueError):
-                ok, out = False, "Некорректные координаты x/y."
-            else:
-                ok, out = mouse_click(
-                    mx,
-                    my,
-                    self.root,
-                    button=str(args.get("button", "left") or "left"),
-                    double=bool(args.get("double", False)),
-                    access_level=self.access_level,
-                    auto_confirm=eff_auto_confirm,
-                    confirm_fn=self.confirm_fn,
-                )
-        elif name == "key_type":
-            hk = args.get("hotkey")
-            ok, out = key_type(
-                str(args.get("text", "") or ""),
-                self.root,
-                hotkey=[str(k) for k in hk] if isinstance(hk, list) else None,
-                access_level=self.access_level,
-                auto_confirm=eff_auto_confirm,
-                confirm_fn=self.confirm_fn,
-            )
-        elif self.mcp.has_tool(name):
-            if self._is_plan_mode(state) and not self.mcp.is_read_only_tool(name):
-                ok, out = False, "Режим /plan (read-only): изменяющий MCP-инструмент отключён."
-            else:
-                ok, out = self.mcp.call_tool(
-                    name,
-                    args,
-                    auto_confirm=eff_auto_confirm,
-                    confirm_fn=self.confirm_fn,
-                )
-        else:
-            ok, out = False, f"Неизвестный инструмент: {name}"
+        outcome = dispatch_registered_tool(
+            self,
+            call,
+            state=state,
+            step_idx=step_idx,
+            eff_auto=eff_auto_confirm,
+        )
+        ok = outcome.ok
+        out = outcome.output
+        modified = outcome.modified_path
+        diff_text = outcome.diff_text
+        images = outcome.images
 
         if pre_hook_notes:
             out = f"{out}\n\n[PreToolUse hook]\n{pre_hook_notes}"
@@ -1666,22 +832,33 @@ class AgentLoop:
                         streamed_thinking = True
                         thinking_cb(chunk)
 
-                # Подставляем актуальный чеклист перед вызовом модели, не мутируя messages[0] (Prompt Cache).
+                # Подставляем динамический контекст (план и обновлённые заметки) в хвост запроса, не мутируя messages[0].
                 req_messages = list(st.messages)
+                tail_blocks: List[str] = []
+                if self.config.project.notes_enabled and st.messages and "PROJECT NOTES (.ai/NOTES.md):" not in st.messages[0].content:
+                    cur_notes = notes_block(self.root).strip()
+                    if cur_notes:
+                        tail_blocks.append(cur_notes)
                 if st.plan_items:
-                    req_messages.append(LLMMessage(
-                        role="user",
-                        content="[CURRENT PLAN]\n" + self._format_plan_items(st.plan_items),
-                    ))
+                    tail_blocks.append("[CURRENT PLAN]\n" + self._format_plan_items(st.plan_items))
+                if tail_blocks:
+                    req_messages.append(LLMMessage(role="user", content="\n\n".join(tail_blocks)))
 
                 self._emit("thinking_start", "")
                 try:
+                    chat_kw: Dict[str, Any] = {
+                        "on_token": _token_hook if token_cb is not None else None,
+                        "on_thinking": _thinking_hook if thinking_cb is not None else None,
+                        "cancel_event": cancel_event,
+                    }
+                    if self.tier_override:
+                        chat_kw["tier_override"] = self.tier_override
+                    if self.model_override:
+                        chat_kw["model_override"] = self.model_override
                     resp = self.router.chat_stream(
                         req_messages,
                         tools=active_tools,
-                        on_token=_token_hook if token_cb is not None else None,
-                        on_thinking=_thinking_hook if thinking_cb is not None else None,
-                        cancel_event=cancel_event,
+                        **chat_kw,
                     )
                 finally:
                     self._emit("thinking_end", "")
@@ -1808,6 +985,8 @@ class AgentLoop:
                         if src_norm and src_norm not in st.modified_files:
                             st.modified_files.append(src_norm)
                     step.tool_results.append(result)
+                    if result.output:
+                        self._emit("tool_output", result.output[:1200])
                     self._emit("tool_result", self._format_tool_result(tc, result))
 
                     args_dict = tc.arguments if isinstance(tc.arguments, dict) else {}
@@ -1875,11 +1054,11 @@ class AgentLoop:
                     if cancel_event is not None and cancel_event.is_set():
                         raise TaskCancelled("Задача остановлена пользователем.")
                     tc = resp.tool_calls[idx_tc]
-                    if self._is_parallel_read_tool(tc.name):
+                    if self._is_parallel_read_tool(tc.name, tc.arguments):
                         batch_end = idx_tc + 1
                         while (
                             batch_end < len(resp.tool_calls)
-                            and self._is_parallel_read_tool(resp.tool_calls[batch_end].name)
+                            and self._is_parallel_read_tool(resp.tool_calls[batch_end].name, resp.tool_calls[batch_end].arguments)
                         ):
                             batch_end += 1
                         batch = resp.tool_calls[idx_tc:batch_end]

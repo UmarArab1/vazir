@@ -172,6 +172,34 @@ def session_to_state(rec: SessionRecord, system_prompt: str) -> "AgentState":
     )
 
 
+def session_to_markdown(rec: SessionRecord) -> str:
+    """Форматирует сохранённую сессию в читаемый Markdown-отчёт."""
+    lines = [f"# Сессия: {rec.title or rec.id}", ""]
+    if rec.created_at or rec.updated_at:
+        lines.append(f"- ID: `{rec.id}` | Обновлена: `{rec.updated_at or rec.created_at}`")
+    lines.append(
+        f"- Модель: `{rec.active_model or rec.selection_mode}` | Шаги: {rec.total_steps} | "
+        f"Токены: ↑{rec.total_input_tokens} ↓{rec.total_output_tokens} | Стоимость: `${rec.total_cost_usd:.4f}`"
+    )
+    lines.append("")
+    for m in rec.messages:
+        role = m.get("role", "")
+        content = str(m.get("content", "") or "")
+        if role == "user":
+            txt = extract_user_prompt_text(content)
+            if not txt or txt.startswith("Verification failed."):
+                continue
+            lines.extend(["## Вы", "", txt, ""])
+        elif role == "assistant":
+            if content.strip():
+                lines.extend(["## vazir", "", content.strip(), ""])
+            elif m.get("tool_calls"):
+                calls = ", ".join(str(tc.get("name", "")) for tc in (m.get("tool_calls") or []))
+                lines.append(f"> Вызов инструментов: `{calls}`")
+                lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
 class SessionManager:
     """Хранит сессии конкретного проекта в пользовательском каталоге ~/.config/vazir/sessions."""
 

@@ -296,6 +296,7 @@
     A.renderPlan(st.plan_items || []);
     renderFiles(st.files || []);
     renderTasks(st.tasks || []);
+    if (Array.isArray(st.active_session_ids)) renderSessionsList(st.session_id);
   }
 
   function startRenameSession(row, sessionObj) {
@@ -341,21 +342,30 @@
       box.innerHTML = `<div class="empty-hint">Сессии не найдены</div>`;
       return;
     }
+    const runningIds = new Set(state.status.active_session_ids || []);
     box.innerHTML = list
       .map(
-        (s) =>
-          `<div class="session-item ${s.id === activeId ? "active" : ""}" data-sid="${R.escapeHtml(s.id)}">` +
-          `<div style="min-width:0;flex:1">` +
-          `<div class="session-title">${R.escapeHtml(s.title || s.id)}</div>` +
-          `<div class="session-meta">${s.message_count} msgs · $${Number(s.total_cost_usd || 0).toFixed(4)}</div>` +
-          `</div>` +
-          `<div class="session-row-actions">` +
-          `<button class="session-act-btn" data-ren-sid="${R.escapeHtml(s.id)}" title="Переименовать">${C.icon("edit-pencil", "", 13)}</button>` +
-          `<button class="session-del" data-del-sid="${R.escapeHtml(s.id)}" title="Удалить">${C.icon("trash", "", 13)}</button>` +
-          `</div>` +
-          `</div>`
+        (s) => {
+          const isRunning = runningIds.has(s.id);
+          const spinHtml = isRunning
+            ? `<img class="session-active-anim" src="vazir_logo/animations/tool-spinner.svg" alt="running" width="14" height="14" />`
+            : "";
+          return (
+            `<div class="session-item ${s.id === activeId ? "active" : ""} ${isRunning ? "running" : ""}" data-sid="${R.escapeHtml(s.id)}">` +
+            `<div style="min-width:0;flex:1">` +
+            `<div class="session-title-row"><div class="session-title">${R.escapeHtml(s.title || s.id)}</div>${spinHtml}</div>` +
+            `<div class="session-meta">${s.message_count} msgs · $${Number(s.total_cost_usd || 0).toFixed(4)}</div>` +
+            `</div>` +
+            `<div class="session-row-actions">` +
+            `<button class="session-act-btn" data-ren-sid="${R.escapeHtml(s.id)}" title="Переименовать">${C.icon("edit-pencil", "", 13)}</button>` +
+            `<button class="session-del" data-del-sid="${R.escapeHtml(s.id)}" title="Удалить">${C.icon("trash", "", 13)}</button>` +
+            `</div>` +
+            `</div>`
+          );
+        }
       )
       .join("");
+
     if (A.decorateSessions) A.decorateSessions(box, list);
     box.querySelectorAll("[data-sid]").forEach((row) => {
       const sid = row.getAttribute("data-sid");

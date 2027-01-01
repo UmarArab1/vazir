@@ -379,6 +379,14 @@ def make_handler(app: "WebAppState") -> type[BaseHTTPRequestHandler]:
                 code, payload = tkt_h.run_tickets_backlog(app)
                 self._send_json(code, payload)
                 return
+            if path == "/api/tickets/import-github":
+                code, payload = tkt_h.import_github_to_tickets(app, data)
+                self._send_json(code, payload)
+                return
+            if path == "/api/tickets/branches/pr":
+                code, payload = tkt_h.create_branch_pr(app, data)
+                self._send_json(code, payload)
+                return
             if path == "/api/git/commit":
                 code, payload = git_h.handle_git_action(app, data)
                 self._send_json(code, payload)
