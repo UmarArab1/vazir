@@ -5,6 +5,7 @@ from __future__ import annotations
 import errno
 import http.client
 import json
+import socket
 import threading
 import time
 import urllib.error
@@ -74,6 +75,10 @@ class RouterError(RuntimeError):
 
 class TaskCancelled(RuntimeError):
     """Прерывание текущей задачи пользователем."""
+
+
+class _TruncatedToolCallError(ValueError):
+    """Аргументы вызова инструмента оборвались по лимиту max_tokens."""
 
 
 class _ProviderHTTPError(RuntimeError):
@@ -210,6 +215,18 @@ class ModelRouter:
             return avail[0].context_window
         return None
 
+    def active_model_label(self) -> str:
+        """Возвращает имя модели, заданное поставщиком (gpt-4.1, claude-..., и т.д.)."""
+        if self.active_model:
+            for cfg in self.models:
+                if cfg.name == self.active_model:
+                    return cfg.model
+            return self.active_model
+        avail = self.available_models()
+        if avail:
+            return avail[0].model
+        return self.active_provider or "нет модели"
+
     def _find_model(self, query: str) -> Optional[ModelConfig]:
         q = query.strip().lower()
         for cfg in self.models:
@@ -261,9 +278,10 @@ class ModelRouter:
             self.active_provider = None
             self.selection_mode = "manual"
             fb = "on" if self.allow_fallback else "off"
+            prof = f", профиль: {found.name}" if found.name != found.model else ""
             if found.provider != "ollama" and found.api_key_env and not found.resolve_api_key():
-                return True, f"Выбрана модель {found.name}, но не задана переменная ${found.api_key_env}."
-            return True, f"Активная модель: {found.name} ({found.provider}: {found.model}) [режим: manual, fallback: {fb}]"
+                return True, f"Выбрана модель {found.model} ({found.provider}{prof}), но не задана переменная ${found.api_key_env}."
+            return True, f"Активная модель: {found.model} ({found.provider}{prof}) [режим: manual, fallback: {fb}]"
 
         prov_models = [cfg for cfg in self.models if cfg.provider.lower() == q and cfg.enabled]
         if prov_models:
@@ -464,6 +482,57 @@ class ModelRouter:
             cls._check_cancel(cancel_event)
         else:
             time.sleep(delay)
+
+    @staticmethod
+    def _close_stream_quietly(resp: Any) -> None:
+        """Принудительно закрывает сокет и поток HTTP-ответа для мгновенной отмены чтения."""
+        sock = None
+        for owner in (resp, getattr(resp, "fp", None), getattr(getattr(resp, "fp", None), "raw", None)):
+            cand = getattr(owner, "_sock", None) if owner is not None else None
+            if cand is not None:
+                sock = cand
+                break
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
+        try:
+            resp.close()
+        except Exception:
+            pass
+
+    @classmethod
+    def _iter_stream_lines(cls, resp: Any, cancel_event: Optional[threading.Event]):
+        """Итерирует строки потока с немедленным прерыванием при установке cancel_event."""
+        if cancel_event is None:
+            for raw_line in resp:
+                yield raw_line
+            return
+        done_ev = threading.Event()
+
+        def _watch() -> None:
+            while not done_ev.is_set():
+                if cancel_event.wait(timeout=0.05):
+                    cls._close_stream_quietly(resp)
+                    return
+
+        watcher = threading.Thread(target=_watch, daemon=True, name="vazir-stream-cancel")
+        watcher.start()
+        try:
+            for raw_line in resp:
+                cls._check_cancel(cancel_event)
+                yield raw_line
+        except (OSError, ValueError, http.client.HTTPException):
+            cls._check_cancel(cancel_event)
+            raise
+        finally:
+            done_ev.set()
+            watcher.join(timeout=0.3)
 
     def _invoke_with_retry(
         self,
@@ -744,7 +813,7 @@ class ModelRouter:
                 parsed = json.loads(stripped)
             except json.JSONDecodeError as e:
                 if truncated:
-                    raise ValueError(
+                    raise _TruncatedToolCallError(
                         f"Вызов инструмента {tool_name} оборвался по лимиту max_tokens (незавершённый JSON)."
                     ) from e
                 raise ValueError(f"Некорректный JSON аргументов {tool_name}: {e}") from e
@@ -804,12 +873,17 @@ class ModelRouter:
         choice = choices[0].get("message", {})
         finish_reason = str(choices[0].get("finish_reason") or "")
         tcalls: List[ToolCall] = []
+        trunc_notes: List[str] = []
         for idx, tc in enumerate(choice.get("tool_calls") or []):
             fn = tc.get("function", {})
             fn_name = str(fn.get("name", ""))
-            args = self._parse_tool_args(
-                fn.get("arguments", "{}"), fn_name, truncated=(finish_reason == "length")
-            )
+            try:
+                args = self._parse_tool_args(
+                    fn.get("arguments", "{}"), fn_name, truncated=(finish_reason == "length")
+                )
+            except _TruncatedToolCallError as exc:
+                trunc_notes.append(f"[{exc} Разбей правку на меньшие шаги.]")
+                continue
             tcalls.append(ToolCall(id=tc.get("id", f"call_{idx}"), name=fn_name, arguments=args))
 
         usage = data.get("usage", {})
@@ -824,11 +898,14 @@ class ModelRouter:
             except (TypeError, ValueError):
                 pass
         thinking = str(choice.get("reasoning_content") or choice.get("reasoning") or "")
+        content_text = choice.get("content") or ""
+        if trunc_notes:
+            content_text = (content_text + "\n\n" + "\n".join(trunc_notes)).strip()
         return LLMResponse(
             model_name=cfg.name,
             provider=cfg.provider,
             model=cfg.model,
-            content=choice.get("content") or "",
+            content=content_text,
             thinking=thinking,
             tool_calls=tcalls,
             input_tokens=in_tok,
@@ -865,7 +942,7 @@ class ModelRouter:
         finish_reason = ""
 
         with self._open_stream(url, payload, headers, cfg.timeout) as resp:
-            for raw_line in resp:
+            for raw_line in self._iter_stream_lines(resp, cancel_event):
                 self._check_cancel(cancel_event)
                 line = raw_line.decode('utf-8', errors='replace').strip()
                 if not line or not line.startswith("data:"):
@@ -927,16 +1004,18 @@ class ModelRouter:
             content_parts.append(note)
             on_token(note)
 
-        tcalls = [
-            ToolCall(
-                id=entry["id"],
-                name=entry["name"],
-                arguments=self._parse_tool_args(
+        tcalls: List[ToolCall] = []
+        for _, entry in sorted(tc_acc.items()):
+            try:
+                args = self._parse_tool_args(
                     "".join(entry["args"]), entry["name"], truncated=(finish_reason == "length")
-                ),
-            )
-            for _, entry in sorted(tc_acc.items())
-        ]
+                )
+            except _TruncatedToolCallError as exc:
+                t_note = f"\n\n[{exc} Разбей правку на меньшие шаги.]"
+                content_parts.append(t_note)
+                on_token(t_note)
+                continue
+            tcalls.append(ToolCall(id=entry["id"], name=entry["name"], arguments=args))
         cost_usd = self._estimate_cost(cfg, in_tok, out_tok)
         if cost_usd == 0.0 and stream_cost is not None:
             cost_usd = stream_cost
@@ -1144,7 +1223,7 @@ class ModelRouter:
         stop_reason = ""
 
         with self._open_stream(url, payload, headers, cfg.timeout) as resp:
-            for raw_line in resp:
+            for raw_line in self._iter_stream_lines(resp, cancel_event):
                 self._check_cancel(cancel_event)
                 line = raw_line.decode('utf-8', errors='replace').strip()
                 if not line.startswith("data:"):
@@ -1201,16 +1280,18 @@ class ModelRouter:
             text_parts.append(note)
             on_token(note)
 
-        tcalls = [
-            ToolCall(
-                id=entry["id"],
-                name=entry["name"],
-                arguments=self._parse_tool_args(
+        tcalls: List[ToolCall] = []
+        for _, entry in sorted(tool_blocks.items()):
+            try:
+                args = self._parse_tool_args(
                     "".join(entry["json_parts"]), entry["name"], truncated=(stop_reason == "max_tokens")
-                ),
-            )
-            for _, entry in sorted(tool_blocks.items())
-        ]
+                )
+            except _TruncatedToolCallError as exc:
+                t_note = f"\n\n[{exc} Разбей правку на меньшие шаги.]"
+                text_parts.append(t_note)
+                on_token(t_note)
+                continue
+            tcalls.append(ToolCall(id=entry["id"], name=entry["name"], arguments=args))
         return LLMResponse(
             model_name=cfg.name,
             provider=cfg.provider,
@@ -1488,7 +1569,7 @@ class ModelRouter:
         finish_reason = ""
 
         with self._open_stream(url, payload, headers, cfg.timeout) as resp:
-            for raw_line in resp:
+            for raw_line in self._iter_stream_lines(resp, cancel_event):
                 self._check_cancel(cancel_event)
                 line = raw_line.decode('utf-8', errors='replace').strip()
                 if not line.startswith("data:"):
@@ -1543,6 +1624,8 @@ class ModelRouter:
             tool_calls=tcalls,
             input_tokens=in_tok,
             output_tokens=out_tok,
+            cached_tokens=cached_tok,
+            thinking_tokens=think_tok,
             cost_usd=self._estimate_cost(cfg, in_tok, out_tok),
         )
 
@@ -1633,7 +1716,7 @@ class ModelRouter:
         out_tok = 0
 
         with self._open_stream(url, payload, {}, cfg.timeout) as resp:
-            for raw_line in resp:
+            for raw_line in self._iter_stream_lines(resp, cancel_event):
                 self._check_cancel(cancel_event)
                 line = raw_line.decode('utf-8', errors='replace').strip()
                 if not line:

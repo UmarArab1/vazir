@@ -247,7 +247,7 @@
     badgeTaint.innerHTML = `${C.icon("warning-triangle", "", 11)}<span>TAINT</span>`;
     badgeTaint.classList.toggle("hidden", !st.untrusted_external);
 
-    const modelName = st.active_model || st.last_model || st.selection_mode || "auto";
+    const modelName = st.active_model_label || st.last_model || st.active_model || st.selection_mode || "auto";
     el("badge-model").textContent = modelName;
     el("badge-model").classList.remove("hidden");
     el("model-select").value = st.active_model || "auto";
@@ -430,7 +430,8 @@ if (!window.confirm("Удалить сессию? Отменить это нел
     const sel = el("model-select");
     const opts = [`<option value="auto">auto (каскад)</option>`];
     for (const m of state.models) {
-      opts.push(`<option value="${R.escapeHtml(m.name)}">${R.escapeHtml(m.name)} (${R.escapeHtml(m.provider)})</option>`);
+      const disp = m.model || m.name;
+      opts.push(`<option value="${R.escapeHtml(m.name)}">${R.escapeHtml(disp)} (${R.escapeHtml(m.provider)})</option>`);
     }
     sel.innerHTML = opts.join("");
     sel.value = res.active_model || "auto";

@@ -87,8 +87,10 @@ def _serialize_session_summary(rec: SessionRecord) -> Dict[str, Any]:
 def _serialize_messages_for_ui(
     state: AgentState,
     image_previews: Optional[Dict[str, List[Dict[str, str]]]] = None,
+    diffs: Optional[Dict[str, str]] = None,
 ) -> List[Dict[str, Any]]:
     previews = image_previews or {}
+    diff_map = diffs or {}
     items: List[Dict[str, Any]] = []
     for idx, m in enumerate(state.messages):
         if m.role == "system":
@@ -109,7 +111,12 @@ def _serialize_messages_for_ui(
             "name": m.name or "",
             "tool_call_id": m.tool_call_id or "",
             "tool_calls": [
-                {"id": tc.id, "name": tc.name, "arguments": tc.arguments, "diff": previews.get(_diff_key(tc), "")}
+                {
+                    "id": tc.id,
+                    "name": tc.name,
+                    "arguments": tc.arguments,
+                    "diff": diff_map.get(_diff_key(tc)) or previews.get(_diff_key(tc), ""),
+                }
                 for tc in (m.tool_calls or [])
             ],
             "has_images": bool(m.images or imgs_out),
@@ -192,19 +199,36 @@ class WebAppState:
         clean = "".join(ch for ch in session_id if ch.isalnum() or ch in ("-", "_"))
         return self.session_mgr.dir / f"{clean or 'session'}.previews.json"
 
-    def load_image_previews(self, session_id: str) -> Dict[str, List[Dict[str, str]]]:
+    def _diffs_path(self, session_id: str) -> Path:
+        clean = "".join(ch for ch in session_id if ch.isalnum() or ch in ("-", "_"))
+        return self.session_mgr.dir / f"{clean or 'session'}.diffs.jsonl"
+
+    def load_image_previews(self, session_id: str) -> Dict[str, Any]:
         if not session_id:
             return {}
+        merged: Dict[str, Any] = {}
         p = self._preview_path(session_id)
-        if not p.is_file():
-            return {}
-        try:
-            raw = json.loads(p.read_text(encoding="utf-8"))
-            return raw if isinstance(raw, dict) else {}
-        except (OSError, ValueError):
-            return {}
+        if p.is_file():
+            try:
+                raw = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    merged.update(raw)
+            except (OSError, ValueError):
+                pass
+        dp = self._diffs_path(session_id)
+        if dp.is_file():
+            try:
+                for ln in dp.read_text(encoding="utf-8").splitlines():
+                    if not ln.strip():
+                        continue
+                    row = json.loads(ln)
+                    if isinstance(row, dict) and row.get("key"):
+                        merged[str(row["key"])] = str(row.get("diff", ""))
+            except (OSError, ValueError):
+                pass
+        return merged
 
-    def active_image_previews(self) -> Dict[str, List[Dict[str, str]]]:
+    def active_image_previews(self) -> Dict[str, Any]:
         rec = self.session_ref.get("record")
         return self.load_image_previews(rec.id) if rec is not None else {}
 
@@ -218,16 +242,25 @@ class WebAppState:
         ]
         if not capped:
             return
-        store = self.load_image_previews(session_id)
+        p = self._preview_path(session_id)
+        store: Dict[str, Any] = {}
+        if p.is_file():
+            try:
+                raw = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    store = raw
+            except (OSError, ValueError):
+                pass
         store[str(msg_index)] = capped
         try:
-            _atomic_write_text(self._preview_path(session_id), json.dumps(store, ensure_ascii=False))
+            _atomic_write_text(p, json.dumps(store, ensure_ascii=False))
         except OSError:
             pass
 
     def save_diff(self, diff_text: str) -> None:
-        """Сохраняет diff выполняющегося сейчас вызова рядом с сессией."""
-        messages = self.state.messages
+        """Сохраняет diff выполняющегося сейчас вызова в append-only журнал без перезаписи base64-превью."""
+        with self.loop._state_lock:
+            messages = list(self.state.messages)
         for idx in range(len(messages) - 1, -1, -1):
             calls = messages[idx].tool_calls
             if not calls:
@@ -237,21 +270,23 @@ class WebAppState:
             if call is None:
                 return
             rec = self.session_ref.get("record") or self.persist_session()
-            store: Dict[str, Any] = self.load_image_previews(rec.id)
-            store[_diff_key(call)] = diff_text[:200_000]
+            dp = self._diffs_path(rec.id)
             try:
-                _atomic_write_text(self._preview_path(rec.id), json.dumps(store, ensure_ascii=False))
+                dp.parent.mkdir(parents=True, exist_ok=True)
+                line = json.dumps({"key": _diff_key(call), "diff": diff_text[:200_000]}, ensure_ascii=False)
+                with open(dp, "a", encoding="utf-8") as fh:
+                    fh.write(line + "\n")
             except OSError:
                 pass
             return
 
     def delete_image_previews(self, session_id: str) -> None:
-        p = self._preview_path(session_id)
-        if p.is_file():
-            try:
-                p.unlink()
-            except OSError:
-                pass
+        for p in (self._preview_path(session_id), self._diffs_path(session_id)):
+            if p.is_file():
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
 
     def append_backlog_log(self, level: str, message: str) -> None:
         entry = {"level": level, "message": message}
@@ -406,44 +441,61 @@ class WebAppState:
 
     def snapshot_status(self) -> Dict[str, Any]:
         st = self.state
-        ctx_tokens = sum(estimate_tokens(m.content) + 4 for m in st.messages)
+        with self.loop._state_lock:
+            ctx_tokens = sum(estimate_tokens(m.content) + 4 for m in st.messages)
+            touched: Dict[str, str] = dict(self._file_ops)
+            for p in list(st.modified_files):
+                touched.setdefault(p, "modified")
+            for p, _, _ in list(st.read_cache.keys()):
+                touched.setdefault(p, "read")
+            cost_map = {
+                k: round(float(v), 6)
+                for k, v in sorted(list(st.cost_by_model.items()), key=lambda kv: -kv[1])
+            }
+            plan_copy = list(st.plan_items)
+            total_cost = round(st.total_cost_usd, 6)
+            total_steps = st.total_steps
+            total_in = st.total_input_tokens
+            total_out = st.total_output_tokens
+            total_cached = st.total_cached_tokens
+            total_think = st.total_thinking_tokens
+            last_model = st.last_model or ""
+            undo_avail = bool(st.undo_stack)
+            plan_mode_st = st.plan_mode
+            untrusted = bool(st.untrusted_external)
+            prompt_mode_st = st.prompt_mode
         budget_tok = self.loop._effective_context_budget()
         rec = self.session_ref.get("record")
-        touched: Dict[str, str] = dict(self._file_ops)
-        for p in st.modified_files:
-            touched.setdefault(p, "modified")
-        for p, _, _ in list(st.read_cache.keys()):
-            touched.setdefault(p, "read")
-        cost_map = {k: round(float(v), 6) for k, v in sorted(st.cost_by_model.items(), key=lambda kv: -kv[1])}
         return {
             "busy": self._busy,
             "backlog_running": self._backlog_running,
             "access_level": self.loop.access_level,
-            "plan_mode": bool(self.loop.plan_mode or st.plan_mode),
+            "plan_mode": bool(self.loop.plan_mode or plan_mode_st),
             "confirm_edits": bool(self.loop.confirm_edits),
-            "untrusted_external": bool(st.untrusted_external),
+            "untrusted_external": untrusted,
             "thinking_level": self.router.thinking_level,
             "selection_mode": self.router.selection_mode,
             "active_model": self.router.active_model or "",
+            "active_model_label": self.router.active_model_label() if self.router.active_model else "",
             "allow_fallback": bool(self.router.allow_fallback),
-            "active_prompt": st.prompt_mode or self.cfg.prompts.active_prompt,
+            "active_prompt": prompt_mode_st or self.cfg.prompts.active_prompt,
             "session_id": rec.id if rec is not None else "",
             "session_title": rec.title if rec is not None else "Новая сессия",
             "project_name": self.root.name,
             "context_tokens": ctx_tokens,
             "context_budget": budget_tok,
-            "total_cost_usd": round(st.total_cost_usd, 6),
+            "total_cost_usd": total_cost,
             "cost_by_model": cost_map,
             "max_cost_usd": self.cfg.budget.max_cost_usd,
-            "total_steps": st.total_steps,
-            "total_input_tokens": st.total_input_tokens,
-            "total_output_tokens": st.total_output_tokens,
-            "total_cached_tokens": st.total_cached_tokens,
-            "total_thinking_tokens": st.total_thinking_tokens,
-            "last_model": st.last_model or "",
-            "undo_available": bool(st.undo_stack),
+            "total_steps": total_steps,
+            "total_input_tokens": total_in,
+            "total_output_tokens": total_out,
+            "total_cached_tokens": total_cached,
+            "total_thinking_tokens": total_think,
+            "last_model": last_model,
+            "undo_available": undo_avail,
             "live_step": self._live_step if self._busy else "",
-            "plan_items": list(st.plan_items),
+            "plan_items": plan_copy,
             "files": [{"path": k, "op": v} for k, v in sorted(touched.items())],
             "tasks": self.loop.bg_tasks.list_tasks(),
         }

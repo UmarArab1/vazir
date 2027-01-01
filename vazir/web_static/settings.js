@@ -33,7 +33,7 @@
     const tools = data.tools || {};
 
     const modelOpts = [{ value: "auto", label: "auto (каскад)" }].concat(
-      (data.models || []).map((m) => ({ value: m.name, label: `${m.name} (${m.provider})` }))
+      (data.models || []).map((m) => ({ value: m.name, label: `${m.model || m.name} (${m.provider})` }))
     );
     fillSelect(el("set-active-model"), modelOpts, r.active_model || "auto");
     fillSelect(el("set-selection-mode"), (r.selection_modes || []).map((v) => ({ value: v, label: v })), r.selection_mode);
@@ -46,9 +46,9 @@
       .map(
         (m) =>
           `<tr>` +
-          `<td><strong>${R.escapeHtml(m.name)}</strong></td>` +
+          `<td><strong>${R.escapeHtml(m.model)}</strong></td>` +
           `<td>${R.escapeHtml(m.provider)}</td>` +
-          `<td class="mono-cell">${R.escapeHtml(m.model)}</td>` +
+          `<td class="mono-cell">${R.escapeHtml(m.name)}</td>` +
           `<td>${R.escapeHtml(m.tier)}</td>` +
           `<td>${m.context_window ? R.formatTokens(m.context_window) : "—"}</td>` +
           `<td class="${m.has_key ? "ok-cell" : "err-cell"}">${m.has_key ? "✓ задан" : "✗ нет"}</td>` +

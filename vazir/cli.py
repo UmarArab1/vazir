@@ -365,8 +365,7 @@ def run_interactive_tui(
     sessions_list = sess_mgr.list_sessions()
     session_ref: dict[str, Optional[SessionRecord]] = {"record": None}
 
-    avail = router.available_models()
-    active_model = router.active_model or (avail[0].name if avail else "нет модели")
+    active_model = router.active_model_label()
     ui.show_banner(
         __version__,
         root.name,
@@ -414,12 +413,17 @@ def run_interactive_tui(
         pref_low = prefix.lower()
         if cmd_low == "/model":
             rows, _ = router.model_table_data()
-            opts = [("auto", "auto", "Каскадный автовыбор")]
-            opts.extend((r["name"], r["name"], f"{r['provider']} · {r['tier']}") for r in rows)
+            model_counts: dict[str, int] = {}
+            for r in rows:
+                model_counts[r["model"]] = model_counts.get(r["model"], 0) + 1
+            opts: List[Tuple[str, str, str, str]] = [("auto", "auto", "Каскадный автовыбор", "auto")]
+            for r in rows:
+                insert_val = r["model"] if model_counts.get(r["model"], 0) == 1 else r["name"]
+                opts.append((insert_val, r["model"], f"{r['provider']} · {r['tier']}", r["name"]))
             return [
-                (val, f"{lbl:<22}", desc)
-                for val, lbl, desc in opts
-                if val.lower().startswith(pref_low) or pref_low in val.lower()
+                (val, f"{lbl:<28}", desc)
+                for val, lbl, desc, alias in opts
+                if not pref_low or pref_low in lbl.lower() or pref_low in alias.lower()
             ]
         if cmd_low in ("/load", "/session", "/delete"):
             items = sess_mgr.list_sessions()
@@ -456,7 +460,7 @@ def run_interactive_tui(
             project_name=root.name,
             session_title=(session_ref["record"].title if session_ref["record"] is not None else "новая сессия"),
             session_id=(session_ref["record"].id if session_ref["record"] is not None else ""),
-            model_name=router.active_model or "auto",
+            model_name=router.active_model_label() if router.active_model else "auto",
             selection_mode=router.selection_mode,
             confirm_edits=loop.confirm_edits,
             plan_mode=bool(loop.plan_mode or state.plan_mode),
@@ -485,8 +489,7 @@ def run_interactive_tui(
 
     try:
         while True:
-            avail = router.available_models()
-            active_model = router.active_model or (avail[0].name if avail else "нет модели")
+            active_model = router.active_model_label()
             rec_cur = session_ref["record"]
             active_session_title = rec_cur.title if rec_cur is not None else "новая сессия"
             ui.set_prompt_context(

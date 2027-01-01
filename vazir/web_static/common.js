@@ -8,6 +8,12 @@
     try {
       sessionStorage.setItem("vazir_token", urlToken);
     } catch (_) {}
+    if (window.history && typeof window.history.replaceState === "function") {
+      params.delete("token");
+      const qs = params.toString();
+      const cleanUrl = window.location.pathname + (qs ? `?${qs}` : "") + window.location.hash;
+      window.history.replaceState(null, "", cleanUrl);
+    }
   }
   let storedToken = "";
   try {

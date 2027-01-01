@@ -17,9 +17,7 @@ from vazir.agent.router import LLMMessage, ModelRouter, TaskCancelled, ToolCall
 from vazir.agent.tool_schemas import (
     FULL_CONTROL_TOOLS as _FULL_CONTROL_TOOLS,
     HOST_READ_TOOLS as _HOST_READ_TOOLS,
-    LSP_READ_TOOLS as _LSP_READ_TOOLS,
     PARALLEL_READ_TOOLS as _PARALLEL_READ_TOOLS,
-    READ_ONLY_TOOLS as _READ_ONLY_TOOLS,
     TOOL_SCHEMAS,
     WRITE_TOOLS as _WRITE_TOOLS,
 )
@@ -219,7 +217,7 @@ class AgentLoop:
         self.close_lsp_on_finish = close_lsp_on_finish
         self.close_mcp_on_finish = close_lsp_on_finish if close_mcp_on_finish is None else close_mcp_on_finish
         self._active_cancel_event: Optional[threading.Event] = None
-        self._state_lock = threading.Lock()
+        self._state_lock = threading.RLock()
         self._lsp_lock = threading.Lock()
         self._trusted_hook_hashes: set[str] = set()
 
@@ -508,31 +506,58 @@ class AgentLoop:
         return f"[AUTO CONTEXT MAP (depth=2)]\n{tree_map}"
 
     def expand_file_mentions(self, text: str) -> str:
-        """Подкладывает содержимое/скелеты файлов из @path-упоминаний в текст задачи."""
-        matches = re.findall(r'(?<!\w)@([A-Za-z0-9_.\-/\\]+)', text)
+        """Подкладывает содержимое/скелеты файлов (включая @path:L1-L2 и @path#Symbol) в текст задачи."""
+        matches = re.findall(
+            r'(?<!\w)@([A-Za-z0-9_.\-/\\]+(?::L?\d+(?:-L?\d+)?)?(?:#[A-Za-z0-9_.]+)?)',
+            text,
+        )
         if not matches:
             return text
         seen: set[str] = set()
         blocks: List[str] = []
         for raw in matches:
-            rel_clean = raw.rstrip(".,;:!?)\"'`")
+            token = raw.rstrip(".,;:!?)\"'`")
+            sym_name = ""
+            line_start: Optional[int] = None
+            line_end: Optional[int] = None
+            if "#" in token:
+                token, sym_name = token.split("#", 1)
+            m_lines = re.match(r'^(.+?):L?(\d+)(?:-L?(\d+))?$', token)
+            if m_lines:
+                rel_clean = m_lines.group(1)
+                line_start = max(1, int(m_lines.group(2)))
+                line_end = max(line_start, int(m_lines.group(3))) if m_lines.group(3) else line_start
+            else:
+                rel_clean = token
             target = resolve_inside(self.root, rel_clean)
             if target is None or not target.is_file():
                 continue
             norm = target.relative_to(self.root).as_posix()
-            if norm in seen:
+            dedup_key = f"{norm}:{line_start or ''}..{line_end or ''}#{sym_name}"
+            if dedup_key in seen:
                 continue
-            seen.add(norm)
+            seen.add(dedup_key)
             try:
                 src = read_source(target)
             except (OSError, ValueError):
                 continue
-            if len(src) <= 12_000:
+            label = norm
+            if sym_name and target.suffix.lower() == ".py":
+                span = self._find_python_symbol_span(src, sym_name)
+                if span is not None:
+                    line_start, line_end = span
+                    label = f"{norm}#{sym_name} (L{line_start}-L{line_end})"
+            if line_start is not None:
+                ok, body = read_file(self.root, norm, line_start, line_end, max_lines=400)
+                content = body if ok else src
+                if not sym_name:
+                    label = f"{norm}:L{line_start}" + (f"-L{line_end}" if line_end and line_end != line_start else "")
+            elif len(src) <= 12_000:
                 ok, body = read_file(self.root, norm)
                 content = body if ok else src
             else:
                 content = UniversalSkeletonExtractor.extract(src, target)
-            blocks.append(f"[ATTACHED FILE: {norm}]\n{content}")
+            blocks.append(f"[ATTACHED FILE: {label}]\n{content}")
         if not blocks:
             return text
         return text + "\n\n" + "\n\n".join(blocks)
@@ -1675,14 +1700,15 @@ class AgentLoop:
 
                 task_steps += 1
                 last_model = resp.model or resp.model_name
-                st.total_cost_usd += resp.cost_usd
-                st.total_input_tokens += resp.input_tokens
-                st.total_output_tokens += resp.output_tokens
-                st.total_cached_tokens += resp.cached_tokens
                 think_tok = resp.thinking_tokens or (estimate_tokens(resp.thinking) if resp.thinking else 0)
-                st.total_thinking_tokens += think_tok
-                m_key = resp.model_name or resp.model or "unknown"
-                st.cost_by_model[m_key] = st.cost_by_model.get(m_key, 0.0) + resp.cost_usd
+                m_key = resp.model or resp.model_name or "unknown"
+                with self._state_lock:
+                    st.total_cost_usd += resp.cost_usd
+                    st.total_input_tokens += resp.input_tokens
+                    st.total_output_tokens += resp.output_tokens
+                    st.total_cached_tokens += resp.cached_tokens
+                    st.total_thinking_tokens += think_tok
+                    st.cost_by_model[m_key] = st.cost_by_model.get(m_key, 0.0) + resp.cost_usd
                 warn_ratio = self.config.budget.budget_warn_ratio
                 if (
                     not warned_budget
@@ -1701,11 +1727,12 @@ class AgentLoop:
                         f"из ${self.config.budget.max_cost_usd:.2f} ({int(warn_ratio * 100)}%+){extra}.",
                     )
 
-                st.messages.append(LLMMessage(
-                    role="assistant",
-                    content=resp.content,
-                    tool_calls=resp.tool_calls,
-                ))
+                with self._state_lock:
+                    st.messages.append(LLMMessage(
+                        role="assistant",
+                        content=resp.content,
+                        tool_calls=resp.tool_calls,
+                    ))
                 step = AgentStep(index=step_idx, thought=resp.content, tool_calls=resp.tool_calls)
 
                 if not resp.tool_calls:

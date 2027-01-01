@@ -35,15 +35,16 @@
     }
 
     for (const m of state.models || []) {
-      if (match(m.name) || match(m.provider) || match("модель model")) {
+      const disp = m.model || m.name;
+      if (match(disp) || match(m.name) || match(m.provider) || match("модель model")) {
         items.push({
           group: "Модели",
-          label: m.name,
+          label: disp,
           hint: m.provider,
           run: async () => {
             const r = await C.api("/api/models/select", { method: "POST", body: { model: m.name } });
             A.renderStatus(r.status);
-            C.toast(`Модель: ${m.name}`, "ok");
+            C.toast(`Модель: ${disp}`, "ok");
           },
         });
       }

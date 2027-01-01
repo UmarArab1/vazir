@@ -220,12 +220,12 @@ def show_session_history(ui: VazirUI, state: Optional[AgentState], *, limit: Opt
 
 def show_models_status(ui: VazirUI, router: ModelRouter) -> List[dict]:
     ready_rows, missing_notes = router.model_table_data()
-    active = router.active_model or "auto"
+    active = router.active_model_label() if router.active_model else "auto"
     fallback_tag = "on" if router.allow_fallback else "off"
     title = f"Модели · режим: {router.selection_mode} · активная: {active} · fallback: {fallback_tag}"
     if _HAS_RICH and ui.console is not None:
         table_rows = [
-            [r["idx"], r["name"], r["provider"], r["model"], r["tier"], r["status"]]
+            [r["idx"], r["model"], r["provider"], r["name"], r["tier"], r["status"]]
             for r in ready_rows
         ]
         if table_rows:
@@ -234,9 +234,9 @@ def show_models_status(ui: VazirUI, router: ModelRouter) -> List[dict]:
                 title,
                 [
                     ("#", "dim"),
-                    ("Имя", "bold cyan"),
+                    ("Модель", "bold cyan"),
                     ("Провайдер", ""),
-                    ("Модель", "dim"),
+                    ("Профиль", "dim"),
                     ("Tier", ""),
                     ("Статус", "green"),
                 ],
@@ -249,7 +249,8 @@ def show_models_status(ui: VazirUI, router: ModelRouter) -> List[dict]:
     else:
         ui.show_info(title + ":")
         for r in ready_rows:
-            ui.show_info(f"  {r['idx']}. {r['name']} ({r['provider']}: {r['model']}) [{r['tier']}, {r['status']}]")
+            prof = f", профиль: {r['name']}" if r["name"] != r["model"] else ""
+            ui.show_info(f"  {r['idx']}. {r['model']} ({r['provider']}{prof}) [{r['tier']}, {r['status']}]")
         if missing_notes:
             ui.show_info("  Нет API-ключей: " + ", ".join(missing_notes))
     return ready_rows
