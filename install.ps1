@@ -1,9 +1,60 @@
+param(
+    [switch]$Uninstall,
+    [switch]$Purge
+)
+
 $ErrorActionPreference = "Stop"
 $Repo = "UmarArab1/vazir"
 $Asset = "vazir-windows-x64.zip"
 $InstallDir = Join-Path $env:LOCALAPPDATA "Programs\vazir"
 
-Write-Host "Fetching latest vazir release..." -ForegroundColor Cyan
+function Show-VazirBanner {
+    Write-Host ""
+    Write-Host "  ██╗   ██╗ █████╗ ███████╗██╗██████╗ " -ForegroundColor Cyan
+    Write-Host "  ██║   ██║██╔══██╗╚══███╔╝██║██╔══██╗" -ForegroundColor Cyan
+    Write-Host "  ██║   ██║███████║  ███╔╝ ██║██████╔╝" -ForegroundColor Cyan
+    Write-Host "  ╚██╗ ██╔╝██╔══██║ ███╔╝  ██║██╔══██╗" -ForegroundColor DarkCyan
+    Write-Host "   ╚████╔╝ ██║  ██║███████╗██║██║  ██║" -ForegroundColor DarkCyan
+    Write-Host "    ╚═══╝  ╚═╝  ╚═╝╚══════╝╚═╝╚═╝  ╚═╝" -ForegroundColor DarkCyan
+    Write-Host "    Autonomous Local Coding Agent · CLI & Web UI" -ForegroundColor Gray
+    Write-Host ""
+}
+
+function Remove-FromUserPath([string]$TargetDir) {
+    $Norm = $TargetDir.TrimEnd("\")
+    $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
+    if (-not $UserPath) { return }
+    $Filtered = ($UserPath -split ";") | Where-Object { $_ -and ($_.TrimEnd("\") -ine $Norm) }
+    [Environment]::SetEnvironmentVariable("Path", ($Filtered -join ";"), "User")
+}
+
+Show-VazirBanner
+
+if ($Uninstall) {
+    Write-Host "[1/2] Removing vazir installation..." -ForegroundColor Yellow
+    if (Test-Path $InstallDir) {
+        Remove-Item -Path $InstallDir -Recurse -Force
+        Write-Host "  Removed $InstallDir" -ForegroundColor Green
+    } else {
+        Write-Host "  Install directory not found: $InstallDir" -ForegroundColor DarkGray
+    }
+    Remove-FromUserPath $InstallDir
+    Write-Host "  Cleaned User PATH." -ForegroundColor Green
+    if ($Purge) {
+        $CfgDir = Join-Path $HOME ".config\vazir"
+        $DataDir = Join-Path $HOME ".vazir"
+        foreach ($d in @($CfgDir, $DataDir)) {
+            if (Test-Path $d) {
+                Remove-Item -Path $d -Recurse -Force
+                Write-Host "  Purged $d" -ForegroundColor Green
+            }
+        }
+    }
+    Write-Host "[2/2] Done. Restart your terminal." -ForegroundColor Cyan
+    return
+}
+
+Write-Host "[1/4] Fetching latest vazir release..." -ForegroundColor Cyan
 $Release = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -Headers @{ "User-Agent" = "vazir-installer" }
 $Tag = $Release.tag_name
 $ZipAsset = $Release.assets | Where-Object { $_.name -eq $Asset } | Select-Object -First 1
@@ -17,7 +68,8 @@ $Tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("vazir_install_" + [Guid]::N
 New-Item -ItemType Directory -Path $Tmp | Out-Null
 try {
     $ZipPath = Join-Path $Tmp $Asset
-    Write-Host "Downloading $Tag ($Asset)..." -ForegroundColor Cyan
+    $SizeMb = if ($ZipAsset.size) { [math]::Round($ZipAsset.size / 1MB, 1) } else { "?" }
+    Write-Host "[2/4] Downloading $Tag ($Asset, $SizeMb MB)..." -ForegroundColor Cyan
     Invoke-WebRequest -Uri $ZipAsset.browser_download_url -OutFile $ZipPath
 
     if ($SumAsset) {
@@ -28,9 +80,10 @@ try {
         if ($Expected -and $Actual -ne $Expected.ToLower()) {
             throw "SHA-256 verification failed! Expected $Expected, got $Actual"
         }
-        Write-Host "SHA-256 verified." -ForegroundColor Green
+        Write-Host "  [ok] SHA-256 verified." -ForegroundColor Green
     }
 
+    Write-Host "[3/4] Installing to $InstallDir..." -ForegroundColor Cyan
     $ExtractDir = Join-Path $Tmp "extract"
     Expand-Archive -Path $ZipPath -DestinationPath $ExtractDir -Force
 
@@ -42,16 +95,26 @@ try {
     New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
     Copy-Item -Path (Join-Path $SrcDir "*") -Destination $InstallDir -Recurse -Force
 
+    Write-Host "[4/4] Configuring PATH..." -ForegroundColor Cyan
     $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
     if (-not ($UserPath -split ";" | Where-Object { $_.TrimEnd("\") -ieq $InstallDir.TrimEnd("\") })) {
         $NewPath = if ($UserPath) { "$UserPath;$InstallDir" } else { $InstallDir }
         [Environment]::SetEnvironmentVariable("Path", $NewPath, "User")
         $env:Path = "$env:Path;$InstallDir"
-        Write-Host "Added $InstallDir to User PATH." -ForegroundColor Green
+        Write-Host "  [ok] Added $InstallDir to User PATH." -ForegroundColor Green
+    } else {
+        Write-Host "  [ok] PATH already configured." -ForegroundColor DarkGray
     }
 
-    Write-Host "vazir $Tag installed to $InstallDir" -ForegroundColor Green
-    Write-Host "Restart your terminal and run: vazir" -ForegroundColor Cyan
+    Write-Host ""
+    Write-Host "  ✓ vazir $Tag installed successfully!" -ForegroundColor Green
+    Write-Host "  Quick start (restart terminal first if PATH changed):" -ForegroundColor White
+    Write-Host "    vazir setup           Configure API keys & defaults" -ForegroundColor Cyan
+    Write-Host "    vazir                 Start interactive CLI" -ForegroundColor Cyan
+    Write-Host "    vazir web             Launch Web UI" -ForegroundColor Cyan
+    Write-Host "    vazir doctor --ping   Verify models & environment" -ForegroundColor Cyan
+    Write-Host "    vazir uninstall       Remove Vazir CLI" -ForegroundColor DarkGray
+    Write-Host ""
 } finally {
     Remove-Item -Path $Tmp -Recurse -Force -ErrorAction SilentlyContinue
 }

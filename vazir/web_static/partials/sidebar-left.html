@@ -3,7 +3,10 @@
     <img class="brand-logo" src="vazir_logo/vazir_mark.svg" alt="vazir" width="26" height="26" />
     <div class="brand-meta">
       <div class="brand-title">vazir</div>
-      <div class="brand-sub" id="project-name">project</div>
+      <button class="workspace-switch-btn" id="btn-switch-workspace" type="button" title="Сменить воркспейс">
+        <svg class="ui-svg" width="12" height="12" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-folder-open"/></svg>
+        <span class="brand-sub workspace-path-txt" id="project-name">project</span>
+      </button>
     </div>
     <div class="brand-actions">
       <button class="btn-icon" id="btn-theme" title="Переключить тему">
@@ -20,12 +23,15 @@
     <span>Новая сессия</span>
   </button>
 
-  <div class="search-wrap">
-    <input id="session-search" class="input" type="search" placeholder="Поиск сессий..." />
+  <div class="search-wrap search-row">
+    <input id="session-search" class="input" type="search" placeholder="Фильтр сессий..." />
+    <a class="btn-icon" id="link-global-search" href="search.html" title="Глобальный поиск по всем сессиям (Ctrl+Shift+F)">
+      <svg class="ui-svg" width="15" height="15" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-search"/></svg>
+    </a>
   </div>
 
   <div class="sessions-section">
-    <div class="section-caption">Сессии <span class="caption-hint">(2× клик — имя)</span></div>
+    <div class="section-caption">Глобальные сессии <span class="caption-hint">(2× клик — имя)</span></div>
     <div class="sessions-list" id="sessions-list"></div>
   </div>
 

@@ -1,7 +1,7 @@
 <footer class="composer-wrap" id="drop-zone">
   <div class="drop-overlay hidden" id="drop-overlay">
     <img class="drop-anim-icon" src="vazir_logo/animations/drop-zone-anim.svg" alt="" width="36" height="36" />
-    <span>Отпустите файлы (@path) или скриншот</span>
+    <span>Отпустите любые файлы, папки или скриншоты</span>
   </div>
   <div class="autocomplete-menu hidden" id="autocomplete-menu"></div>
   <div class="queue-bar hidden" id="queue-bar"></div>
@@ -31,11 +31,16 @@
     </div>
     <div class="composer-footer">
       <div class="composer-left-tools">
-        <label class="btn btn-ghost btn-sm" for="file-picker" title="Прикрепить изображение">
+        <label class="btn btn-ghost btn-sm" for="file-picker" title="Прикрепить любые файлы (код, текст, данные, фото)">
           <svg class="ui-svg" width="14" height="14" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-paperclip"/></svg>
-          <span>Фото</span>
+          <span>Файл</span>
         </label>
-        <input id="file-picker" type="file" accept="image/*" class="hidden" multiple />
+        <input id="file-picker" type="file" class="hidden" multiple />
+        <label class="btn btn-ghost btn-sm" for="dir-picker" title="Прикрепить папку с файлами">
+          <svg class="ui-svg" width="14" height="14" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-folder-open"/></svg>
+          <span>Папка</span>
+        </label>
+        <input id="dir-picker" type="file" class="hidden" webkitdirectory multiple />
         <button class="btn btn-ghost btn-sm" id="btn-submit-mode" type="button" title="Переключить клавишу отправки">
           <svg class="ui-svg" width="14" height="14" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-corner-down-left"/></svg>
           <span id="submit-mode-label">Ctrl+Enter</span>
@@ -43,6 +48,10 @@
       </div>
       <div class="composer-actions">
         <span class="ctx-ring" id="ctx-ring" title="Заполнение контекста">0%</span>
+        <button class="btn btn-accent btn-sm hidden" id="btn-resume" type="button" title="Продолжить прерванный ход с места остановки (/resume-turn)">
+          <svg class="ui-svg" width="14" height="14" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-play"/></svg>
+          <span>Продолжить</span>
+        </button>
         <button class="btn btn-ghost btn-sm hidden" id="btn-retry" title="Повторить последний запрос (/retry)">
           <svg class="ui-svg" width="14" height="14" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-retry"/></svg>
           <span>Повторить</span>

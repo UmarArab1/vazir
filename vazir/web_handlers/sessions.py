@@ -3,14 +3,23 @@
 from __future__ import annotations
 
 import json
+import os
+import string
 import time
 from http import HTTPStatus
-from typing import TYPE_CHECKING, Any, Dict, Tuple
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Dict, List, Tuple
 
 from vazir.agent.loop import AgentState
 from vazir.agent.router import LLMMessage
 from vazir.core.config import PROMPT_MODES, THINKING_LEVELS, _atomic_write_text
-from vazir.core.sessions import SessionRecord, session_to_markdown, session_to_state, state_to_session
+from vazir.core.sessions import (
+    SessionRecord,
+    session_to_html,
+    session_to_markdown,
+    session_to_state,
+    state_to_session,
+)
 
 if TYPE_CHECKING:
     from vazir.web import WebAppState
@@ -33,27 +42,32 @@ def list_sessions(app: "WebAppState") -> Tuple[int, Dict[str, Any]]:
 
 def export_session(app: "WebAppState", sid: str, fmt: str) -> Tuple[int, Dict[str, Any]]:
     fmt_low = fmt.strip().lower()
-    if fmt_low not in ("md", "json"):
-        return HTTPStatus.BAD_REQUEST, {"ok": False, "error": "format должен быть md или json"}
+    if fmt_low not in ("md", "json", "html"):
+        return HTTPStatus.BAD_REQUEST, {"ok": False, "error": "format должен быть md, json или html"}
+    cur_rec = app.session_ref.get("record")
     if sid == "current":
-        cur_rec = app.session_ref.get("record")
         rec = SessionRecord(
             id=cur_rec.id if cur_rec is not None else time.strftime("%Y%m%d_%H%M%S"),
             title=cur_rec.title if cur_rec is not None else "Текущая сессия",
             created_at=cur_rec.created_at if cur_rec is not None else "",
             updated_at=cur_rec.updated_at if cur_rec is not None else "",
+            workspace_path=str(app.root),
+            workspace_name=app.root.name,
         )
         state_to_session(rec, app.state, app.router, app.cfg)
+        ev_sid = cur_rec.id if cur_rec is not None else ""
     else:
         rec = app.session_mgr.load(sid)
         if rec is None:
             return HTTPStatus.NOT_FOUND, {"ok": False, "error": "Session not found"}
+        ev_sid = rec.id
     if fmt_low == "json":
         content = json.dumps({
             "id": rec.id,
             "title": rec.title,
             "created_at": rec.created_at,
             "updated_at": rec.updated_at,
+            "workspace_path": rec.workspace_path,
             "active_model": rec.active_model,
             "selection_mode": rec.selection_mode,
             "total_steps": rec.total_steps,
@@ -66,6 +80,12 @@ def export_session(app: "WebAppState", sid: str, fmt: str) -> Tuple[int, Dict[st
             "modified_files": rec.modified_files,
             "messages": rec.messages,
         }, indent=2, ensure_ascii=False)
+    elif fmt_low == "html":
+        content = session_to_html(
+            rec,
+            ui_events=app.load_ui_events(ev_sid) if ev_sid else {},
+            diffs=app.load_image_previews(ev_sid) if ev_sid else {},
+        )
     else:
         content = session_to_markdown(rec)
     return HTTPStatus.OK, {
@@ -76,7 +96,7 @@ def export_session(app: "WebAppState", sid: str, fmt: str) -> Tuple[int, Dict[st
     }
 
 
-def load_session(app: "WebAppState", sid: str) -> Tuple[int, Dict[str, Any]]:
+def load_session(app: "WebAppState", sid: str, *, switch_ws: bool = True) -> Tuple[int, Dict[str, Any]]:
     from vazir.web import _serialize_messages_for_ui, _serialize_session_summary
 
     rec = app.session_mgr.load(sid)
@@ -85,6 +105,10 @@ def load_session(app: "WebAppState", sid: str) -> Tuple[int, Dict[str, Any]]:
     with app._run_lock:
         other_running = bool(app._active_runs)
         running_ctx = app._active_runs.get(sid)
+    if switch_ws and not other_running and not app._busy and rec.workspace_path:
+        ws_target = Path(rec.workspace_path)
+        if ws_target.is_dir() and ws_target.resolve() != app.root:
+            app.switch_workspace(ws_target)
     if running_ctx is not None:
         loaded = running_ctx["state"]
     else:
@@ -112,7 +136,11 @@ def load_session(app: "WebAppState", sid: str) -> Tuple[int, Dict[str, Any]]:
     return HTTPStatus.OK, {
         "ok": True,
         "session": _serialize_session_summary(rec),
-        "messages": _serialize_messages_for_ui(app.state, app.load_image_previews(rec.id)),
+        "messages": _serialize_messages_for_ui(
+            app.state,
+            app.load_image_previews(rec.id),
+            ui_events=app.load_ui_events(rec.id),
+        ),
         "status": app.snapshot_status(),
     }
 
@@ -235,3 +263,125 @@ def delete_session(app: "WebAppState", sid: str) -> Tuple[int, Dict[str, Any]]:
     if ok and app.session_ref.get("record") is not None and app.session_ref["record"].id == sid:
         app.session_ref["record"] = None
     return HTTPStatus.OK if ok else HTTPStatus.NOT_FOUND, {"ok": ok}
+
+
+def search_sessions_api(app: "WebAppState", query: str, workspace: str = "") -> Tuple[int, Dict[str, Any]]:
+    all_recs = app.session_mgr.list_sessions()
+    ws_set = sorted({r.workspace_path for r in all_recs if r.workspace_path})
+    results = app.session_mgr.search_sessions(query, workspace=workspace, limit=80)
+    return HTTPStatus.OK, {
+        "ok": True,
+        "query": query,
+        "workspace": workspace,
+        "total": len(results),
+        "workspaces": ws_set,
+        "results": results,
+    }
+
+
+def browse_workspace(app: "WebAppState", raw_path: str = "") -> Tuple[int, Dict[str, Any]]:
+    cand = Path(raw_path.strip()).expanduser() if raw_path.strip() else app.root
+    try:
+        cur = cand.resolve()
+    except OSError:
+        cur = app.root
+    if not cur.is_dir():
+        cur = Path.home().resolve()
+    dirs: List[Dict[str, str]] = []
+    try:
+        entries = sorted(cur.iterdir(), key=lambda p: p.name.lower())
+        for p in entries:
+            if p.is_dir() and not p.name.startswith("."):
+                dirs.append({"name": p.name, "path": str(p)})
+            if len(dirs) >= 200:
+                break
+    except OSError:
+        pass
+    drives: List[str] = []
+    if os.name == "nt":
+        for letter in string.ascii_uppercase:
+            root_drv = Path(f"{letter}:\\")
+            if root_drv.exists():
+                drives.append(str(root_drv))
+    else:
+        drives = ["/"]
+    parent = str(cur.parent) if cur.parent != cur else ""
+    return HTTPStatus.OK, {
+        "ok": True,
+        "current": str(cur),
+        "parent": parent,
+        "home": str(Path.home().resolve()),
+        "drives": drives,
+        "dirs": dirs,
+        "recent": app.recent_workspaces(),
+    }
+
+
+def switch_workspace_api(app: "WebAppState", data: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+    raw = str(data.get("path", "") or "").strip()
+    if not raw:
+        return HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Укажите путь к папке воркспейса"}
+    ok, msg = app.switch_workspace(Path(raw))
+    code = HTTPStatus.OK if ok else (HTTPStatus.CONFLICT if "активной" in msg else HTTPStatus.BAD_REQUEST)
+    return code, {"ok": ok, "message": msg, "error": "" if ok else msg, "status": app.snapshot_status()}
+
+
+def search_sessions_api(app: "WebAppState", query: str, workspace: str = "") -> Tuple[int, Dict[str, Any]]:
+    all_recs = app.session_mgr.list_sessions()
+    ws_set = sorted({r.workspace_path for r in all_recs if r.workspace_path})
+    results = app.session_mgr.search_sessions(query, workspace=workspace, limit=80)
+    return HTTPStatus.OK, {
+        "ok": True,
+        "query": query,
+        "workspace": workspace,
+        "total": len(results),
+        "workspaces": ws_set,
+        "results": results,
+    }
+
+
+def browse_workspace(app: "WebAppState", raw_path: str = "") -> Tuple[int, Dict[str, Any]]:
+    cand = Path(raw_path.strip()).expanduser() if raw_path.strip() else app.root
+    try:
+        cur = cand.resolve()
+    except OSError:
+        cur = app.root
+    if not cur.is_dir():
+        cur = Path.home().resolve()
+    dirs: List[Dict[str, str]] = []
+    try:
+        entries = sorted(cur.iterdir(), key=lambda p: p.name.lower())
+        for p in entries:
+            if p.is_dir() and not p.name.startswith("."):
+                dirs.append({"name": p.name, "path": str(p)})
+            if len(dirs) >= 200:
+                break
+    except OSError:
+        pass
+    drives: List[str] = []
+    if os.name == "nt":
+        for letter in string.ascii_uppercase:
+            root_drv = Path(f"{letter}:\\")
+            if root_drv.exists():
+                drives.append(str(root_drv))
+    else:
+        drives = ["/"]
+    parent = str(cur.parent) if cur.parent != cur else ""
+    return HTTPStatus.OK, {
+        "ok": True,
+        "current": str(cur),
+        "parent": parent,
+        "home": str(Path.home().resolve()),
+        "drives": drives,
+        "dirs": dirs,
+        "recent": app.recent_workspaces(),
+    }
+
+
+def switch_workspace_api(app: "WebAppState", data: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+    raw = str(data.get("path", "") or "").strip()
+    if not raw:
+        return HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Укажите путь к папке воркспейса"}
+    ok, msg = app.switch_workspace(Path(raw))
+    code = HTTPStatus.OK if ok else (HTTPStatus.CONFLICT if "активной" in msg else HTTPStatus.BAD_REQUEST)
+    return code, {"ok": ok, "message": msg, "error": "" if ok else msg, "status": app.snapshot_status()}

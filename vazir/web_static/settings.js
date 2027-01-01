@@ -57,6 +57,7 @@
       )
       .join("");
     el("models-missing-box").textContent = (data.missing || []).join(" · ");
+    renderProviderKeys(data.providers || []);
 
     fillSelect(el("set-access-level"), (p.access_levels || []).map((v) => ({ value: v, label: v.toUpperCase() })), p.access_level);
     el("set-max-steps").value = Number(b.max_steps || 20);
@@ -88,7 +89,30 @@
     renderTools(tools);
   }
 
-  function renderTools(tools) {
+  function renderProviderKeys(providers) {
+  const box = el("provider-keys-grid");
+  if (!box) return;
+  box.innerHTML = (providers || [])
+    .map((p) => {
+      const isKey = Boolean(p.env_key);
+      const badge = isKey
+        ? `<span class="${p.configured ? "ok-cell" : "err-cell"}">${p.configured ? `✓ ${R.escapeHtml(p.masked || "задан")}` : "не задан"}</span>`
+        : `<span class="session-meta">URL</span>`;
+      const inpType = isKey ? "password" : "text";
+      const valAttr = isKey ? "" : ` value="${R.escapeHtml(p.base_url || "")}"`;
+      const ph = isKey ? (p.configured ? `Оставить (${p.masked})` : p.placeholder) : p.placeholder;
+      const attr = isKey ? `data-cred-key="${R.escapeHtml(p.env_key)}"` : `data-ollama-url="1"`;
+      return (
+        `<label class="field">` +
+        `<span>${R.escapeHtml(p.label)} · ${badge}</span>` +
+        `<input class="input mono-cell" type="${inpType}" ${attr} placeholder="${R.escapeHtml(ph)}"${valAttr} autocomplete="off" />` +
+        `</label>`
+      );
+    })
+    .join("");
+}
+
+function renderTools(tools) {
     const mcpRows = tools.mcp || [];
     el("mcp-table-body").innerHTML = mcpRows.length
       ? mcpRows
@@ -234,6 +258,50 @@
         C.toast(err.message, "err");
       }
     });
+    const refCloudBtn = el("btn-refresh-cloud-models");
+    if (refCloudBtn) {
+      refCloudBtn.addEventListener("click", async () => {
+        refCloudBtn.disabled = true;
+        try {
+          const r = await C.api("/api/models/refresh", {
+            method: "POST",
+            body: { persist: el("chk-persist").checked },
+          });
+          await loadAll();
+          C.toast(`Модели обновлены: добавлено ${r.added || 0} (всего ${r.total_models || 0})`, "ok");
+        } catch (err) {
+          C.toast(err.message, "err");
+        } finally {
+          refCloudBtn.disabled = false;
+        }
+      });
+    }
+    const saveKeysBtn = el("btn-save-provider-keys");
+    if (saveKeysBtn) {
+      saveKeysBtn.addEventListener("click", async () => {
+        const keys = {};
+        document.querySelectorAll("[data-cred-key]").forEach((inp) => {
+          const v = inp.value.trim();
+          if (v === "-") keys[inp.getAttribute("data-cred-key")] = null;
+          else if (v) keys[inp.getAttribute("data-cred-key")] = v;
+        });
+        const ollamaInp = document.querySelector("[data-ollama-url]");
+        const body = { keys, refresh_models: true };
+        if (ollamaInp && ollamaInp.value.trim()) body.ollama_url = ollamaInp.value.trim();
+        saveKeysBtn.disabled = true;
+        try {
+          const r = await C.api("/api/setup", { method: "POST", body });
+          await loadAll();
+          dirty = false;
+          const added = (r.refresh && r.refresh.added) || 0;
+          C.toast(`Ключи сохранены. Добавлено моделей: ${added}`, "ok");
+        } catch (err) {
+          C.toast(err.message, "err");
+        } finally {
+          saveKeysBtn.disabled = false;
+        }
+      });
+    }
     el("btn-save-notes").addEventListener("click", async () => {
       try {
         await C.api("/api/notes", { method: "POST", body: { content: el("notes-editor").value } });

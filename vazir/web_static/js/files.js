@@ -156,7 +156,81 @@
     state.taskLogTimer = setInterval(refreshTaskLogs, 2000);
   }
 
-  function renderTasks(tasks) {
+  function renderSubagents(list) {
+  const box = el("subagents-list");
+  if (!box) return;
+  const items = Array.isArray(list) ? list : [];
+  if (!items.length) {
+    box.innerHTML = `<div class="empty-hint">Нет активных субагентов</div>`;
+    return;
+  }
+  box.innerHTML = items
+    .map(
+      (s) =>
+        `<div class="stack-row subagent-row">` +
+        `<img class="session-active-anim" src="vazir_logo/animations/tool-spinner.svg" alt="" width="14" height="14" />` +
+        `<div class="subagent-meta">` +
+        `<div><strong>[${R.escapeHtml(s.role || "subagent")}]</strong> ${R.escapeHtml((s.task || "").slice(0, 48))}</div>` +
+        `<div class="session-meta">${R.escapeHtml(s.step || "выполняется...")}</div>` +
+        `</div></div>`
+    )
+    .join("");
+}
+
+function renderBgNotify(info) {
+  const bar = el("bg-notify-bar");
+  if (!bar) return;
+  if (!info) {
+    bar.classList.add("hidden");
+    bar.innerHTML = "";
+    return;
+  }
+  bar.classList.remove("hidden");
+  const titleTxt = info.session_title || info.session_id || "Фоновая сессия";
+  if (info.kind === "confirm") {
+    bar.className = "bg-notify-bar warn";
+    bar.innerHTML =
+      `<span class="bg-notify-text">${C.icon("warning-triangle", "", 14)} ` +
+      `Сессия «<strong>${R.escapeHtml(titleTxt)}</strong>» ждёт подтверждения: <code>${R.escapeHtml((info.title || "").slice(0, 72))}</code></span>` +
+      `<div class="bg-notify-actions">` +
+      `<button class="btn btn-primary btn-sm" id="btn-bg-allow">Разрешить</button>` +
+      `<button class="btn btn-danger btn-sm" id="btn-bg-deny">Отклонить</button>` +
+      (info.session_id ? `<button class="btn btn-ghost btn-sm" id="btn-bg-open">Открыть</button>` : "") +
+      `</div>`;
+    el("btn-bg-allow")?.addEventListener("click", async () => {
+      try {
+        await C.api("/api/confirm", { method: "POST", body: { id: info.id, choice: "allow" } });
+        renderBgNotify(null);
+      } catch (err) { C.toast(err.message, "err"); }
+    });
+    el("btn-bg-deny")?.addEventListener("click", async () => {
+      try {
+        await C.api("/api/confirm", { method: "POST", body: { id: info.id, choice: "deny" } });
+        renderBgNotify(null);
+      } catch (err) { C.toast(err.message, "err"); }
+    });
+    el("btn-bg-open")?.addEventListener("click", () => {
+      renderBgNotify(null);
+      loadSession(info.session_id);
+    });
+  } else {
+    bar.className = "bg-notify-bar";
+    bar.innerHTML =
+      `<span class="bg-notify-text">${C.icon("check", "", 14)} ` +
+      `Фоновая сессия «<strong>${R.escapeHtml(titleTxt)}</strong>» ${info.cancelled ? "остановлена" : "завершила ответ"}.</span>` +
+      `<div class="bg-notify-actions">` +
+      (info.session_id ? `<button class="btn btn-primary btn-sm" id="btn-bg-open">Открыть</button>` : "") +
+      `<button class="btn btn-ghost btn-sm" id="btn-bg-dismiss">Скрыть</button>` +
+      `</div>`;
+    el("btn-bg-open")?.addEventListener("click", () => {
+      renderBgNotify(null);
+      loadSession(info.session_id);
+    });
+    el("btn-bg-dismiss")?.addEventListener("click", () => renderBgNotify(null));
+  }
+}
+
+function renderTasks(tasks) {
     const box = el("tasks-list");
     if (!tasks.length) {
       box.innerHTML = `<div class="empty-hint">Нет активных процессов</div>`;
@@ -222,7 +296,11 @@
   function renderStatus(st) {
     state.status = st || {};
     if (st.live_step !== undefined) state.liveStep = st.live_step || "";
-    el("project-name").textContent = st.project_name || "project";
+    const wsEl = el("project-name");
+    const wsPath = st.workspace_path || st.project_name || "project";
+    wsEl.textContent = wsPath;
+    const wsBtn = el("btn-switch-workspace");
+    if (wsBtn) wsBtn.title = `Воркспейс: ${wsPath} (нажмите для смены)`;
     el("session-heading").textContent = st.session_title || "Новая сессия";
 
     const access = String(st.access_level || "repo").toLowerCase();
@@ -267,6 +345,8 @@
     el("btn-undo-top").disabled = Boolean(st.busy);
     el("btn-compact").disabled = Boolean(st.busy);
     el("btn-retry").classList.toggle("hidden", !state.hasUserMessages || Boolean(st.busy));
+    const resumeBtn = el("btn-resume");
+    if (resumeBtn) resumeBtn.classList.toggle("hidden", !st.can_resume || Boolean(st.busy));
 
     el("btn-cancel").classList.toggle("hidden", !st.busy);
     const steerBtn = el("btn-steer");
@@ -303,8 +383,12 @@
 
     renderCostBreakdown(st.cost_by_model || {}, Number(st.total_cost_usd || 0));
     A.renderPlan(st.plan_items || []);
+    renderSubagents(st.active_subagents || []);
     renderFiles(st.files || []);
     renderTasks(st.tasks || []);
+    if (st.pending_confirm && st.pending_confirm.session_id && st.pending_confirm.session_id !== st.session_id) {
+      renderBgNotify({ ...st.pending_confirm, kind: "confirm" });
+    }
     if (Array.isArray(st.active_session_ids)) renderSessionsList(st.session_id);
   }
 
@@ -363,7 +447,7 @@
             `<div class="session-item ${s.id === activeId ? "active" : ""} ${isRunning ? "running" : ""}" data-sid="${R.escapeHtml(s.id)}">` +
             `<div style="min-width:0;flex:1">` +
             `<div class="session-title-row"><div class="session-title">${R.escapeHtml(s.title || s.id)}</div>${spinHtml}</div>` +
-            `<div class="session-meta">${s.message_count} msgs · $${Number(s.total_cost_usd || 0).toFixed(4)}</div>` +
+            `<div class="session-meta">${s.workspace_name ? `${R.escapeHtml(s.workspace_name)} · ` : ""}${s.message_count} msgs · $${Number(s.total_cost_usd || 0).toFixed(4)}</div>` +
             `</div>` +
             `<div class="session-row-actions">` +
             `<button class="session-act-btn" data-ren-sid="${R.escapeHtml(s.id)}" title="Переименовать">${C.icon("edit-pencil", "", 13)}</button>` +
@@ -426,6 +510,8 @@ if (!window.confirm("Удалить сессию? Отменить это нел
       renderStatus(res.status);
       A.renderMessages(res.messages);
       loadSessions();
+      loadRepoFiles();
+      loadCheckpoints();
     } catch (err) {
       C.toast(err.message, "err");
     }
@@ -469,6 +555,8 @@ if (!window.confirm("Удалить сессию? Отменить это нел
 
   Object.assign(A, {
     renderStatus,
+    renderSubagents,
+    renderBgNotify,
     renderRepoFiles,
     loadRepoFiles,
     loadCheckpoints,

@@ -141,4 +141,77 @@
   </div>
 </div>
 
+<div class="modal-backdrop hidden" id="setup-modal">
+  <div class="modal modal-wide modal-card">
+    <div class="modal-head">
+      <div class="modal-title modal-title-icon">
+        <svg class="ui-svg" width="16" height="16" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-sparkles"/></svg>
+        <span>Быстрая настройка vazir</span>
+      </div>
+      <button class="btn btn-ghost btn-sm" id="btn-setup-close" title="Закрыть">
+        <svg class="ui-svg" width="14" height="14" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-close"/></svg>
+      </button>
+    </div>
+    <p class="pane-desc">Укажите API-ключи провайдеров (сохраняются локально в <code>credentials.json</code>) или адрес локальной Ollama.</p>
+    <div class="form-grid" id="setup-providers-grid"></div>
+    <div class="form-grid">
+      <label class="field">
+        <span>Режим моделей</span>
+        <select id="setup-selection-mode" class="select">
+          <option value="auto">auto (каскад)</option>
+          <option value="smart">smart (fast разведка, primary правки)</option>
+          <option value="primary">primary</option>
+          <option value="fast">fast</option>
+        </select>
+      </label>
+      <label class="field">
+        <span>Уровень доступа</span>
+        <select id="setup-access-level" class="select">
+          <option value="workspace">WORKSPACE (проект)</option>
+          <option value="inspect">INSPECT (чтение ОС)</option>
+          <option value="full">FULL (полный контроль)</option>
+        </select>
+      </label>
+    </div>
+    <label class="field-check">
+      <input id="setup-confirm-edits" type="checkbox" />
+      <span>Спрашивать подтверждение перед правками файлов</span>
+    </label>
+    <div class="modal-actions">
+      <button class="btn btn-ghost" id="btn-setup-skip">Пропустить</button>
+      <button class="btn btn-primary" id="btn-setup-save">Сохранить и обновить модели</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal-backdrop hidden" id="workspace-modal">
+  <div class="modal modal-wide modal-card">
+    <div class="modal-head">
+      <div class="modal-title modal-title-icon">
+        <svg class="ui-svg" width="16" height="16" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-folder-open"/></svg>
+        <span>Выбор воркспейса (папки проекта)</span>
+      </div>
+      <button class="btn btn-ghost btn-sm" id="btn-ws-close" title="Закрыть">
+        <svg class="ui-svg" width="14" height="14" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-close"/></svg>
+      </button>
+    </div>
+    <div class="ws-path-row">
+      <input id="ws-path-input" class="input mono-cell" type="text" placeholder="Путь к папке проекта..." />
+      <button class="btn btn-sm" id="btn-ws-go">Открыть</button>
+      <button class="btn btn-primary btn-sm" id="btn-ws-select">Выбрать эту папку</button>
+    </div>
+    <div class="ws-chips" id="ws-quick-chips"></div>
+    <div class="ws-browser-grid">
+      <div>
+        <div class="section-caption">Подпапки</div>
+        <div class="list-stack ws-browser-list" id="ws-dirs-list"></div>
+      </div>
+      <div>
+        <div class="section-caption">Недавние воркспейсы</div>
+        <div class="list-stack ws-browser-list" id="ws-recent-list"></div>
+      </div>
+    </div>
+  </div>
+</div>
+
 <div class="toast-container" id="toast-container"></div>

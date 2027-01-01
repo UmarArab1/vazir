@@ -24,6 +24,13 @@ from vazir.core.config import (
 )
 from vazir.core.doctor import run_doctor
 from vazir.core.settings_service import apply_setting
+from vazir.core.setup_wizard import (
+    is_first_run,
+    mark_setup_done,
+    provider_key_status,
+    refresh_provider_models,
+    save_user_credentials,
+)
 from vazir.tools.fs import write_text
 from vazir.tools.mcp import import_external_mcp_configs
 
@@ -138,6 +145,7 @@ def get_settings_full(app: "WebAppState") -> Dict[str, Any]:
     ]
     return {
         "ok": True,
+        "providers": provider_key_status(app.cfg),
         "routing": {
             "selection_mode": app.router.selection_mode,
             "selection_modes": list(MODEL_SELECTION_MODES),
@@ -360,9 +368,127 @@ def discover_ollama(app: "WebAppState", data: Dict[str, Any]) -> Dict[str, Any]:
     if added:
         app.router.models = list(app.cfg.models)
         if data.get("persist"):
-            save_models_config(app.cfg)
+            save_models_config(app.cfg, include_discovered=True)
     rows, _ = app.router.model_table_data()
     return {"ok": True, "discovered": tags, "added": added, "models": rows}
+
+
+def refresh_models(app: "WebAppState", data: Dict[str, Any]) -> Dict[str, Any]:
+    raw_provs = data.get("providers")
+    provs = [str(p).strip().lower() for p in raw_provs if str(p).strip()] if isinstance(raw_provs, list) else None
+    persist = bool(data.get("persist", True))
+    ref = refresh_provider_models(app.cfg, providers=provs, persist=persist, timeout=3.5)
+    app.router.models = list(app.cfg.models)
+    app.broadcast("state", app.snapshot_status())
+    rows, missing = app.router.model_table_data()
+    full = get_settings_full(app)
+    return {
+        "ok": True,
+        **ref,
+        "models": rows,
+        "missing": missing,
+        "model_details": full["model_details"],
+        "providers": full["providers"],
+        "status": app.snapshot_status(),
+    }
+
+
+def get_setup_status(app: "WebAppState") -> Dict[str, Any]:
+    return {
+        "ok": True,
+        "setup_needed": is_first_run(app.cfg),
+        "providers": provider_key_status(app.cfg),
+        "routing": {
+            "selection_mode": app.router.selection_mode,
+            "thinking_level": app.router.thinking_level,
+            "active_model": app.router.active_model or "",
+            "selection_modes": list(MODEL_SELECTION_MODES),
+            "thinking_levels": list(THINKING_LEVELS),
+        },
+        "defaults": {
+            "access_level": app.loop.access_level,
+            "confirm_edits": bool(app.loop.confirm_edits),
+            "max_cost_usd": app.cfg.budget.max_cost_usd,
+        },
+    }
+
+
+def post_setup_save(app: "WebAppState", data: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+    if data.get("skip"):
+        mark_setup_done(True)
+        return HTTPStatus.OK, {"ok": True, "setup_needed": False, "status": app.snapshot_status()}
+
+    cred_updates: Dict[str, str | None] = {}
+    raw_keys = data.get("keys")
+    if isinstance(raw_keys, dict):
+        for env_k, raw_v in raw_keys.items():
+            sk = str(env_k).strip()
+            if not sk:
+                continue
+            if raw_v is None:
+                cred_updates[sk] = None
+            else:
+                sv = str(raw_v).strip()
+                if sv and "..." not in sv:
+                    cred_updates[sk] = sv
+    raw_clear = data.get("clear_keys")
+    if isinstance(raw_clear, list):
+        for env_k in raw_clear:
+            sk = str(env_k).strip()
+            if sk:
+                cred_updates[sk] = None
+    if "ollama_url" in data:
+        o_url = str(data.get("ollama_url") or "").strip()
+        cred_updates["OLLAMA_HOST"] = o_url or None
+        if o_url:
+            for m in app.cfg.models:
+                if m.provider == "ollama":
+                    m.base_url = o_url
+    if cred_updates:
+        save_user_credentials(cred_updates, apply_env=True)
+
+    if data.get("selection_mode") in MODEL_SELECTION_MODES:
+        app.router.set_selection_mode(str(data["selection_mode"]))
+        app.cfg.selection_mode = app.router.selection_mode
+        app.state.selection_mode = app.router.selection_mode
+    if data.get("thinking_level") in THINKING_LEVELS:
+        app.router.set_thinking_level(str(data["thinking_level"]))
+        app.cfg.thinking_level = app.router.thinking_level
+        app.state.thinking_level = app.router.thinking_level
+    if "access_level" in data:
+        norm_acc = normalize_access_level(str(data["access_level"]))
+        if norm_acc in ACCESS_LEVELS:
+            app.loop.access_level = norm_acc
+            app.cfg.project.access_level = norm_acc
+    if "confirm_edits" in data:
+        ce = bool(data["confirm_edits"])
+        app.loop.confirm_edits = ce
+        app.cfg.project.confirm_edits = ce
+        app.state.confirm_edits = ce
+    if "max_cost_usd" in data:
+        try:
+            app.cfg.budget.max_cost_usd = max(0.0, float(data["max_cost_usd"]))
+        except (TypeError, ValueError):
+            pass
+
+    ref_res: Dict[str, Any] = {}
+    if data.get("refresh_models", True):
+        ref_res = refresh_provider_models(app.cfg, persist=True, timeout=3.5)
+        app.router.models = list(app.cfg.models)
+
+    save_models_config(app.cfg, include_discovered=True)
+    save_cli_config(app.cfg)
+    mark_setup_done(True)
+    app.loop.refresh_system_prompt(app.state)
+    app.broadcast("state", app.snapshot_status())
+    return HTTPStatus.OK, {
+        "ok": True,
+        "setup_needed": False,
+        "providers": provider_key_status(app.cfg),
+        "refresh": ref_res,
+        "status": app.snapshot_status(),
+        "models": app.router.model_table_data()[0],
+    }
 
 
 def run_doctor_ping(app: "WebAppState") -> Dict[str, Any]:

@@ -12,6 +12,7 @@ from typing import List, Optional, Tuple
 
 from vazir.agent.loop import AgentLoop, AgentState
 from vazir.agent.router import LLMMessage, ModelRouter, RouterError
+import json
 from vazir.core.config import VazirConfig
 from vazir.core.security import is_secret
 from vazir.tools.github import fetch_github_issues_for_backlog, gh_create_pr
@@ -87,6 +88,120 @@ def _current_branch(root: Path) -> Optional[str]:
 def _has_changes(root: Path) -> bool:
     ok, out = _git(root, "status", "--porcelain")
     return ok and bool(out.strip())
+
+
+def _parse_split_json(raw: str) -> List[dict]:
+    text = raw.strip()
+    m = re.search(r"\[[\s\S]*\]", text)
+    if not m:
+        return []
+    try:
+        data = json.loads(m.group(0))
+    except ValueError:
+        return []
+    if not isinstance(data, list):
+        return []
+    out: List[dict] = []
+    for item in data:
+        if isinstance(item, dict) and str(item.get("title", "")).strip():
+            out.append({
+                "title": str(item["title"]).strip()[:100],
+                "body": str(item.get("body", "") or item.get("description", "")).strip(),
+                "files": [str(f) for f in (item.get("files") or []) if str(f).strip()],
+            })
+    return out
+
+
+def _fallback_split_items(task_text: str) -> List[dict]:
+    items: List[dict] = []
+    for raw_ln in task_text.splitlines():
+        ln = raw_ln.strip()
+        m = re.match(r"^(?:[-*+]|\d+[.)])\s+(.*)$", ln)
+        if m:
+            body = m.group(1).strip()
+            if body:
+                items.append({"title": body[:72], "body": body, "files": []})
+    if not items:
+        clean = task_text.strip()
+        if clean:
+            first_ln = next((l.strip() for l in clean.splitlines() if l.strip()), clean[:60])
+            items.append({"title": first_ln[:72], "body": clean, "files": []})
+    return items
+
+
+def split_task_to_tickets(
+    root: Path,
+    router: Optional[ModelRouter],
+    ui: VazirUI,
+    task_text: str,
+    *,
+    tickets_dir: str = ".ai/tickets",
+    max_tickets: int = 8,
+) -> Tuple[bool, List[Path], str]:
+    """Разбивает большую задачу/ТЗ на серию атомарных тикетов .ai/tickets/01-...md."""
+    src = task_text.strip()
+    if not src:
+        return False, [], "Описание задачи пусто."
+    cap = max(1, min(15, int(max_tickets)))
+    items: List[dict] = []
+
+    if router is not None:
+        candidates = router.fast_models() or router.available_models()
+        if candidates:
+            msgs = [
+                LLMMessage(
+                    role="system",
+                    content=(
+                        f"Split the software task into at most {cap} small, independent, actionable tickets "
+                        "suitable for sequential or parallel git worktree execution. "
+                        "Return ONLY a JSON array of objects: "
+                        '[{"title": "...", "body": "...", "files": ["path/a.py"]}]. No markdown commentary.'
+                    ),
+                ),
+                LLMMessage(role="user", content=src[:12000]),
+            ]
+            for cfg_m in candidates:
+                try:
+                    resp = router._call_provider(cfg_m, msgs, None, thinking_override="off")
+                    parsed = _parse_split_json(resp.content)
+                    if parsed:
+                        items = parsed[:cap]
+                        break
+                except Exception:
+                    continue
+
+    if not items:
+        items = _fallback_split_items(src)[:cap]
+    if not items:
+        return False, [], "Не удалось выделить подзадачи из текста."
+
+    tdir = (root / tickets_dir).resolve()
+    tdir.mkdir(parents=True, exist_ok=True)
+    existing_nums = [
+        int(m.group(1))
+        for p in _list_tickets(tdir)
+        if (m := re.match(r"^(\d+)-", p.name))
+    ]
+    next_num = (max(existing_nums) + 1) if existing_nums else 1
+    created: List[Path] = []
+    for idx, it in enumerate(items):
+        num = next_num + idx
+        slug = _slugify(it["title"])[:36]
+        fpath = tdir / f"{num:02d}-{slug}.md"
+        lines = [f"# {it['title']}", ""]
+        if it.get("files"):
+            lines.append("Затрагиваемые файлы:")
+            lines.extend(f"- `{f}`" for f in it["files"][:10])
+            lines.append("")
+        lines.append(it.get("body") or it["title"])
+        fpath.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
+        created.append(fpath)
+
+    ui.show_info(f"Создано тикетов в {tickets_dir} ({len(created)}):")
+    for p in created:
+        ui.show_info(f"  - {p.name}")
+    ui.show_info("Запуск: vazir backlog --worktree --parallel 2")
+    return True, created, f"Создано тикетов: {len(created)}"
 
 
 def import_github_tickets(

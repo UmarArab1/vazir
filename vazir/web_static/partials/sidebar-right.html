@@ -32,6 +32,10 @@
         <svg class="ui-svg" width="13" height="13" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-download"/></svg>
         <span>.md</span>
       </button>
+      <button class="btn btn-ghost btn-sm" id="btn-export-html" title="Экспорт в интерактивный HTML-отчёт">
+        <svg class="ui-svg" width="13" height="13" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-file-code"/></svg>
+        <span>.html</span>
+      </button>
     </div>
   </div>
 
@@ -69,6 +73,16 @@
     <input id="repo-files-filter" class="input input-sm" type="search" placeholder="Фильтр файлов..." />
     <div class="list-stack list-stack-files" id="repo-files-list">
       <div class="empty-hint">Загрузка...</div>
+    </div>
+  </div>
+
+  <div class="panel-card">
+    <div class="panel-title panel-title-icon">
+      <svg class="ui-svg" width="14" height="14" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-cpu"/></svg>
+      <span>Активные субагенты</span>
+    </div>
+    <div class="list-stack" id="subagents-list">
+      <div class="empty-hint">Нет активных субагентов</div>
     </div>
   </div>
 

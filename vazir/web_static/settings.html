@@ -70,12 +70,18 @@
           <div class="pane-head">
             <div>
               <h2>Модели и каскад роутинга</h2>
-              <p class="pane-desc">Выбор активной модели, режима каскада, глубины рассуждений и локальных моделей Ollama.</p>
+              <p class="pane-desc">Выбор активной модели, режима каскада, API-ключей и обновление моделей от провайдеров.</p>
             </div>
-            <button class="btn btn-sm" id="btn-discover-ollama">
-              <svg class="ui-svg" width="14" height="14" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-refresh"/></svg>
-              <span>Найти модели Ollama</span>
-            </button>
+            <div class="pane-head-actions">
+              <button class="btn btn-sm" id="btn-discover-ollama">
+                <svg class="ui-svg" width="14" height="14" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-refresh"/></svg>
+                <span>Ollama</span>
+              </button>
+              <button class="btn btn-primary btn-sm" id="btn-refresh-cloud-models">
+                <svg class="ui-svg" width="14" height="14" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-sparkles"/></svg>
+                <span>Обновить модели провайдеров</span>
+              </button>
+            </div>
           </div>
 
           <div class="form-grid">
@@ -100,6 +106,15 @@
               <span>Разрешить переключение на резервные модели (allow_fallback)</span>
             </label>
           </div>
+
+          <div class="pane-head">
+            <h3><svg class="ui-svg" width="14" height="14" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-key"/></svg> API-ключи провайдеров</h3>
+            <button class="btn btn-sm" id="btn-save-provider-keys">
+              <svg class="ui-svg" width="14" height="14" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-check"/></svg>
+              <span>Сохранить ключи и обновить модели</span>
+            </button>
+          </div>
+          <div class="form-grid" id="provider-keys-grid"></div>
 
           <h3>Доступные модели</h3>
           <div class="table-wrap">

@@ -22,6 +22,8 @@
     <main class="chat-main">
       <!-- include:partials/topbar.html -->
 
+      <div class="bg-notify-bar hidden" id="bg-notify-bar"></div>
+
       <section class="plan-bar hidden" id="plan-bar">
         <div class="plan-top">
           <div class="plan-header">План задачи</div>
@@ -44,6 +46,41 @@
       </template>
 
       <!-- include:partials/composer.html -->
+
+<section class="web-console-panel hidden" id="web-console-panel">
+  <div class="console-resizer" id="console-resizer" title="Потяните для изменения высоты терминала"></div>
+  <div class="console-head">
+    <div class="console-title-wrap">
+      <svg class="ui-svg" width="14" height="14" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-terminal"/></svg>
+      <span>Терминал</span>
+      <select id="console-shell-select" class="select console-shell-select" title="Выбор системной оболочки"></select>
+      <span class="panel-pill" id="console-backend-badge"></span>
+      <span class="session-meta mono-cell" id="console-cwd"></span>
+    </div>
+    <div class="console-head-actions">
+      <button class="btn btn-accent btn-sm" id="btn-console-fix-error" type="button" title="Отправить последний вывод терминала агенту в чат">
+        <svg class="ui-svg" width="13" height="13" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-sparkles"/></svg>
+        <span>В чат</span>
+      </button>
+      <button class="btn btn-ghost btn-sm" id="btn-console-sigint" type="button" title="Прервать текущую команду (Ctrl+C)">Ctrl+C</button>
+      <button class="btn btn-ghost btn-sm" id="btn-console-restart" type="button" title="Перезапустить терминал">
+        <svg class="ui-svg" width="13" height="13" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-refresh"/></svg>
+      </button>
+      <button class="btn btn-ghost btn-sm" id="btn-console-clear" type="button" title="Очистить вывод">
+        <svg class="ui-svg" width="13" height="13" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-trash"/></svg>
+      </button>
+      <button class="btn btn-ghost btn-sm" id="btn-console-close" type="button" title="Скрыть терминал">
+        <svg class="ui-svg" width="13" height="13" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-close"/></svg>
+      </button>
+    </div>
+  </div>
+  <div class="console-output" id="console-output" tabindex="0"></div>
+  <div class="console-input-row">
+    <span class="console-prompt">&gt;</span>
+    <input id="console-input" class="console-input mono-cell" type="text" placeholder="Команда или ввод в stdin (Enter — отправить, /help — slash-команды)..." autocomplete="off" />
+    <button class="btn btn-primary btn-sm" id="btn-console-run" type="button">↵</button>
+  </div>
+</section>
     </main>
 
     <!-- include:partials/sidebar-right.html -->

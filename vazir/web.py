@@ -20,7 +20,7 @@ from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 from vazir.agent.loop import AgentLoop, AgentState
 from vazir.agent.router import LLMMessage, ModelRouter, RouterError, TaskCancelled, ToolCall
 from vazir.context.mapper import estimate_tokens
-from vazir.core.config import VazirConfig, _atomic_write_text, access_level_label
+from vazir.core.config import VazirConfig, _atomic_write_text, access_level_label, load_config, user_config_dir
 from vazir.core.sessions import (
     SessionManager,
     SessionRecord,
@@ -28,6 +28,7 @@ from vazir.core.sessions import (
     state_to_session,
 )
 from vazir.tools.lsp import LSPManager
+from vazir.web_console import SystemTerminalSession
 from vazir.web_routes import make_handler as _make_handler
 
 _HTML_INCLUDE_RE = re.compile(r"<!--\s*include:([a-zA-Z0-9_./-]+)\s*-->")
@@ -72,11 +73,14 @@ def _diff_key(call: ToolCall) -> str:
 
 
 def _serialize_session_summary(rec: SessionRecord) -> Dict[str, Any]:
+    ws_name = rec.workspace_name or (Path(rec.workspace_path).name if rec.workspace_path else "")
     return {
         "id": rec.id,
         "title": rec.title or "Новая сессия",
         "created_at": rec.created_at,
         "updated_at": rec.updated_at,
+        "workspace_path": rec.workspace_path,
+        "workspace_name": ws_name,
         "message_count": len(rec.messages),
         "total_cost_usd": round(rec.total_cost_usd, 6),
         "total_steps": rec.total_steps,
@@ -89,9 +93,11 @@ def _serialize_messages_for_ui(
     state: AgentState,
     image_previews: Optional[Dict[str, List[Dict[str, str]]]] = None,
     diffs: Optional[Dict[str, str]] = None,
+    ui_events: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
     previews = image_previews or {}
     diff_map = diffs or {}
+    ev_map = ui_events or {}
     items: List[Dict[str, Any]] = []
     for idx, m in enumerate(state.messages):
         if m.role == "system":
@@ -104,6 +110,20 @@ def _serialize_messages_for_ui(
             if isinstance(im, dict) and im.get("data") and len(str(im.get("data", ""))) <= _MAX_PREVIEW_DATA_CHARS
         ]
         imgs_out = live_prev or saved_prev
+        tc_list: List[Dict[str, Any]] = []
+        for tc in (m.tool_calls or []):
+            dk = _diff_key(tc)
+            ev_info = ev_map.get(dk) or {}
+            tc_list.append({
+                "id": tc.id,
+                "name": tc.name,
+                "arguments": tc.arguments,
+                "diff": diff_map.get(dk) or previews.get(dk, ""),
+                "label": str(ev_info.get("label", "") or ""),
+                "result_label": str(ev_info.get("result_label", "") or ""),
+                "result_ok": ev_info.get("result_ok"),
+                "sub_logs": list(ev_info.get("sub_logs") or []),
+            })
         items.append({
             "index": idx,
             "role": m.role,
@@ -111,15 +131,7 @@ def _serialize_messages_for_ui(
             "raw_content": m.content,
             "name": m.name or "",
             "tool_call_id": m.tool_call_id or "",
-            "tool_calls": [
-                {
-                    "id": tc.id,
-                    "name": tc.name,
-                    "arguments": tc.arguments,
-                    "diff": diff_map.get(_diff_key(tc)) or previews.get(_diff_key(tc), ""),
-                }
-                for tc in (m.tool_calls or [])
-            ],
+            "tool_calls": tc_list,
             "has_images": bool(m.images or imgs_out),
             "images_count": len(m.images or imgs_out),
             "images": imgs_out,
@@ -173,6 +185,23 @@ class WebAppState:
         self._file_ops: Dict[str, str] = {}
         self._live_step: str = ""
         self._last_tool_output: str = ""
+        self._active_subagents: Dict[str, Dict[str, Any]] = {}
+        self._last_turn_interrupted: bool = False
+        self._console_lock = threading.Lock()
+        self._console_running: bool = False
+        self._console_cancel = threading.Event()
+        self._console_cwd: Path = self.root
+        self.terminal = SystemTerminalSession(
+            self.root,
+            on_output=lambda chunk: self.broadcast(
+                "console",
+                {"kind": "data", "data": chunk, "cwd": str(self.terminal.cwd)},
+            ),
+            on_exit=lambda code: self.broadcast(
+                "console",
+                {"kind": "exit", "code": code, "running": False},
+            ),
+        )
         self._lsp_cache: Optional[Tuple[float, Dict[str, List[str]]]] = None
         self._backlog_running: bool = False
         self._backlog_logs: List[Dict[str, str]] = []
@@ -215,6 +244,86 @@ class WebAppState:
     def _diffs_path(self, session_id: str) -> Path:
         clean = "".join(ch for ch in session_id if ch.isalnum() or ch in ("-", "_"))
         return self.session_mgr.dir / f"{clean or 'session'}.diffs.jsonl"
+
+    def _events_path(self, session_id: str) -> Path:
+        clean = "".join(ch for ch in session_id if ch.isalnum() or ch in ("-", "_"))
+        return self.session_mgr.dir / f"{clean or 'session'}.events.jsonl"
+
+    def _pending_call_key(self, run_state: Optional[AgentState] = None) -> str:
+        st = run_state or self.state
+        with self.loop._state_lock:
+            messages = list(st.messages)
+        for idx in range(len(messages) - 1, -1, -1):
+            calls = messages[idx].tool_calls
+            if not calls:
+                continue
+            answered = {m.tool_call_id for m in messages[idx + 1:]}
+            call = next((tc for tc in calls if tc.id not in answered), None)
+            return _diff_key(call) if call is not None else ""
+        return ""
+
+    def save_ui_event(
+        self,
+        session_id: str,
+        tc_key: str,
+        kind: str,
+        message: str,
+        *,
+        ok: Optional[bool] = None,
+    ) -> None:
+        if not session_id or not tc_key:
+            return
+        ep = self._events_path(session_id)
+        try:
+            ep.parent.mkdir(parents=True, exist_ok=True)
+            rec: Dict[str, Any] = {
+                "key": tc_key,
+                "kind": kind,
+                "message": str(message or "")[:500],
+            }
+            if ok is not None:
+                rec["ok"] = bool(ok)
+            with open(ep, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        except OSError:
+            pass
+
+    def load_ui_events(self, session_id: str) -> Dict[str, Dict[str, Any]]:
+        if not session_id:
+            return {}
+        ep = self._events_path(session_id)
+        if not ep.is_file():
+            return {}
+        grouped: Dict[str, Dict[str, Any]] = {}
+        try:
+            for ln in ep.read_text(encoding="utf-8").splitlines():
+                if not ln.strip():
+                    continue
+                row = json.loads(ln)
+                if not isinstance(row, dict) or not row.get("key"):
+                    continue
+                key = str(row["key"])
+                kind = str(row.get("kind", ""))
+                msg = str(row.get("message", ""))
+                entry = grouped.setdefault(key, {"label": "", "result_label": "", "result_ok": None, "sub_logs": []})
+                if kind == "tool_call" and msg:
+                    entry["label"] = msg
+                elif kind == "tool_result":
+                    if msg:
+                        entry["result_label"] = msg
+                    if "ok" in row:
+                        entry["result_ok"] = bool(row["ok"])
+                elif kind in ("subagent", "cmd_line") and msg:
+                    prefix = "↳ " if kind == "subagent" else ""
+                    if len(entry["sub_logs"]) < 120:
+                        entry["sub_logs"].append(prefix + msg)
+        except (OSError, ValueError):
+            pass
+        return grouped
+
+    def active_ui_events(self) -> Dict[str, Dict[str, Any]]:
+        rec = self.session_ref.get("record")
+        return self.load_ui_events(rec.id) if rec is not None else {}
 
     def load_image_previews(self, session_id: str) -> Dict[str, Any]:
         if not session_id:
@@ -294,7 +403,7 @@ class WebAppState:
             return
 
     def delete_image_previews(self, session_id: str) -> None:
-        for p in (self._preview_path(session_id), self._diffs_path(session_id)):
+        for p in (self._preview_path(session_id), self._diffs_path(session_id), self._events_path(session_id)):
             if p.is_file():
                 try:
                     p.unlink()
@@ -383,6 +492,9 @@ class WebAppState:
             if run_ctx is not None:
                 run_ctx["live_step"] = step_txt
             self._live_step = step_txt
+            tc_key = self._pending_call_key(run_ctx["state"] if run_ctx is not None else self.state)
+            if sid and tc_key:
+                self.save_ui_event(sid, tc_key, "tool_call", message)
             self.broadcast("tool_call", {"message": message, "live_step": step_txt, "session_id": sid})
         elif kind == "tool_result":
             step_txt = "Анализирую результат..."
@@ -393,9 +505,13 @@ class WebAppState:
                 out_txt = self._last_tool_output
                 self._last_tool_output = ""
             self._live_step = step_txt
+            ok_res = ": FAIL" not in message and not message.endswith("FAIL")
+            tc_key = self._pending_call_key(run_ctx["state"] if run_ctx is not None else self.state)
+            if sid and tc_key:
+                self.save_ui_event(sid, tc_key, "tool_result", message, ok=ok_res)
             self.broadcast("tool_result", {
                 "message": message,
-                "ok": ": FAIL" not in message and not message.endswith("FAIL"),
+                "ok": ok_res,
                 "output": out_txt,
                 "live_step": step_txt,
                 "session_id": sid,
@@ -419,7 +535,48 @@ class WebAppState:
             if run_ctx is not None:
                 run_ctx["live_step"] = step_txt
             self._live_step = step_txt
-            self.broadcast("subagent", {"message": message, "live_step": step_txt, "session_id": sid})
+            tc_key = self._pending_call_key(run_ctx["state"] if run_ctx is not None else self.state)
+            if sid and tc_key:
+                self.save_ui_event(sid, tc_key, "subagent", message)
+            m_sub = re.match(r"^\[([^\]]+)\]\s*(.*)$", message.strip())
+            if m_sub:
+                role_lbl, sub_body = m_sub.group(1).strip(), m_sub.group(2).strip()
+                sub_key = f"{sid}:{role_lbl}"
+                with self._run_lock:
+                    if sub_body.startswith("завершён"):
+                        self._active_subagents.pop(sub_key, None)
+                    elif sub_body.startswith("старт:"):
+                        self._active_subagents[sub_key] = {
+                            "role": role_lbl,
+                            "task": sub_body[len("старт:"):].strip()[:120],
+                            "step": "старт...",
+                            "session_id": sid,
+                            "started_at": time.time(),
+                        }
+                    else:
+                        cur_sub = self._active_subagents.get(sub_key)
+                        if cur_sub is not None:
+                            cur_sub["step"] = sub_body[:80]
+                        else:
+                            self._active_subagents[sub_key] = {
+                                "role": role_lbl,
+                                "task": "",
+                                "step": sub_body[:80],
+                                "session_id": sid,
+                                "started_at": time.time(),
+                            }
+                    active_subs = [
+                        dict(v) for v in self._active_subagents.values()
+                        if not sid or v.get("session_id") == sid
+                    ]
+            else:
+                active_subs = []
+            self.broadcast("subagent", {
+                "message": message,
+                "live_step": step_txt,
+                "session_id": sid,
+                "active_subagents": active_subs,
+            })
         elif kind == "plan":
             items_src = run_ctx["state"].plan_items if run_ctx is not None else self.state.plan_items
             self.broadcast("plan", {"message": message, "items": list(items_src), "session_id": sid})
@@ -433,6 +590,9 @@ class WebAppState:
         elif kind == "steering":
             self.broadcast("steering", {"message": message, "session_id": sid})
         elif kind == "cmd_line":
+            tc_key = self._pending_call_key(run_ctx["state"] if run_ctx is not None else self.state)
+            if sid and tc_key:
+                self.save_ui_event(sid, tc_key, "cmd_line", message)
             self.broadcast("cmd_line", {"line": message, "session_id": sid})
         elif kind in ("thinking_start", "thinking_end", "thinking_stream_end", "stream_end"):
             step_txt = self._live_step
@@ -449,6 +609,12 @@ class WebAppState:
 
     def _request_confirm(self, kind: str, title: str, detail: str = "") -> str:
         evt = threading.Event()
+        sid = self._current_event_sid()
+        sess_title = ""
+        if sid:
+            rec_s = self.session_mgr.load(sid)
+            if rec_s is not None:
+                sess_title = rec_s.title
         with self._confirm_lock:
             self._confirm_seq += 1
             cid = f"c_{self._confirm_seq}"
@@ -457,6 +623,8 @@ class WebAppState:
                 "kind": kind,
                 "title": title,
                 "detail": detail,
+                "session_id": sid,
+                "session_title": sess_title,
                 "event": evt,
                 "choice": "deny",
             }
@@ -466,6 +634,8 @@ class WebAppState:
             "kind": kind,
             "title": title,
             "detail": detail,
+            "session_id": sid,
+            "session_title": sess_title,
             "tainted": bool(self.state.untrusted_external),
         })
         deadline = time.monotonic() + 300
@@ -583,6 +753,7 @@ class WebAppState:
             "session_id": rec.id if rec is not None else "",
             "session_title": rec.title if rec is not None else "Новая сессия",
             "project_name": self.root.name,
+            "workspace_path": str(self.root),
             "context_tokens": ctx_tokens,
             "context_budget": budget_tok,
             "total_cost_usd": total_cost,
@@ -595,13 +766,123 @@ class WebAppState:
             "total_thinking_tokens": total_think,
             "last_model": last_model,
             "undo_available": undo_avail,
+            "can_resume": bool(self._last_turn_interrupted and not cur_busy),
             "live_step": cur_live,
             "plan_items": plan_copy,
+            "active_subagents": [
+                dict(v) for v in self._active_subagents.values()
+                if not cur_sid or v.get("session_id") == cur_sid
+            ],
+            "pending_confirm": (
+                {
+                    "id": self._pending_confirm["id"],
+                    "kind": self._pending_confirm["kind"],
+                    "title": self._pending_confirm["title"],
+                    "detail": self._pending_confirm["detail"],
+                    "session_id": self._pending_confirm.get("session_id", ""),
+                    "session_title": self._pending_confirm.get("session_title", ""),
+                    "tainted": bool(self.state.untrusted_external),
+                }
+                if self._pending_confirm is not None
+                else None
+            ),
             "files": [{"path": k, "op": v} for k, v in sorted(touched.items())],
             "tasks": self.loop.bg_tasks.list_tasks(),
         }
 
+    def _record_recent_workspace(self, ws_path: Path) -> None:
+        rec_file = user_config_dir() / "workspaces.json"
+        resolved = str(ws_path.resolve())
+        items: List[str] = []
+        if rec_file.is_file():
+            try:
+                raw = json.loads(rec_file.read_text(encoding="utf-8-sig"))
+                if isinstance(raw, list):
+                    items = [str(x) for x in raw if str(x).strip()]
+            except (OSError, ValueError):
+                pass
+        items = [resolved] + [x for x in items if x != resolved]
+        try:
+            _atomic_write_text(rec_file, json.dumps(items[:20], indent=2, ensure_ascii=False) + "\n")
+        except OSError:
+            pass
+
+    def recent_workspaces(self) -> List[str]:
+        seen: List[str] = [str(self.root)]
+        rec_file = user_config_dir() / "workspaces.json"
+        if rec_file.is_file():
+            try:
+                raw = json.loads(rec_file.read_text(encoding="utf-8-sig"))
+                if isinstance(raw, list):
+                    for x in raw:
+                        sx = str(x).strip()
+                        if sx and sx not in seen and Path(sx).is_dir():
+                            seen.append(sx)
+            except (OSError, ValueError):
+                pass
+        for s in self.session_mgr.list_sessions()[:40]:
+            if s.workspace_path and s.workspace_path not in seen and Path(s.workspace_path).is_dir():
+                seen.append(s.workspace_path)
+        return seen[:20]
+
+    def switch_workspace(self, target_path: Path) -> Tuple[bool, str]:
+        try:
+            new_root = target_path.expanduser().resolve()
+        except OSError as exc:
+            return False, f"Некорректный путь: {exc}"
+        if not new_root.is_dir():
+            return False, f"Папка не найдена: {new_root}"
+        with self._run_lock:
+            if self._active_runs or self._busy or self._backlog_running:
+                return False, "Дождитесь завершения активной задачи перед сменой воркспейса."
+        if new_root == self.root:
+            self._record_recent_workspace(new_root)
+            return True, f"Воркспейс уже активен: {new_root}"
+
+        old_access = self.loop.access_level
+        old_confirm = self.loop.confirm_edits
+        old_plan = self.loop.plan_mode
+        old_auto = self.loop.auto_confirm
+        self.lsp.close_all()
+        self.loop.bg_tasks.stop_all()
+        self.loop.mcp.close_all()
+
+        new_cfg = load_config(new_root)
+        new_cfg.selection_mode = self.router.selection_mode
+        new_cfg.active_model = self.router.active_model
+        new_cfg.thinking_level = self.router.thinking_level
+        new_cfg.project.access_level = old_access
+
+        new_lsp = LSPManager(new_root)
+        new_loop = AgentLoop(
+            new_root,
+            new_cfg,
+            router=self.router,
+            lsp=new_lsp,
+            auto_confirm=old_auto,
+            confirm_edits=old_confirm,
+            plan_mode=old_plan,
+            access_level=old_access,
+            close_lsp_on_finish=False,
+        )
+        self.root = new_root
+        self.cfg = new_cfg
+        self.lsp = new_lsp
+        self.loop = new_loop
+        self.session_mgr = SessionManager(new_root, base_dir=self.session_mgr.root_dir)
+        self._console_cwd = new_root
+        self.terminal.change_dir(new_root)
+        self._lsp_cache = None
+        self._file_ops.clear()
+        self._install_loop_hooks()
+        self.loop.refresh_system_prompt(self.state)
+        self._record_recent_workspace(new_root)
+        self.broadcast("state", self.snapshot_status())
+        return True, f"Воркспейс переключён: {new_root}"
+
     def persist_session(self) -> SessionRecord:
+
+# --- workspace helpers ---
         rec = self.session_ref.get("record")
         if rec is None:
             rec = self.session_mgr.create_session(
@@ -666,12 +947,18 @@ class WebAppState:
                     state=run_state,
                     cancel_event=cancel_ev,
                 )
+                self._last_turn_interrupted = False
                 rec_done = _save_run_session()
                 self.broadcast("done", {
                     "answer": answer,
                     "session_id": rec_done.id,
+                    "session_title": rec_done.title,
                     "status": self.snapshot_status(),
-                    "messages": _serialize_messages_for_ui(run_state, self.load_image_previews(rec_done.id)),
+                    "messages": _serialize_messages_for_ui(
+                        run_state,
+                        self.load_image_previews(rec_done.id),
+                        ui_events=self.load_ui_events(rec_done.id),
+                    ),
                 })
             except TaskCancelled:
                 rec_c = _save_run_session() if len(run_state.messages) > 1 else None
@@ -711,6 +998,22 @@ class WebAppState:
             return False, "В этой сессии сейчас нет активной задачи."
         self.loop.steer(ctx["state"], clean)
         return True, "Корректировка передана агенту."
+
+    def resume_chat(self) -> Tuple[bool, str]:
+        """Продолжает прерванный ход с последнего консистентного состояния истории."""
+        if not any(m.role == "user" for m in self.state.messages):
+            return False, "Нет задачи для продолжения."
+        with self.loop._state_lock:
+            self.loop._sanitize_tool_pairs(self.state.messages)
+            if self.state.messages and self.state.messages[-1].role == "assistant" and self.state.messages[-1].tool_calls:
+                for tc in self.state.messages[-1].tool_calls:
+                    self.state.messages.append(
+                        LLMMessage(role="tool", tool_call_id=tc.id, name=tc.name, content="[interrupted]")
+                    )
+        self._last_turn_interrupted = False
+        return self.start_chat(
+            "[RESUME] Продолжи выполнение текущей задачи ровно с места остановки. Не повторяй уже успешно выполненные шаги."
+        )
 
     def cancel_chat(self, session_id: Optional[str] = None) -> None:
         target_sid = session_id or (self.session_ref["record"].id if self.session_ref.get("record") else "")
@@ -828,6 +1131,7 @@ def run_web_server(
         pass
     finally:
         app.cancel_chat()
+        app.terminal.stop()
         app.close_streams()
         app.restore_loop_hooks()
         server.server_close()

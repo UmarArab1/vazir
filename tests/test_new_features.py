@@ -342,3 +342,58 @@ def test_access_aliases_smart_routing_steering_sse_replay_and_branch_ops(tmp_pat
     assert code_ok == 200 and (repo / "feat.txt").is_file()
     code_del, _ = delete_branch(app_git, {"branch": "vazir/test-br"})
     assert code_del == 200
+
+
+def test_split_task_to_tickets_and_ssh_profiles(tmp_path: Path, monkeypatch):
+    from vazir.backlog import split_task_to_tickets
+    from vazir.tools.net import load_ssh_profiles, save_ssh_profile, ssh_exec
+    from vazir.ui import VazirUI
+
+    monkeypatch.setenv("VAZIR_CONFIG_DIR", str(tmp_path / "cfg"))
+    ui = VazirUI(force_plain=True, enable_history=False)
+
+    # 1. Декомпозиция через LLM (JSON)
+    models = [ModelConfig(name="m", provider="ollama", model="m", tier="fast")]
+    router = ModelRouter(models)
+    monkeypatch.setattr(
+        router,
+        "_call_provider",
+        lambda *a, **kw: LLMResponse(
+            model_name="m",
+            provider="ollama",
+            model="m",
+            content='[{"title": "Add auth", "body": "JWT middleware", "files": ["auth.py"]}, {"title": "Add tests", "body": "Unit tests", "files": ["test_auth.py"]}]',
+        ),
+    )
+    ok_sp, created, _ = split_task_to_tickets(tmp_path, router, ui, "Implement auth system")
+    assert ok_sp and len(created) == 2
+    assert created[0].name.startswith("01-") and "JWT middleware" in created[0].read_text(encoding="utf-8")
+    assert created[1].name.startswith("02-") and "test_auth.py" in created[1].read_text(encoding="utf-8")
+
+    # 2. Fallback без модели по Markdown-списку
+    ok_fb, created_fb, _ = split_task_to_tickets(tmp_path, None, ui, "- Update README\n- Fix typo")
+    assert ok_fb and len(created_fb) == 2
+    assert created_fb[0].name.startswith("03-")
+
+    # 3. Именованные SSH-профили (.vazir/hosts.json) + ssh_exec
+    ok_sv, _, hp = save_ssh_profile(tmp_path, "staging", "deploy@staging.example.com", port=2222, description="Staging")
+    assert ok_sv and hp is not None and hp.is_file()
+    profs = load_ssh_profiles(tmp_path)
+    assert profs["staging"]["host"] == "staging.example.com"
+    assert profs["staging"]["port"] == 2222
+
+    seen_cmds: List[List[str]] = []
+    monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/ssh" if name == "ssh" else None)
+
+    def _fake_run(cmd, **kw):
+        seen_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout="uptime ok", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    ok_sh, out_sh = ssh_exec("staging", "uptime", tmp_path, auto_confirm=True)
+    assert ok_sh and out_sh == "uptime ok"
+    assert "-p" in seen_cmds[0] and "2222" in seen_cmds[0]
+    assert "deploy@staging.example.com" in seen_cmds[0]
+
+    ok_den, _ = ssh_exec("staging", "rm -rf /", tmp_path, auto_confirm=True)
+    assert not ok_den

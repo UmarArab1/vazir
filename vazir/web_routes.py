@@ -229,12 +229,22 @@ def make_handler(app: "WebAppState") -> type[BaseHTTPRequestHandler]:
             if path == "/api/messages":
                 self._send_json(HTTPStatus.OK, {
                     "ok": True,
-                    "messages": _serialize_messages_for_ui(app.state, app.active_image_previews()),
+                    "messages": _serialize_messages_for_ui(
+                        app.state,
+                        app.active_image_previews(),
+                        ui_events=app.active_ui_events(),
+                    ),
                     "status": app.snapshot_status(),
                 })
                 return
             if path == "/api/sessions":
                 code, payload = sess_h.list_sessions(app)
+                self._send_json(code, payload)
+                return
+            if path == "/api/sessions/search":
+                q_s = (query.get("q") or [""])[0]
+                ws_s = (query.get("workspace") or [""])[0]
+                code, payload = sess_h.search_sessions_api(app, q_s, ws_s)
                 self._send_json(code, payload)
                 return
             if path.startswith("/api/sessions/"):
@@ -245,8 +255,17 @@ def make_handler(app: "WebAppState") -> type[BaseHTTPRequestHandler]:
                     code, payload = sess_h.export_session(app, sid, fmt)
                     self._send_json(code, payload)
                     return
-                code, payload = sess_h.load_session(app, rest)
+                switch_ws = (query.get("switch_workspace") or ["1"])[0] not in ("0", "false")
+                code, payload = sess_h.load_session(app, rest, switch_ws=switch_ws)
                 self._send_json(code, payload)
+                return
+            if path == "/api/workspace/browse":
+                raw_p = (query.get("path") or [""])[0]
+                code, payload = sess_h.browse_workspace(app, raw_p)
+                self._send_json(code, payload)
+                return
+            if path == "/api/setup":
+                self._send_json(HTTPStatus.OK, set_h.get_setup_status(app))
                 return
             if path == "/api/models":
                 self._send_json(HTTPStatus.OK, set_h.list_models(app))
@@ -278,6 +297,9 @@ def make_handler(app: "WebAppState") -> type[BaseHTTPRequestHandler]:
             if path == "/api/checkpoints":
                 cps = SafetyManager.list_checkpoints(app.root)
                 self._send_json(HTTPStatus.OK, {"ok": True, "checkpoints": list(reversed(cps))})
+                return
+            if path == "/api/console/status":
+                self._send_json(HTTPStatus.OK, task_h.console_status(app))
                 return
             if path == "/api/tasks":
                 self._send_json(HTTPStatus.OK, task_h.list_tasks(app))
@@ -342,6 +364,10 @@ def make_handler(app: "WebAppState") -> type[BaseHTTPRequestHandler]:
                 ok, status_msg = app.steer_chat(msg, session_id=sid)
                 self._send_json(HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST, {"ok": ok, "message": status_msg})
                 return
+            if path == "/api/resume":
+                ok_res, status_res = app.resume_chat()
+                self._send_json(HTTPStatus.ACCEPTED if ok_res else HTTPStatus.BAD_REQUEST, {"ok": ok_res, "status": status_res})
+                return
             if path == "/api/cancel":
                 app.cancel_chat()
                 self._send_json(HTTPStatus.OK, {"ok": True})
@@ -358,12 +384,23 @@ def make_handler(app: "WebAppState") -> type[BaseHTTPRequestHandler]:
                 code, payload = sess_h.fork_session(app, data)
                 self._send_json(code, payload)
                 return
+            if path == "/api/workspace/switch":
+                code, payload = sess_h.switch_workspace_api(app, data)
+                self._send_json(code, payload)
+                return
             if path == "/api/models/select":
                 code, payload = set_h.select_model(app, data)
                 self._send_json(code, payload)
                 return
+            if path == "/api/setup":
+                code, payload = set_h.post_setup_save(app, data)
+                self._send_json(code, payload)
+                return
             if path == "/api/models/discover":
                 self._send_json(HTTPStatus.OK, set_h.discover_ollama(app, data))
+                return
+            if path == "/api/models/refresh":
+                self._send_json(HTTPStatus.OK, set_h.refresh_models(app, data))
                 return
             if path == "/api/doctor/ping":
                 self._send_json(HTTPStatus.OK, set_h.run_doctor_ping(app))
@@ -501,6 +538,38 @@ def make_handler(app: "WebAppState") -> type[BaseHTTPRequestHandler]:
                     "status": status_r,
                     "messages": _serialize_messages_for_ui(app.state, app.active_image_previews()),
                 })
+                return
+            if path == "/api/console/start":
+                code, payload = task_h.console_start(app, data)
+                self._send_json(code, payload)
+                return
+            if path == "/api/console/restart":
+                code, payload = task_h.console_restart(app, data)
+                self._send_json(code, payload)
+                return
+            if path == "/api/console/input":
+                code, payload = task_h.console_input(app, data)
+                self._send_json(code, payload)
+                return
+            if path == "/api/console/resize":
+                code, payload = task_h.console_resize(app, data)
+                self._send_json(code, payload)
+                return
+            if path == "/api/console/interrupt":
+                code, payload = task_h.console_interrupt(app)
+                self._send_json(code, payload)
+                return
+            if path == "/api/console/clear":
+                code, payload = task_h.console_clear(app)
+                self._send_json(code, payload)
+                return
+            if path == "/api/console/run":
+                code, payload = task_h.run_console_command(app, data)
+                self._send_json(code, payload)
+                return
+            if path == "/api/console/stop":
+                code, payload = task_h.stop_console_command(app)
+                self._send_json(code, payload)
                 return
             if path.startswith("/api/tasks/") and path.endswith("/stop"):
                 tid = path[len("/api/tasks/") : -len("/stop")].strip("/")

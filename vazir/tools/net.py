@@ -20,7 +20,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
-from vazir.core.config import MAX_TEXT_BYTES
+from vazir.core.config import MAX_TEXT_BYTES, _atomic_write_text, user_config_dir
 from vazir.core.security import log_system_action, resolve_inside
 from vazir.tools.runner import ExecutionRunner
 
@@ -425,6 +425,108 @@ def web_search(
 from vazir.tools.github import gh_issue  # noqa: E402,F401
 
 
+def _parse_ssh_profile_entry(name: str, raw: Any, source: str) -> Optional[Dict[str, Any]]:
+    if isinstance(raw, str):
+        val = raw.strip()
+        if not val:
+            return None
+        if "@" in val:
+            user, _, host = val.partition("@")
+        else:
+            user, host = "", val
+        if not _SSH_HOST_RE.match(host) or (user and not _SSH_HOST_RE.match(user)):
+            return None
+        return {"name": name, "host": host, "user": user, "port": 22, "identity_file": "", "description": "", "source": source}
+    if not isinstance(raw, dict):
+        return None
+    host = str(raw.get("host") or "").strip()
+    user = str(raw.get("user") or "").strip()
+    if not host or not _SSH_HOST_RE.match(host) or (user and not _SSH_HOST_RE.match(user)):
+        return None
+    try:
+        port = int(raw.get("port") or 22)
+    except (TypeError, ValueError):
+        port = 22
+    if not (1 <= port <= 65535):
+        port = 22
+    return {
+        "name": name,
+        "host": host,
+        "user": user,
+        "port": port,
+        "identity_file": str(raw.get("identity_file") or raw.get("key") or "").strip(),
+        "description": str(raw.get("description") or "").strip(),
+        "source": source,
+    }
+
+
+def load_ssh_profiles(root: Path) -> Dict[str, Dict[str, Any]]:
+    """Загружает именованные SSH-профили из ~/.config/vazir/hosts.json и .vazir/hosts.json."""
+    profiles: Dict[str, Dict[str, Any]] = {}
+    sources = (
+        ("user", user_config_dir() / "hosts.json"),
+        ("project", root / ".vazir" / "hosts.json"),
+    )
+    for src_label, path in sources:
+        if not path.is_file():
+            continue
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(raw, dict):
+            continue
+        hosts_obj = raw.get("hosts") if isinstance(raw.get("hosts"), dict) else raw
+        for k, v in hosts_obj.items():
+            clean_name = str(k).strip()
+            if not clean_name or not _SSH_HOST_RE.match(clean_name):
+                continue
+            parsed = _parse_ssh_profile_entry(clean_name, v, src_label)
+            if parsed is not None:
+                profiles[clean_name] = parsed
+    return profiles
+
+
+def save_ssh_profile(
+    root: Path,
+    name: str,
+    target: str,
+    *,
+    port: int = 22,
+    identity_file: str = "",
+    description: str = "",
+    global_scope: bool = False,
+) -> Tuple[bool, str, Optional[Path]]:
+    clean_name = name.strip()
+    if not clean_name or not _SSH_HOST_RE.match(clean_name):
+        return False, f"Некорректное имя профиля: '{name}'", None
+    parsed = _parse_ssh_profile_entry(clean_name, target, "user" if global_scope else "project")
+    if parsed is None:
+        return False, f"Некорректный адрес SSH (ожидается host или user@host): '{target}'", None
+    if not (1 <= int(port) <= 65535):
+        return False, f"Некорректный порт SSH: {port}", None
+
+    path = (user_config_dir() / "hosts.json") if global_scope else (root / ".vazir" / "hosts.json")
+    store: Dict[str, Any] = {}
+    if path.is_file():
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8-sig"))
+            if isinstance(raw, dict):
+                store = dict(raw)
+        except (OSError, ValueError):
+            pass
+    entry: Dict[str, Any] = {"host": parsed["host"], "port": int(port)}
+    if parsed["user"]:
+        entry["user"] = parsed["user"]
+    if identity_file.strip():
+        entry["identity_file"] = identity_file.strip()
+    if description.strip():
+        entry["description"] = description.strip()
+    store[clean_name] = entry
+    _atomic_write_text(path, json.dumps(store, indent=2, ensure_ascii=False) + "\n")
+    return True, f"SSH-профиль '{clean_name}' сохранён в {path}", path
+
+
 def ssh_exec(
     host_alias: str,
     command: str,
@@ -435,7 +537,7 @@ def ssh_exec(
     confirm_fn: Optional[Callable[[str], bool]] = None,
     access_level: str = "repo",
 ) -> Tuple[bool, str]:
-    """Выполняет команду на удалённом хосте из ~/.ssh/config с BatchMode=yes."""
+    """Выполняет команду на удалённом хосте из .vazir/hosts.json или ~/.ssh/config с BatchMode=yes."""
     alias = host_alias.strip()
     cmd_str = command.strip()
     if not alias or not _SSH_HOST_RE.match(alias):
@@ -447,12 +549,27 @@ def ssh_exec(
     denied = ExecutionRunner.is_denied(cmd_str, denied_patterns)
     if denied is not None:
         return False, f"Execution denied: dangerous command pattern '{denied}'."
+
+    profiles = load_ssh_profiles(root)
+    prof = profiles.get(alias)
+    ssh_cmd: List[str] = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
+    target_dest = alias
+    if prof is not None:
+        target_dest = f"{prof['user']}@{prof['host']}" if prof.get("user") else str(prof["host"])
+        port = int(prof.get("port") or 22)
+        if port != 22:
+            ssh_cmd.extend(["-p", str(port)])
+        id_file = str(prof.get("identity_file") or "").strip()
+        if id_file:
+            ssh_cmd.extend(["-i", str(Path(id_file).expanduser())])
+    ssh_cmd.extend([target_dest, cmd_str])
+
     if not auto_confirm:
-        if confirm_fn is None or not confirm_fn(f"ssh {alias}: {cmd_str}"):
+        if confirm_fn is None or not confirm_fn(f"ssh {alias} ({target_dest}): {cmd_str}"):
             return False, "SSH-команда отменена пользователем."
     try:
         res = subprocess.run(
-            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", alias, cmd_str],
+            ssh_cmd,
             capture_output=True,
             encoding="utf-8",
             errors="replace",
@@ -460,6 +577,6 @@ def ssh_exec(
         )
     except (OSError, subprocess.SubprocessError) as e:
         return False, f"Ошибка SSH ({alias}): {e}"
-    log_system_action(root, "ssh_exec", f"{alias}: {cmd_str}", access_level=access_level)
+    log_system_action(root, "ssh_exec", f"{alias} ({target_dest}): {cmd_str}", access_level=access_level)
     out = (res.stdout or res.stderr or "").strip()
     return (res.returncode == 0), (out or f"ssh {alias} exited with code {res.returncode}")

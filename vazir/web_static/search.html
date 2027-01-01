@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>vazir — Глобальный поиск сессий</title>
+  <link rel="icon" type="image/x-icon" href="vazir_logo/favicon.ico" />
+  <link rel="manifest" href="manifest.webmanifest" />
+  <link id="favicon" rel="icon" type="image/svg+xml" href="vazir_logo/vazir_app_icon.svg" />
+  <link rel="stylesheet" href="vazir_logo/animations/animations.css" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="settings-shell">
+    <header class="settings-header">
+      <div class="settings-brand">
+        <a class="btn btn-ghost btn-sm" id="link-back-chat" href="index.html">
+          <svg class="ui-svg" width="14" height="14" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-arrow-left"/></svg>
+          <span>Чат</span>
+        </a>
+        <span class="settings-anim-logo" aria-label="vazir"><!-- include:vazir_logo/animations/vazir_cli_logo_animated_transparent.svg --></span>
+        <span class="settings-subtitle">Глобальный поиск сессий</span>
+      </div>
+      <div class="settings-header-actions">
+        <a class="btn btn-ghost btn-sm" href="tickets.html">
+          <svg class="ui-svg" width="14" height="14" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-ticket"/></svg>
+          <span>Тикеты</span>
+        </a>
+        <a class="btn btn-ghost btn-sm" href="settings.html">
+          <svg class="ui-svg" width="14" height="14" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-settings"/></svg>
+          <span>Настройки</span>
+        </a>
+        <button class="btn-icon" id="btn-theme" title="Переключить тему">
+          <svg class="ui-svg" width="16" height="16" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-theme-sun"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <main class="search-page-main">
+      <section class="search-hero">
+        <h1>Поиск по всем глобальным сессиям</h1>
+        <p class="pane-desc">Ищите по названию, воркспейсу, тексту диалогов и вызовам инструментов во всех проектах.</p>
+        <div class="search-center-bar">
+          <svg class="ui-svg search-bar-ico" width="18" height="18" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-search"/></svg>
+          <input id="global-search-input" class="search-center-input" type="search" placeholder="Например: nginx, asyncio, миграция, auth..." autofocus />
+          <select id="search-workspace-filter" class="select search-ws-select">
+            <option value="">Все воркспейсы</option>
+          </select>
+        </div>
+        <div class="search-meta-row">
+          <span id="search-count">Загрузка...</span>
+          <span class="session-meta">Клик по карточке откроет сессию и переключит воркспейс</span>
+        </div>
+      </section>
+
+      <section class="search-cards-grid" id="search-results"></section>
+    </main>
+  </div>
+
+  <div class="toast-container" id="toast-container"></div>
+
+  <script src="render.js"></script>
+  <script src="common.js"></script>
+  <script src="search.js"></script>
+</body>
+</html>

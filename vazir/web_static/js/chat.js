@@ -328,6 +328,31 @@ function ensureThinkingBox() {
     updatePromptOutline();
   }
 
+  function formatToolCallLabel(tc) {
+    if (tc.label) return tc.label;
+    const a = tc.arguments || {};
+    const name = tc.name || "";
+    if (name === "run_subagent") {
+      return `Субагент [${a.role || "explorer"}]: ${String(a.task || "").slice(0, 80)}`;
+    }
+    if (name === "read_file") {
+      const rng = a.start_line || a.end_line ? ` (${a.start_line || 1}-${a.end_line || "EOF"})` : "";
+      return `Чтение ${a.path || ""}${rng}`;
+    }
+    if (name === "apply_patch" || name === "write_file" || name === "replace_symbol") {
+      return `Правка ${a.path || ""}`;
+    }
+    if (name === "grep") return `Поиск /${a.pattern || ""}/`;
+    if (name === "find_files") return `Поиск файлов ${a.pattern || "*"}`;
+    if (name === "run_command") return `$ ${String(a.command || "").slice(0, 90)}`;
+    if (name === "git_status") return "git status";
+    if (name === "git_diff") return `git diff ${a.path || ""}`.trim();
+    if (name === "git_log") return `git log (n=${a.count || 10})`;
+    const argsStr = tc.arguments ? JSON.stringify(tc.arguments) : "";
+    const shortArgs = argsStr.length > 90 ? argsStr.slice(0, 87) + "..." : argsStr;
+    return `${name}(${shortArgs})`;
+  }
+
   function renderMessages(messages) {
     const feed = el("chat-feed");
     feed.innerHTML = "";
@@ -360,10 +385,16 @@ function ensureThinkingBox() {
           for (const tc of m.tool_calls) {
             const nextTool = list.slice(i + 1).find((x) => x.role === "tool" && x.tool_call_id === tc.id);
             const rawOut = nextTool ? String(nextTool.content || "") : "";
-            const ok = nextTool ? !rawOut.startsWith("ERROR") && !rawOut.startsWith("FAIL") : true;
-            const argsStr = tc.arguments ? JSON.stringify(tc.arguments) : "";
-            const shortArgs = argsStr.length > 90 ? argsStr.slice(0, 87) + "..." : argsStr;
-            appendToolRow(`${tc.name}(${shortArgs})`, ok ? "ok" : "fail", rawOut.slice(0, 1200));
+            const ok = typeof tc.result_ok === "boolean"
+              ? tc.result_ok
+              : (nextTool ? !rawOut.startsWith("ERROR") && !rawOut.startsWith("FAIL") : true);
+            const displayTitle = formatToolCallLabel(tc);
+            const subLines = Array.isArray(tc.sub_logs) && tc.sub_logs.length ? tc.sub_logs.join("\n") : "";
+            const outParts = [];
+            if (subLines) outParts.push(subLines);
+            if (rawOut.trim()) outParts.push(rawOut.slice(0, 1400));
+            const rowText = (tc.result_label && !subLines) ? tc.result_label : displayTitle;
+            appendToolRow(rowText, ok ? "ok" : "fail", outParts.join("\n\n"));
             if (tc.diff) appendDiffCard((tc.arguments && tc.arguments.path) || "", tc.diff);
             rendered += 1;
           }
@@ -430,6 +461,13 @@ function ensureThinkingBox() {
     });
   }
 
+  function formatAttachSize(bytes) {
+    const n = Number(bytes || 0);
+    if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+    if (n >= 1024) return `${(n / 1024).toFixed(1)} KB`;
+    return `${n} B`;
+  }
+
   function renderAttachments() {
     const bar = el("attachments-bar");
     if (!state.attachments.length) {
@@ -439,13 +477,25 @@ function ensureThinkingBox() {
     }
     bar.classList.remove("hidden");
     bar.innerHTML = state.attachments
-      .map(
-        (a, i) =>
-          `<span class="attach-pill">` +
-          `<img class="attach-thumb" src="${a.preview}" alt="${R.escapeHtml(a.label)}" />` +
-          `<span>${R.escapeHtml(a.label)}</span>` +
+      .map((a, i) => {
+        let lead = "";
+        let meta = "";
+        if (a.kind === "dir") {
+          lead = `<span class="attach-file-ico">${C.icon("folder", "", 14)}</span>`;
+          meta = ` (${a.fileCount || 0} файлов)`;
+        } else if (a.kind === "file") {
+          lead = `<span class="attach-file-ico">${C.icon("file-code", "", 14)}</span>`;
+          meta = a.size ? ` (${formatAttachSize(a.size)})` : "";
+        } else {
+          lead = `<img class="attach-thumb" src="${a.preview}" alt="${R.escapeHtml(a.label)}" />`;
+        }
+        return (
+          `<span class="attach-pill" title="${R.escapeHtml(a.label)}">` +
+          lead +
+          `<span>${R.escapeHtml(a.label)}${R.escapeHtml(meta)}</span>` +
           `<button type="button" data-rm-att="${i}" title="Удалить">${C.icon("close", "", 12)}</button></span>`
-      )
+        );
+      })
       .join("");
     bar.querySelectorAll("[data-rm-att]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -471,6 +521,20 @@ function ensureThinkingBox() {
       A.renderStatus(r.status);
       A.loadCheckpoints();
       C.toast(r.message || "Последняя задача откачена", "ok");
+    } catch (err) {
+      C.toast(err.message, "err");
+    }
+  }
+
+  async function resumeLastTurn() {
+    try {
+      await C.api("/api/resume", { method: "POST", body: {} });
+      state.toolGroupEl = null;
+      state.streamEl = null;
+      state.lastAssistantEl = null;
+      state.liveStep = "Продолжаю с места остановки...";
+      A.setTabStatus("thinking");
+      C.toast("Продолжаю прерванный ход", "ok");
     } catch (err) {
       C.toast(err.message, "err");
     }
@@ -514,15 +578,15 @@ function ensureThinkingBox() {
     }
   }
 
-  async function exportSessionMd() {
+  async function exportSessionFile(fmt, mime) {
     try {
       const sid = state.status.session_id || "current";
-      const r = await C.api(`/api/sessions/${encodeURIComponent(sid)}/export?format=md`);
-      const blob = new Blob([r.content || ""], { type: "text/markdown;charset=utf-8" });
+      const r = await C.api(`/api/sessions/${encodeURIComponent(sid)}/export?format=${encodeURIComponent(fmt)}`);
+      const blob = new Blob([r.content || ""], { type: mime });
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = r.filename || "vazir_session.md";
+      a.download = r.filename || `vazir_session.${fmt}`;
       document.body.appendChild(a);
       a.click();
       a.remove();
@@ -531,6 +595,14 @@ function ensureThinkingBox() {
     } catch (err) {
       C.toast(err.message, "err");
     }
+  }
+
+  async function exportSessionMd() {
+    return exportSessionFile("md", "text/markdown;charset=utf-8");
+  }
+
+  async function exportSessionHtml() {
+    return exportSessionFile("html", "text/html;charset=utf-8");
   }
 
   const slashCommands = [
@@ -545,6 +617,7 @@ function ensureThinkingBox() {
     { cmd: "/doctor", hint: "Проверить модели (--ping)", run: () => el("btn-doctor-ping").click() },
     { cmd: "/new", hint: "Создать новую сессию", run: () => A.newSession() },
     { cmd: "/export", hint: "Экспорт сессии в Markdown", run: () => exportSessionMd() },
+{ cmd: "/export-html", hint: "Экспорт сессии в интерактивный HTML", run: () => exportSessionHtml() },
     { cmd: "/untaint", hint: "Сбросить флаг [TAINT]", run: () => el("badge-taint").click() },
   ];
 
@@ -660,9 +733,29 @@ function ensureThinkingBox() {
         return;
       }
     }
-    const images = state.attachments.map((a) => ({ mime_type: a.mime_type, data: a.data }));
-    const thumbs = state.attachments.map((a) => a.preview);
-    if (!text && !images.length) return;
+    const imgAtts = state.attachments.filter((a) => !a.kind || a.kind === "image");
+    const docAtts = state.attachments.filter((a) => a.kind === "file" || a.kind === "dir");
+    const images = imgAtts.map((a) => ({ mime_type: a.mime_type, data: a.data }));
+    const thumbs = imgAtts.map((a) => a.preview);
+    let fullText = text;
+    if (docAtts.length) {
+      const blocks = [];
+      for (const att of docAtts) {
+        if (att.kind === "dir") {
+          const tree = (att.files || []).map((f) => `  - ${f.path} (${formatAttachSize(f.size)})`).join("\n");
+          blocks.push(`[ATTACHED FOLDER: ${att.label} | ${att.fileCount || 0} файлов]\n${tree}`);
+          for (const f of (att.files || [])) {
+            if (f.content) {
+              blocks.push(`[ATTACHED FILE: ${f.path}]\n${f.content}`);
+            }
+          }
+        } else {
+          blocks.push(`[ATTACHED FILE: ${att.label}]\n${att.content || ""}`);
+        }
+      }
+      fullText = [text || "Проанализируй прикреплённые файлы.", ...blocks].join("\n\n");
+    }
+    if (!fullText && !images.length) return;
 
     input.value = "";
     A.autoResizeInput();
@@ -671,12 +764,12 @@ function ensureThinkingBox() {
     renderAttachments();
 
     if (state.status.busy) {
-      state.queue.push({ text, images, thumbs });
+      state.queue.push({ text: fullText, images, thumbs });
       renderQueue();
       C.toast("Сообщение добавлено в очередь", "ok");
       return;
     }
-    await dispatchPrompt(text, images, thumbs);
+    await dispatchPrompt(fullText, images, thumbs);
   }
 
   async function flushNextQueued() {
@@ -750,9 +843,11 @@ function ensureThinkingBox() {
     renderQueue,
     renderAttachments,
     undoLastTask,
+    resumeLastTurn,
     retryLastTurn,
     compactHistory,
     exportSessionMd,
+    exportSessionHtml,
     hideAutocomplete,
     renderAutocomplete,
     applyAutocomplete,

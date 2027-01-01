@@ -38,6 +38,8 @@ from vazir.core.config import (
 )
 from vazir.core.doctor import format_doctor_report, run_doctor
 from vazir.core.safety import SafetyManager
+from vazir.core.setup_wizard import is_first_run, mark_setup_done, run_cli_setup_wizard
+from vazir.core.updater import perform_self_update, perform_uninstall
 from vazir.core.sessions import (
     SessionManager,
     SessionRecord,
@@ -384,6 +386,24 @@ def run_interactive_tui(
     except OSError:
         pass
 
+    if sys.stdin.isatty() and not ui.force_plain and is_first_run(cfg):
+        try:
+            ans_setup = ui.prompt_input("Первый запуск: пройти быструю настройку API-ключей и CLI? [Y/n]: ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            ans_setup = "n"
+        if ans_setup in ("", "y", "yes", "д", "да"):
+            ok_wiz, cfg = run_cli_setup_wizard(root, ui, cfg=cfg, force=False)
+            if ok_wiz:
+                ui.configure(cfg.ui)
+                router.models = list(cfg.models)
+                router.set_selection_mode(cfg.selection_mode)
+                router.set_thinking_level(cfg.thinking_level)
+                loop.access_level = cfg.project.access_level
+                loop.confirm_edits = cfg.project.confirm_edits
+        else:
+            mark_setup_done(True)
+            ui.show_info("Пропущено. Запустить мастер настройки можно позже командой /setup или vazir setup.")
+
     state = AgentState(
         messages=[LLMMessage(role="system", content=loop._build_system_prompt())],
         prompt_mode=cfg.prompts.active_prompt,
@@ -605,8 +625,10 @@ def build_parser() -> argparse.ArgumentParser:
         epilog=(
             "Примеры:\n"
             "  vazir                         запуск интерактивного CLI\n"
+            "  vazir setup                   мастер первой настройки API-ключей и CLI\n"
             "  vazir \"добавь тесты\"          одноразовый автономный запуск\n"
             "  vazir doctor --ping           диагностика и проверка ответа моделей\n"
+            "  vazir uninstall [--purge]     удаление Vazir CLI\n"
             "  vazir --model qwen --yes      указать модель и автоподтверждение команд"
         ),
     )
@@ -638,6 +660,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--skill", action="append", default=[], help="Имя скилла для vazir skills add (можно повторять)")
     p.add_argument("--project", "-p", action="store_true", help="Установить/удалить скилл в .vazir/skills проекта")
     p.add_argument("--list", action="store_true", dest="list_only", help="Показать список скиллов без установки")
+    p.add_argument("--purge", action="store_true", help="Удалить пользовательские конфиги и данные (для vazir uninstall)")
     p.add_argument("--plain", action="store_true", help="Отключить rich-оформление (чистый текст)")
     p.add_argument("--classic", action="store_true", help="Минималистичный inline CLI (режим по умолчанию)")
     return p
@@ -677,6 +700,42 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
 
     if task_text.lower() == "init":
         sys.exit(run_init(root, ui))
+
+    if args.task and args.task[0].lower() == "split":
+        from vazir.backlog import split_task_to_tickets
+
+        raw_spec = " ".join(args.task[1:]).strip()
+        if not raw_spec and not sys.stdin.isatty():
+            raw_spec = sys.stdin.read().strip()
+        elif raw_spec and len(args.task) == 2 and Path(raw_spec).is_file():
+            try:
+                raw_spec = Path(raw_spec).read_text(encoding="utf-8-sig")
+            except OSError:
+                pass
+        cfg = load_config(root, explicit_path=explicit)
+        router = _init_router(cfg, ui, model=args.model, selection_mode=args.mode, allow_fallback=allow_fallback)
+        ok_sp, _, msg_sp = split_task_to_tickets(root, router, ui, raw_spec, tickets_dir=args.tickets_dir)
+        if not ok_sp:
+            ui.show_error(msg_sp)
+        sys.exit(0 if ok_sp else 1)
+
+    if task_text.lower() == "setup":
+        ok_s, _ = run_cli_setup_wizard(root, ui, force=True)
+        sys.exit(0 if ok_s else 1)
+
+    if task_text.lower() == "update":
+        ok_u, msg_u = perform_self_update()
+        (ui.show_info if ok_u else ui.show_error)(msg_u)
+        sys.exit(0 if ok_u else 1)
+
+    if task_text.lower() == "uninstall":
+        ok_un, msg_un = perform_uninstall(
+            purge_config=bool(args.purge),
+            yes=bool(args.yes),
+            confirm_fn=ui.confirm_command,
+        )
+        (ui.show_info if ok_un else ui.show_error)(msg_un)
+        sys.exit(0 if ok_un else 1)
 
     if task_text.lower() == "web":
         from vazir.web import run_web_server

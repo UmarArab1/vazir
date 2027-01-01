@@ -113,6 +113,10 @@
       if (data.live_step) state.liveStep = data.live_step;
       A.appendToolRow(data.message || "", "running");
     });
+    es.addEventListener("console", (ev) => {
+      const data = JSON.parse(ev.data || "{}");
+      if (A.handleConsoleEvent) A.handleConsoleEvent(data);
+    });
     es.addEventListener("cmd_line", (ev) => {
       const data = JSON.parse(ev.data || "{}");
       if (!isForActiveSession(data)) return;
@@ -122,6 +126,7 @@
       const data = JSON.parse(ev.data || "{}");
       if (!isForActiveSession(data)) return;
       if (data.live_step) state.liveStep = data.live_step;
+      if (Array.isArray(data.active_subagents)) A.renderSubagents(data.active_subagents);
       A.appendCmdLine(`↳ ${data.message || ""}`);
     });
     es.addEventListener("tool_result", (ev) => {
@@ -141,7 +146,13 @@
       A.renderPlan(data.items || []);
     });
     es.addEventListener("confirm_request", (ev) => {
-      A.showConfirmModal(JSON.parse(ev.data));
+      const payload = JSON.parse(ev.data || "{}");
+      if (!isForActiveSession(payload) && A.renderBgNotify) {
+        A.renderBgNotify({ ...payload, kind: "confirm" });
+        A.notifyBackground("vazir: требуется подтверждение в фоне", payload.title || "");
+        return;
+      }
+      A.showConfirmModal(payload);
     });
     es.addEventListener("error", (ev) => {
       if (ev.data) {
@@ -157,6 +168,14 @@
       if (!isForActiveSession(data)) {
         if (data.status) A.renderStatus(data.status);
         A.loadSessions();
+        if (A.renderBgNotify) {
+          A.renderBgNotify({
+            kind: "done",
+            session_id: data.session_id || "",
+            session_title: data.session_title || "",
+            cancelled: Boolean(data.cancelled),
+          });
+        }
         C.toast(data.cancelled ? "Фоновая сессия остановлена" : "Ответ готов в фоновой сессии", "ok");
         return;
       }

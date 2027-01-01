@@ -421,3 +421,98 @@ def test_defaults_denied_commands_cooldown_and_budget_warn(tmp_path: Path, monke
     ans, _ = loop.run("check budget warn")
     assert ans == "step1"
     assert any(k == "budget" and "80%+" in m for k, m in events)
+
+
+def test_setup_wizard_credentials_redaction_refresh_and_uninstall(tmp_path: Path, monkeypatch):
+    from vazir.core import setup_wizard as sw
+    from vazir.core.security import redact_secrets
+    from vazir.core.updater import perform_uninstall
+    from vazir.ui import VazirUI
+
+    cfg_dir = tmp_path / "cfg"
+    monkeypatch.setenv("VAZIR_CONFIG_DIR", str(cfg_dir))
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+
+    assert sw.is_first_run() is True
+    sw.save_user_credentials({"OPENAI_API_KEY": "custom_secret_token_987654"})
+    assert sw.load_user_credentials()["OPENAI_API_KEY"] == "custom_secret_token_987654"
+    assert "[REDACTED]" in redact_secrets("leaked: custom_secret_token_987654")
+
+    monkeypatch.setattr(sw, "discover_ollama_models", lambda *a, **kw: ["qwen2.5-coder:7b"])
+    monkeypatch.setattr(sw, "discover_cloud_models", lambda prov, key, **kw: ["gpt-4.1-nano"] if prov == "openai" else [])
+
+    cfg = load_config(tmp_path)
+    ref = sw.refresh_provider_models(cfg, persist=True)
+    assert ref["added_ollama"] >= 1 and ref["added_cloud"] >= 1
+    assert any(m.model == "gpt-4.1-nano" for m in cfg.models)
+
+    answers = iter(["", "", "", "", "", "smart", "low", "ctrl+enter", "inspect", "y", "2.5"])
+    monkeypatch.setattr(sw, "_prompt_line", lambda ui, text, secret=False: next(answers))
+    ui = VazirUI(force_plain=True, enable_history=False)
+    ok_w, wiz_cfg = sw.run_cli_setup_wizard(tmp_path, ui, cfg=cfg, force=True)
+    assert ok_w
+    assert wiz_cfg.selection_mode == "smart"
+    assert wiz_cfg.ui.submit_key == "ctrl+enter"
+    assert wiz_cfg.project.access_level == "host-read"
+    assert wiz_cfg.project.confirm_edits is True
+    assert wiz_cfg.budget.max_cost_usd == 2.5
+    assert sw.is_first_run(wiz_cfg) is False
+
+    import subprocess
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **kw: subprocess.CompletedProcess(a[0], 0, stdout="Uninstalled", stderr=""),
+    )
+    ok_un, msg_un = perform_uninstall(purge_config=True, yes=True)
+    assert ok_un and "Удалена папка настроек" in msg_un
+    assert not cfg_dir.exists()
+
+
+def test_global_sessions_and_fulltext_search(tmp_path: Path, monkeypatch):
+    from vazir.core.sessions import session_to_html
+
+    cfg_dir = tmp_path / "cfg"
+    monkeypatch.setenv("VAZIR_CONFIG_DIR", str(cfg_dir))
+    proj_a = tmp_path / "proj_a"
+    proj_b = tmp_path / "proj_b"
+    proj_a.mkdir()
+    proj_b.mkdir()
+
+    mgr_a = SessionManager(proj_a)
+    rec_a = mgr_a.create_session("Фикс nginx конфига")
+    rec_a.messages = [
+        {"role": "user", "content": "Поправь nginx upstream timeout"},
+        {"role": "assistant", "content": "Готово, увеличил proxy_read_timeout"},
+    ]
+    mgr_a.save(rec_a)
+
+    mgr_b = SessionManager(proj_b)
+    rec_b = mgr_b.create_session("Оптимизация SQLite")
+    rec_b.messages = [
+        {"role": "user", "content": "Добавь индекс в таблицу users"},
+    ]
+    mgr_b.save(rec_b)
+
+    all_from_b = mgr_b.list_sessions()
+    assert {r.id for r in all_from_b} >= {rec_a.id, rec_b.id}
+    assert rec_a.workspace_path == str(proj_a.resolve())
+
+    hits = mgr_b.search_sessions("proxy_read_timeout")
+    assert len(hits) == 1 and hits[0]["id"] == rec_a.id
+    assert "proxy_read_timeout" in hits[0]["snippet"]
+
+    ws_hits = mgr_b.search_sessions("", workspace=str(proj_b.resolve()))
+    assert [h["id"] for h in ws_hits] == [rec_b.id]
+
+    rec_a.messages.append({
+        "role": "assistant",
+        "content": "Готово <script>alert(1)</script>",
+        "tool_calls": [{"id": "t1", "name": "run_subagent", "arguments": {"role": "coder", "task": "fix"}}],
+    })
+    html_out = session_to_html(rec_a)
+    assert "<!doctype html>" in html_out.lower()
+    assert "Субагент [coder]: fix" in html_out
+    assert "<script>alert(1)</script>" not in html_out
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html_out

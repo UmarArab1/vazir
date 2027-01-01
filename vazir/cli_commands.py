@@ -10,7 +10,6 @@ from pathlib import Path
 from typing import List, Optional, Tuple
 
 from vazir.agent.loop import AgentLoop, AgentState
-from vazir.agent.providers.discovery import discover_cloud_models, merge_discovered_models
 from vazir.agent.router import LLMMessage, ModelRouter, RouterError
 from vazir.cli_ui import (
     can_run_settings_tui,
@@ -47,10 +46,12 @@ from vazir.core.config import (
 from vazir.core.doctor import format_doctor_report, run_doctor
 from vazir.core.safety import SafetyManager
 from vazir.core.security import resolve_inside
+from vazir.core.setup_wizard import refresh_provider_models, run_cli_setup_wizard
 from vazir.core.sessions import (
     SessionManager,
     SessionRecord,
     extract_user_prompt_text,
+    session_to_html,
     session_to_markdown,
     session_to_state,
     state_to_session,
@@ -363,6 +364,35 @@ def handle_slash_command(
             (ui.show_info if ok else ui.show_warning)(msg)
     elif cmd == "/retry":
         _handle_retry_command(loop, state, ui)
+    elif cmd in ("/resume-turn", "/continue-turn"):
+        if state is None or not any(m.role == "user" for m in state.messages):
+            ui.show_warning("Нет прерванной задачи для продолжения.")
+            return True
+        loop._sanitize_tool_pairs(state.messages)
+        if state.messages and state.messages[-1].role == "assistant" and state.messages[-1].tool_calls:
+            for tc in state.messages[-1].tool_calls:
+                state.messages.append(
+                    LLMMessage(role="tool", tool_call_id=tc.id, name=tc.name, content="[interrupted]")
+                )
+        ui.show_info("Продолжаю прерванный ход с места остановки...")
+        try:
+            answer, _ = loop.run(
+                "[RESUME] Продолжи выполнение текущей задачи ровно с места остановки. Не повторяй уже успешно выполненные шаги.",
+                state=state,
+            )
+            ui.show_answer(answer, already_streamed=True)
+            ui.show_stats(
+                state.last_steps,
+                state.last_input_tokens,
+                state.last_output_tokens,
+                state.last_cost_usd,
+                state.last_model,
+                cached_tok=state.last_cached_tokens,
+                thinking_tok=state.last_thinking_tokens,
+            )
+        except RouterError as e:
+            ui.end_stream()
+            ui.show_error(str(e))
     elif cmd == "/commit":
         _handle_commit_command(root, router, ui, auto_confirm=auto_confirm)
     elif cmd == "/release-notes":
@@ -525,26 +555,30 @@ def handle_slash_command(
             if state is not None:
                 loop.refresh_system_prompt(state)
             ui.show_info(f"Уровень доступа: {access_level_label(lvl)}")
+    elif cmd == "/setup":
+        ok_wiz, updated_cfg = run_cli_setup_wizard(root, ui, cfg=cfg, force=True)
+        if ok_wiz:
+            router.models = list(updated_cfg.models)
+            router.set_selection_mode(updated_cfg.selection_mode)
+            router.set_thinking_level(updated_cfg.thinking_level)
+            loop.access_level = updated_cfg.project.access_level
+            loop.confirm_edits = updated_cfg.project.confirm_edits
+            ui.configure(updated_cfg.ui)
+            if state is not None:
+                loop.refresh_system_prompt(state)
     elif cmd == "/models":
-        ollama_cfg = next((m for m in cfg.models if m.provider == "ollama"), None)
-        tags = _discover_ollama(ollama_cfg.base_url if ollama_cfg else None, timeout=0.5)
-        changed_m = bool(tags and merge_ollama_models(cfg, tags, base_url=ollama_cfg.base_url if ollama_cfg else None))
         if arg.lower() == "refresh":
-            added_cloud = 0
-            for prov in ("openai", "gemini", "openrouter"):
-                sample = next((m for m in cfg.models if m.provider == prov and m.resolve_api_key()), None)
-                if sample is None:
-                    continue
-                key_val = sample.resolve_api_key() or ""
-                found_ids = discover_cloud_models(prov, key_val, base_url=sample.base_url, timeout=3.0)
-                added_cloud += merge_discovered_models(
-                    cfg, prov, found_ids, api_key_env=sample.api_key_env, base_url=sample.base_url
-                )
-            if added_cloud:
-                changed_m = True
-                ui.show_info(f"Обнаружено новых облачных моделей: {added_cloud}")
-        if changed_m:
+            ref = refresh_provider_models(cfg, persist=persist_model, timeout=3.0)
+            if ref["added_cloud"]:
+                ui.show_info(f"Обнаружено новых облачных моделей: {ref['added_cloud']}")
+            if ref["added_ollama"]:
+                ui.show_info(f"Обнаружено новых моделей Ollama: {ref['added_ollama']}")
             router.models = list(cfg.models)
+        else:
+            ollama_cfg = next((m for m in cfg.models if m.provider == "ollama"), None)
+            tags = _discover_ollama(ollama_cfg.base_url if ollama_cfg else None, timeout=0.5)
+            if tags and merge_ollama_models(cfg, tags, base_url=ollama_cfg.base_url if ollama_cfg else None):
+                router.models = list(cfg.models)
         show_models_status(ui, router)
     elif cmd == "/model":
         ollama_cfg = next((m for m in cfg.models if m.provider == "ollama"), None)
@@ -864,8 +898,8 @@ def handle_slash_command(
             return True
         parts = arg.split(maxsplit=1) if arg else []
         fmt = parts[0].lower() if parts else "md"
-        if fmt not in ("md", "json"):
-            ui.show_warning("Использование: /export [md|json] [path]")
+        if fmt not in ("md", "json", "html"):
+            ui.show_warning("Использование: /export [md|json|html] [path]")
             return True
         cur_rec = session_ref.get("record") if session_ref else None
         rec_copy = SessionRecord(
@@ -873,6 +907,8 @@ def handle_slash_command(
             title=cur_rec.title if cur_rec is not None else "Сессия",
             created_at=cur_rec.created_at if cur_rec is not None else "",
             updated_at=cur_rec.updated_at if cur_rec is not None else "",
+            workspace_path=str(root),
+            workspace_name=root.name,
         )
         state_to_session(rec_copy, state, router, cfg)
         default_name = f"vazir_session_{rec_copy.id}.{fmt}"
@@ -888,6 +924,7 @@ def handle_slash_command(
                 "title": rec_copy.title,
                 "created_at": rec_copy.created_at,
                 "updated_at": rec_copy.updated_at,
+                "workspace_path": rec_copy.workspace_path,
                 "active_model": rec_copy.active_model,
                 "selection_mode": rec_copy.selection_mode,
                 "total_steps": rec_copy.total_steps,
@@ -901,6 +938,8 @@ def handle_slash_command(
                 "messages": rec_copy.messages,
             }
             out_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        elif fmt == "html":
+            out_path.write_text(session_to_html(rec_copy), encoding="utf-8")
         else:
             out_path.write_text(session_to_markdown(rec_copy), encoding="utf-8")
         ui.show_info(f"Сессия экспортирована: {out_path.relative_to(root).as_posix()}")
@@ -960,7 +999,84 @@ def handle_slash_command(
                     [("ID", "bold cyan"), ("Статус", "green"), ("PID", "dim"), ("Время", "dim"), ("Команда", "")],
                     rows,
                 )
+    elif cmd == "/split":
+        from vazir.backlog import split_task_to_tickets
+
+        if not arg:
+            ui.show_warning("Использование: /split <описание большой задачи или путь к файлу>")
+            return True
+        raw_spec = arg
+        cand_p = resolve_inside(root, arg)
+        if cand_p is not None and cand_p.is_file():
+            try:
+                raw_spec = cand_p.read_text(encoding="utf-8-sig")
+            except OSError:
+                pass
+        ok_sp, _, msg_sp = split_task_to_tickets(root, router, ui, raw_spec)
+        if not ok_sp:
+            ui.show_warning(msg_sp)
+    elif cmd == "/remote":
+        from vazir.core.security import redact_secrets
+        from vazir.tools.net import load_ssh_profiles, save_ssh_profile, ssh_exec
+
+        parts = arg.split(maxsplit=3) if arg else []
+        sub = parts[0].lower() if parts else "list"
+        if sub in ("list", "ls") and len(parts) <= 1:
+            profs = load_ssh_profiles(root)
+            if not profs:
+                ui.show_info("SSH-профили не настроены (.vazir/hosts.json). Добавить: /remote add <name> <user@host> [port]")
+            else:
+                rows = [
+                    [
+                        p["name"],
+                        f"{p['user']}@{p['host']}" if p.get("user") else p["host"],
+                        str(p["port"]),
+                        p.get("source", ""),
+                        p.get("description", ""),
+                    ]
+                    for _, p in sorted(profs.items())
+                ]
+                render_table(
+                    ui,
+                    "SSH-профили (.vazir/hosts.json)",
+                    [("Имя", "bold cyan"), ("Адрес", ""), ("Порт", "dim"), ("Источник", "dim"), ("Описание", "")],
+                    rows,
+                )
+        elif sub == "add":
+            if len(parts) < 3:
+                ui.show_warning("Использование: /remote add <name> <user@host> [port]")
+                return True
+            port_num = 22
+            if len(parts) >= 4 and parts[3].isdigit():
+                port_num = int(parts[3])
+            ok_sv, msg_sv, _ = save_ssh_profile(root, parts[1], parts[2], port=port_num)
+            (ui.show_info if ok_sv else ui.show_warning)(msg_sv)
+        else:
+            if sub == "run":
+                if len(parts) < 3:
+                    ui.show_warning("Использование: /remote run <name> <command>")
+                    return True
+                host_name = parts[1]
+                cmd_txt = " ".join(parts[2:])
+            else:
+                if len(parts) < 2:
+                    ui.show_warning("Использование: /remote <name> <command>")
+                    return True
+                host_name = parts[0]
+                _, _, cmd_txt = arg.partition(" ")
+            ok_ssh, out_ssh = ssh_exec(
+                host_name,
+                cmd_txt.strip(),
+                root,
+                denied_patterns=cfg.project.denied_command_patterns,
+                auto_confirm=auto_confirm,
+                confirm_fn=ui.confirm_command,
+                access_level=loop.access_level,
+            )
+            out_clean = redact_secrets(out_ssh, root=root)
+            (ui.show_info if ok_ssh else ui.show_error)(out_clean)
     elif cmd == "/untaint":
+# --- remote handler ---
         if state is None:
             ui.show_warning("Нет активной сессии.")
             return True
@@ -981,8 +1097,24 @@ def handle_slash_command(
             port = int(arg)
         from vazir.web import start_web_server
 
+        sess_mgr_web = SessionManager(root)
+        open_sid = ""
+        if state is not None and any(m.role == "user" for m in state.messages):
+            rec_cur = session_ref.get("record") if session_ref else None
+            if rec_cur is None:
+                rec_cur = sess_mgr_web.create_session(
+                    selection_mode=router.selection_mode,
+                    active_model=router.active_model,
+                    prompt_mode=state.prompt_mode or cfg.prompts.active_prompt,
+                )
+                if session_ref is not None:
+                    session_ref["record"] = rec_cur
+            state_to_session(rec_cur, state, router, cfg)
+            sess_mgr_web.save(rec_cur)
+            open_sid = rec_cur.id
+
         try:
-            _, url, _ = start_web_server(
+            server, url, _ = start_web_server(
                 root,
                 cfg,
                 router,
@@ -991,11 +1123,45 @@ def handle_slash_command(
                 state,
                 host="127.0.0.1",
                 port=port,
-                open_browser=True,
+                open_browser=False,
                 session_ref=session_ref,
                 daemon=True,
             )
-            ui.show_info(f"Локальный Web UI запущен: {url}")
+            if open_sid:
+                url = f"{url}&session={open_sid}"
+            import webbrowser
+            webbrowser.open(url)
+            ui.show_info(f"Локальный Web UI запущен с текущей сессией: {url}")
+            if sys.stdin.isatty():
+                try:
+                    choice = ui.prompt_input(
+                        "Enter — синхронизировать и вернуться в CLI | b — оставить Web UI в фоне: "
+                    ).strip().lower()
+                except (EOFError, KeyboardInterrupt):
+                    choice = ""
+                if choice != "b":
+                    server.shutdown()
+                    server.server_close()
+                    if session_ref is not None and session_ref.get("record") is not None and state is not None:
+                        reloaded = sess_mgr_web.load(session_ref["record"].id)
+                        if reloaded is not None:
+                            loaded_st = session_to_state(reloaded, loop._build_system_prompt())
+                            state.messages = loaded_st.messages
+                            state.modified_files = loaded_st.modified_files
+                            state.undo_stack = loaded_st.undo_stack
+                            state.undo_files = loaded_st.undo_files
+                            state.total_cost_usd = loaded_st.total_cost_usd
+                            state.total_input_tokens = loaded_st.total_input_tokens
+                            state.total_output_tokens = loaded_st.total_output_tokens
+                            state.total_cached_tokens = loaded_st.total_cached_tokens
+                            state.total_thinking_tokens = loaded_st.total_thinking_tokens
+                            state.cost_by_model = dict(loaded_st.cost_by_model)
+                            state.total_steps = loaded_st.total_steps
+                            state.plan_items = loaded_st.plan_items
+                            state.plan_mode = loaded_st.plan_mode
+                            loop.plan_mode = loaded_st.plan_mode
+                            session_ref["record"] = reloaded
+                            ui.show_info(f"Сессия {reloaded.id} синхронизирована обратно в CLI ({len(state.messages)} сообщ.).")
         except OSError as exc:
             ui.show_error(f"Не удалось запустить Web UI на порту {port}: {exc}")
     elif cmd == "/cost":

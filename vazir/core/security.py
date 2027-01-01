@@ -106,6 +106,23 @@ def redact_secrets(text: str, *, root: Optional[Path] = None) -> str:
                             out = out.replace(val, "[REDACTED_ENV]")
             except OSError:
                 pass
+    cred_file = user_config_dir() / "credentials.json"
+    if cred_file.is_file():
+        try:
+            if cred_file.stat().st_size <= 65_536:
+                raw_creds = json.loads(cred_file.read_text(encoding="utf-8-sig"))
+                if isinstance(raw_creds, dict):
+                    for k, v in raw_creds.items():
+                        sv = str(v).strip()
+                        if (
+                            not str(k).endswith(("_URL", "_HOST"))
+                            and len(sv) >= 8
+                            and not sv.startswith(("http://", "https://"))
+                            and sv in out
+                        ):
+                            out = out.replace(sv, "[REDACTED]")
+        except (OSError, ValueError):
+            pass
     return out
 
 

@@ -585,7 +585,12 @@ def _model_to_dict(m: ModelConfig) -> Dict[str, Any]:
     return data
 
 
-def save_models_config(cfg: VazirConfig, target_dir: Optional[Path] = None) -> Path:
+def save_models_config(
+    cfg: VazirConfig,
+    target_dir: Optional[Path] = None,
+    *,
+    include_discovered: bool = False,
+) -> Path:
     base = target_dir or user_config_dir()
     path = base / "models.json"
     payload = {
@@ -597,7 +602,7 @@ def save_models_config(cfg: VazirConfig, target_dir: Optional[Path] = None) -> P
         "models": [
             _model_to_dict(m)
             for m in cfg.models
-            if not m.discovered or m.name == cfg.active_model
+            if include_discovered or not m.discovered or m.name == cfg.active_model
         ],
     }
     _atomic_write_text(path, json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
@@ -1142,6 +1147,23 @@ def _validate_active_model(cfg: VazirConfig) -> None:
             cfg.selection_mode = "auto"
 
 
+def _load_user_credentials_to_env() -> None:
+    cred_path = user_config_dir() / "credentials.json"
+    if not cred_path.is_file():
+        return
+    try:
+        raw = json.loads(cred_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return
+    if not isinstance(raw, dict):
+        return
+    for k, v in raw.items():
+        sk = str(k).strip()
+        sv = str(v).strip()
+        if sk and sv and not os.environ.get(sk):
+            os.environ[sk] = sv
+
+
 def load_config(
     root: Path,
     explicit_path: Optional[Path] = None,
@@ -1153,6 +1175,7 @@ def load_config(
     cfg = VazirConfig()
 
     if include_user_config:
+        _load_user_credentials_to_env()
         if ensure_user_files:
             ensure_user_configs()
         _load_split_dir(cfg, user_config_dir(), trusted=True, target_map=cfg.config_files)

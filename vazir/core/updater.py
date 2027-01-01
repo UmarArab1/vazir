@@ -7,6 +7,7 @@ import json
 import os
 import platform
 import shutil
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -195,3 +196,102 @@ def perform_self_update() -> Tuple[bool, str]:
                 shutil.copy2(item, dst)
 
     return True, f"vazir обновлён до версии {latest}! Перезапустите команду."
+
+
+def _remove_windows_user_path(target_dir: Path) -> bool:
+    if os.name != "nt":
+        return False
+    norm = str(target_dir.resolve()).rstrip("\\/").lower()
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment", 0, winreg.KEY_READ | winreg.KEY_WRITE) as key:
+            try:
+                raw_val, reg_type = winreg.QueryValueEx(key, "Path")
+            except FileNotFoundError:
+                return False
+            parts = [p for p in str(raw_val).split(";") if p.strip()]
+            filtered = [p for p in parts if p.strip().rstrip("\\/").lower() != norm]
+            if len(filtered) == len(parts):
+                return False
+            winreg.SetValueEx(key, "Path", 0, reg_type, ";".join(filtered))
+            return True
+    except OSError:
+        return False
+
+
+def perform_uninstall(
+    *,
+    purge_config: bool = False,
+    yes: bool = False,
+    confirm_fn: Optional[Any] = None,
+) -> Tuple[bool, str]:
+    """Удаляет установленный Vazir CLI (standalone-бинарник или pip-пакет) и опционально конфиги."""
+    frozen = bool(getattr(sys, "frozen", False))
+    cfg_dir = user_config_dir()
+    data_dir = Path.home() / ".vazir"
+    win_dir = Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "vazir" if os.name == "nt" else None
+    posix_dir = Path(os.environ.get("VAZIR_INSTALL_DIR") or (Path.home() / ".local" / "share" / "vazir"))
+    posix_bin = Path(os.environ.get("VAZIR_BIN_DIR") or (Path.home() / ".local" / "bin")) / "vazir"
+
+    summary_parts = []
+    if frozen:
+        install_dir = Path(sys.executable).resolve().parent
+        summary_parts.append(f"бинарник в {install_dir}")
+    elif os.name != "nt" and (posix_dir.exists() or posix_bin.is_symlink() or posix_bin.exists()):
+        summary_parts.append(f"установка в {posix_dir}")
+    elif win_dir is not None and win_dir.is_dir():
+        summary_parts.append(f"установка в {win_dir}")
+    else:
+        summary_parts.append(f"Python-пакет vazir ({sys.executable})")
+    if purge_config:
+        summary_parts.append(f"конфиги ({cfg_dir}, {data_dir})")
+
+    if not yes and confirm_fn is not None:
+        if not confirm_fn(f"Удалить {', '.join(summary_parts)}?"):
+            return False, "Удаление отменено пользователем."
+
+    notes = []
+    if purge_config:
+        for d in (cfg_dir, data_dir):
+            if d.exists():
+                shutil.rmtree(d, ignore_errors=True)
+                notes.append(f"Удалена папка настроек: {d}")
+
+    if frozen:
+        install_dir = Path(sys.executable).resolve().parent
+        if os.name == "nt":
+            _remove_windows_user_path(install_dir)
+            cmd_str = f'ping -n 2 127.0.0.1 >nul & rmdir /s /q "{install_dir}"'
+            creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            subprocess.Popen(["cmd", "/c", cmd_str], creationflags=creation_flags)
+            notes.append(f"Запланировано удаление {install_dir} и очистка User PATH.")
+        else:
+            if posix_bin.is_symlink() or posix_bin.is_file():
+                posix_bin.unlink(missing_ok=True)
+                notes.append(f"Удалена ссылка: {posix_bin}")
+            shutil.rmtree(install_dir, ignore_errors=True)
+            notes.append(f"Удалена директория: {install_dir}")
+        return True, "\n".join(notes) or "Vazir CLI удалён."
+
+    if os.name != "nt" and (posix_dir.exists() or posix_bin.is_symlink() or posix_bin.exists()):
+        if posix_bin.is_symlink() or posix_bin.is_file():
+            posix_bin.unlink(missing_ok=True)
+            notes.append(f"Удалена ссылка: {posix_bin}")
+        if posix_dir.exists():
+            shutil.rmtree(posix_dir, ignore_errors=True)
+            notes.append(f"Удалена директория: {posix_dir}")
+
+    res = subprocess.run(
+        [sys.executable, "-m", "pip", "uninstall", "-y", "vazir"],
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if res.returncode == 0:
+        notes.append("Пакет vazir удалён из текущего Python-окружения.")
+        return True, "\n".join(notes)
+    err_txt = (res.stderr or res.stdout or "").strip()
+    if notes:
+        return True, "\n".join(notes)
+    return False, f"Не удалось выполнить pip uninstall: {err_txt or 'неизвестная ошибка'}"

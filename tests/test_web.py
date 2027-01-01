@@ -75,6 +75,8 @@ def test_web_server_auth_static_and_api(tmp_path: Path, monkeypatch):
             ("/settings.html", "settings-nav"),
             ("/tickets.html", "backlog-logs"),
             ("/tickets.js", "/api/tickets"),
+            ("/search.html", "global-search-input"),
+            ("/search.js", "/api/sessions/search"),
             ("/manifest.webmanifest", "vazir Web UI"),
             ("/vazir_logo/icons.svg", "icon-settings"),
             ("/vazir_logo/animations/animations.css", "vazirFadeSlideUp"),
@@ -217,6 +219,104 @@ def test_web_server_auth_static_and_api(tmp_path: Path, monkeypatch):
         with urllib.request.urlopen(req_patch, timeout=5) as resp_patch:
             assert resp_patch.status == 200
             assert json.loads(resp_patch.read().decode("utf-8"))["session"]["title"] == "Renamed Web Session"
+
+        # 8. Setup API (API-ключи, онбординг) и обновление моделей от провайдеров
+        monkeypatch.setenv("VAZIR_CONFIG_DIR", str(tmp_path / "web_cfg"))
+        monkeypatch.setattr("vazir.core.setup_wizard.discover_ollama_models", lambda *a, **kw: ["llama3.2:3b"])
+        monkeypatch.setattr("vazir.core.setup_wizard.discover_cloud_models", lambda prov, key, **kw: ["gpt-4.1-test"] if prov == "openai" else [])
+
+        st_su_g, body_su_g = _http_get(f"{base}/api/setup", headers=hdr)
+        assert st_su_g == 200 and json.loads(body_su_g)["ok"] is True
+
+        st_su_p, data_su_p = _http_post(
+            f"{base}/api/setup",
+            {
+                "keys": {"OPENAI_API_KEY": "sk-test-web-1234567890abcdef"},
+                "selection_mode": "smart",
+                "access_level": "workspace",
+                "confirm_edits": True,
+                "refresh_models": True,
+            },
+            headers=hdr,
+        )
+        assert st_su_p == 200 and data_su_p["setup_needed"] is False
+        assert data_su_p["status"]["selection_mode"] == "smart"
+        assert any(m["model"] == "gpt-4.1-test" for m in data_su_p["models"])
+
+        st_ref, data_ref = _http_post(f"{base}/api/models/refresh", {"persist": True}, headers=hdr)
+        assert st_ref == 200 and data_ref["ok"] is True
+        assert any(m["model"] == "llama3.2:3b" for m in data_ref["models"])
+
+        # 9. Глобальный поиск сессий, полный путь и переключение воркспейса
+        ws2 = tmp_path / "second_ws"
+        ws2.mkdir()
+        (ws2 / "mod2.py").write_text("VAL = 42\n", encoding="utf-8")
+
+        st_srch, data_srch = _http_get(f"{base}/api/sessions/search?q=Renamed", headers=hdr)
+        assert st_srch == 200
+        parsed_srch = json.loads(data_srch)
+        assert parsed_srch["total"] >= 1 and any(x["title"] == "Renamed Web Session" for x in parsed_srch["results"])
+
+        st_brw, data_brw = _http_get(f"{base}/api/workspace/browse?path={tmp_path}", headers=hdr)
+        assert st_brw == 200 and any(d["name"] == "second_ws" for d in json.loads(data_brw)["dirs"])
+
+        st_sw, data_sw = _http_post(f"{base}/api/workspace/switch", {"path": str(ws2)}, headers=hdr)
+        assert st_sw == 200 and data_sw["status"]["workspace_path"] == str(ws2.resolve())
+
+        # 10. Персистенция событий субагентов (.events.jsonl), active_subagents и /api/resume
+        rec_ev = app.persist_session()
+        tc_ev = ToolCall(id="sub_ev_1", name="run_subagent", arguments={"role": "coder", "task": "Add feature"})
+        app.state.messages.append(LLMMessage(role="assistant", content="", tool_calls=[tc_ev]))
+        app._on_loop_event("tool_call", "Субагент [coder]: Add feature")
+        app._on_loop_event("subagent", "[coder] старт: Add feature")
+        assert len(app.snapshot_status()["active_subagents"]) == 1
+        app._on_loop_event("subagent", "[coder] Прочитано: mod2.py")
+        app._on_loop_event("subagent", "[coder] завершён (шагов=2, $0.0010)")
+        assert app.snapshot_status()["active_subagents"] == []
+        app.state.messages.append(LLMMessage(role="tool", tool_call_id="sub_ev_1", name="run_subagent", content="ok"))
+        st_msgs_ev, body_msgs_ev = _http_get(f"{base}/api/messages", headers=hdr)
+        assert st_msgs_ev == 200
+        ev_msgs = json.loads(body_msgs_ev)["messages"]
+        sub_tc = next(tc for m in ev_msgs for tc in (m.get("tool_calls") or []) if tc["id"] == "sub_ev_1")
+        assert "Субагент [coder]: Add feature" in sub_tc["label"]
+        assert any("Прочитано: mod2.py" in ln for ln in sub_tc["sub_logs"])
+
+        # 11. Экспорт в интерактивный HTML и встроенная веб-консоль
+        st_html, body_html = _http_get(f"{base}/api/sessions/current/export?format=html", headers=hdr)
+        assert st_html == 200
+        html_payload = json.loads(body_html)
+        assert html_payload["format"] == "html" and "<!doctype html>" in html_payload["content"].lower()
+
+        st_ch, data_ch = _http_post(f"{base}/api/console/run", {"command": "/help"}, headers=hdr)
+        assert st_ch == 200 and data_ch["sync"] is True and "/cost" in data_ch["output"]
+
+        st_cd, _ = _http_post(f"{base}/api/console/run", {"command": "rm -rf /"}, headers=hdr)
+        assert st_cd == 403
+
+        # Системная интерактивная shell-консоль (start -> input -> scrollback -> clear -> stop)
+        st_cst, body_cst = _http_get(f"{base}/api/console/status", headers=hdr)
+        assert st_cst == 200 and len(json.loads(body_cst)["shells"]) >= 1
+
+        st_cs_start, data_cs_start = _http_post(f"{base}/api/console/start", {}, headers=hdr)
+        assert st_cs_start == 200 and data_cs_start["running"] is True
+
+        st_ci, _ = _http_post(f"{base}/api/console/input", {"data": "echo VAZIR_SYS_TERM_OK", "append_newline": True}, headers=hdr)
+        assert st_ci == 200
+        import time as _term_t
+        saw_marker = False
+        for _ in range(30):
+            _, b_chk = _http_get(f"{base}/api/console/status", headers=hdr)
+            if "VAZIR_SYS_TERM_OK" in json.loads(b_chk).get("scrollback", ""):
+                saw_marker = True
+                break
+            _term_t.sleep(0.1)
+        assert saw_marker
+
+        st_cc, _ = _http_post(f"{base}/api/console/clear", {}, headers=hdr)
+        assert st_cc == 200
+
+        st_cs, data_cs = _http_post(f"{base}/api/console/stop", {}, headers=hdr)
+        assert st_cs == 200 and data_cs["ok"] is True
 
         app._busy = True
         st_busy, _ = _http_post(f"{base}/api/sessions/new", {}, headers=hdr)
