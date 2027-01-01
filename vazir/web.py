@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import hashlib
 import json
 import queue
 import re
@@ -16,7 +17,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from vazir.agent.loop import AgentLoop, AgentState
-from vazir.agent.router import LLMMessage, ModelRouter, RouterError, TaskCancelled
+from vazir.agent.router import LLMMessage, ModelRouter, RouterError, TaskCancelled, ToolCall
 from vazir.context.mapper import estimate_tokens
 from vazir.core.config import VazirConfig, _atomic_write_text
 from vazir.core.sessions import (
@@ -63,6 +64,12 @@ def get_web_static_dir() -> Path:
     return Path(__file__).resolve().parent / "web_static"
 
 
+def _diff_key(call: ToolCall) -> str:
+    # id вызова у некоторых провайдеров повторяется, поэтому добавляем отпечаток аргументов
+    args = json.dumps(call.arguments, sort_keys=True, ensure_ascii=False, default=str)
+    return f"diff:{call.id}:{hashlib.sha1(args.encode('utf-8', 'replace')).hexdigest()[:12]}"
+
+
 def _serialize_session_summary(rec: SessionRecord) -> Dict[str, Any]:
     return {
         "id": rec.id,
@@ -102,7 +109,7 @@ def _serialize_messages_for_ui(
             "name": m.name or "",
             "tool_call_id": m.tool_call_id or "",
             "tool_calls": [
-                {"id": tc.id, "name": tc.name, "arguments": tc.arguments}
+                {"id": tc.id, "name": tc.name, "arguments": tc.arguments, "diff": previews.get(_diff_key(tc), "")}
                 for tc in (m.tool_calls or [])
             ],
             "has_images": bool(m.images or imgs_out),
@@ -218,6 +225,26 @@ class WebAppState:
         except OSError:
             pass
 
+    def save_diff(self, diff_text: str) -> None:
+        """Сохраняет diff выполняющегося сейчас вызова рядом с сессией."""
+        messages = self.state.messages
+        for idx in range(len(messages) - 1, -1, -1):
+            calls = messages[idx].tool_calls
+            if not calls:
+                continue
+            answered = {m.tool_call_id for m in messages[idx + 1:]}
+            call = next((tc for tc in calls if tc.id not in answered), None)
+            if call is None:
+                return
+            rec = self.session_ref.get("record") or self.persist_session()
+            store: Dict[str, Any] = self.load_image_previews(rec.id)
+            store[_diff_key(call)] = diff_text[:200_000]
+            try:
+                _atomic_write_text(self._preview_path(rec.id), json.dumps(store, ensure_ascii=False))
+            except OSError:
+                pass
+            return
+
     def delete_image_previews(self, session_id: str) -> None:
         p = self._preview_path(session_id)
         if p.is_file():
@@ -298,6 +325,7 @@ class WebAppState:
                     break
             if file_path and file_path != "/dev/null":
                 self._file_ops[file_path] = "modified"
+            self.save_diff(message)
             self.broadcast("diff", {"diff": message, "path": file_path})
         elif kind == "plan":
             self.broadcast("plan", {"message": message, "items": list(self.state.plan_items)})

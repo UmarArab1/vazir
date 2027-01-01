@@ -29,7 +29,12 @@
     };
 
     es.addEventListener("state", (ev) => {
-      A.renderStatus(JSON.parse(ev.data));
+      const st = JSON.parse(ev.data);
+      A.renderStatus(st);
+      if (!st.busy) {
+        state.idleCost = st.total_cost_usd;
+        if (!state.holdQueue) A.flushNextQueued();
+      }
     });
     es.addEventListener("thinking_start", (ev) => {
       const data = JSON.parse(ev.data || "{}");
@@ -57,8 +62,15 @@
       }
       state.streamBuf += data.text || "";
       state.streamEl.dataset.rawContent = state.streamBuf;
-      state.streamEl.querySelector(".msg-body").innerHTML = R.renderMarkdown(state.streamBuf);
-      A.scrollFeedBottom(false);
+      const card = state.streamEl;
+      if (!card.dataset.pending) {
+        card.dataset.pending = "1";
+        requestAnimationFrame(() => {
+          delete card.dataset.pending;
+          card.querySelector(".msg-body").innerHTML = R.renderMarkdown(card.dataset.rawContent);
+          A.scrollFeedBottom(false);
+        });
+      }
     });
     es.addEventListener("stream_end", () => {
       if (state.streamEl) {
@@ -135,6 +147,10 @@
       } else if (elapsed >= 15) {
         A.notifyBackground("vazir: задача завершена", data.answer || "Ответ готов");
       }
+      if (state.lastAssistantEl && elapsed && data.status) {
+        const cost = Math.max(0, data.status.total_cost_usd - (state.idleCost || 0));
+        state.lastAssistantEl.insertAdjacentHTML("beforeend", `<div class="session-meta">${elapsed.toFixed(0)} с · $${cost.toFixed(4)}</div>`);
+      }
       state.turnUserEl = null;
       state.lastAssistantEl = null;
       state.toolGroupEl = null;
@@ -144,7 +160,7 @@
       A.loadCheckpoints();
       A.loadRepoFiles();
       A.setTabStatus("ready");
-      if (!data.cancelled) A.flushNextQueued();
+      state.holdQueue = Boolean(data.cancelled);
     });
   }
 

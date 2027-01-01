@@ -62,15 +62,46 @@
       box.querySelectorAll("[data-del-ticket]").forEach((btn) => {
         btn.addEventListener("click", async () => {
           const name = btn.getAttribute("data-del-ticket");
+if (!window.confirm(`Удалить тикет ${name}?`)) return;
           try {
             const res = await C.api(`/api/tickets/${encodeURIComponent(name)}`, { method: "DELETE" });
             renderTickets(res);
             C.toast(`Удалён тикет: ${name}`, "ok");
-          } catch (err) {
-            C.toast(err.message, "err");
-          }
-        });
-      });
+                  } catch (err) {
+                    C.toast(err.message, "err");
+                  }
+                });
+              });
+              box.querySelectorAll(".ticket-card").forEach((card) => {
+                const editBox = card.querySelector(".ticket-edit-box");
+                const preview = card.querySelector(".ticket-preview");
+                const area = card.querySelector("[data-edit-area]");
+                const toggle = (editing) => {
+                  editBox.classList.toggle("hidden", !editing);
+                  preview.classList.toggle("hidden", editing);
+                };
+                card.querySelector("[data-edit-ticket]").addEventListener("click", () => {
+                  toggle(true);
+                  area.focus();
+                });
+                card.querySelector("[data-cancel-edit]").addEventListener("click", () => {
+                  area.value = area.defaultValue;
+                  toggle(false);
+                });
+                card.querySelector("[data-save-edit]").addEventListener("click", async () => {
+                  const name = area.getAttribute("data-edit-area");
+                  try {
+                    const res = await C.api(`/api/tickets/${encodeURIComponent(name)}`, {
+                      method: "PATCH",
+                      body: { content: area.value },
+                    });
+                    renderTickets(res);
+                    C.toast(`Сохранён тикет: ${name}`, "ok");
+                  } catch (err) {
+                    C.toast(err.message, "err");
+                  }
+                });
+              });
     }
     renderLogs(data.logs || []);
   }

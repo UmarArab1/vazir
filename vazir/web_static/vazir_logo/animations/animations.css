@@ -49,7 +49,7 @@ details[open] > summary .chevron-icon,
 }
 
 .copy-btn.copied {
-  color: #61D6D6;
+  color: var(--accent, #61D6D6);
   animation: vazirCopyPop 240ms ease;
 }
 

@@ -8,6 +8,26 @@
   <div class="attachments-bar hidden" id="attachments-bar"></div>
   <div class="composer">
     <textarea id="chat-input" rows="2" placeholder="Опишите задачу... (@файл, /команда, Ctrl+V — скриншот)"></textarea>
+    <div class="composer-options">
+      <label class="opt" title="Модель">
+        <svg class="ui-svg" width="14" height="14" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-cpu"/></svg>
+        <select id="model-select" class="select"><option value="auto">auto (каскад)</option></select>
+      </label>
+      <label class="opt" title="Глубина мышления">
+        <svg class="ui-svg" width="14" height="14" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-brain"/></svg>
+        <select id="think-select" class="select">
+          <option value="auto">auto</option>
+          <option value="off">off</option>
+          <option value="low">low</option>
+          <option value="medium">medium</option>
+          <option value="high">high</option>
+        </select>
+      </label>
+      <button class="btn btn-ghost btn-sm" id="btn-plan-toggle" type="button" title="Режим планирования (read-only)">
+        <svg class="ui-svg" width="14" height="14" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-list-todo"/></svg>
+        <span id="plan-label">План</span>
+      </button>
+    </div>
     <div class="composer-footer">
       <div class="composer-left-tools">
         <label class="btn btn-ghost btn-sm" for="file-picker" title="Прикрепить изображение">
@@ -21,6 +41,7 @@
         </button>
       </div>
       <div class="composer-actions">
+        <span class="ctx-ring" id="ctx-ring" title="Заполнение контекста">0%</span>
         <button class="btn btn-ghost btn-sm hidden" id="btn-retry" title="Повторить последний запрос (/retry)">
           <svg class="ui-svg" width="14" height="14" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-retry"/></svg>
           <span>Повторить</span>

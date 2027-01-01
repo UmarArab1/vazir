@@ -100,6 +100,13 @@ _LOOP_WINDOW_SIZE = 8
 
 SYSTEM_PROMPT = DEFAULT_CLI_SYSTEM_PROMPT
 
+_NOTE_PREFIX = "Записать в .ai/NOTES.md:"
+_NOTE_HINT = (
+    "When you learn a durable project fact (convention, architecture decision, gotcha), "
+    "propose it with add_note before the final answer. The user approves every note; "
+    "do not repeat a rejected one."
+)
+
 
 @dataclass
 class ToolResult:
@@ -461,6 +468,7 @@ class AgentLoop:
             notes = notes_block(self.root).strip()
             if notes:
                 parts.append(notes)
+            parts.append(_NOTE_HINT)
         if self.access_level != "repo":
             parts.append(f"[ACCESS LEVEL: {self.access_level}]")
         if self._is_plan_mode(state):
@@ -1263,7 +1271,14 @@ class AgentLoop:
                 ignore_files=self.config.project.ignore_files,
             )
         elif name == "add_note":
-            ok, out = add_note(self.root, str(args.get("text", "")))
+            note = " ".join(str(args.get("text", "")).split())
+            if not note:
+                ok, out = False, "Пустая заметка."
+            # auto_confirm намеренно не учитывается: заметка попадает во все следующие системные промпты
+            elif self.confirm_fn is None or not self.confirm_fn(f"{_NOTE_PREFIX} {note}"):
+                ok, out = False, "Пользователь не подтвердил заметку, она не записана."
+            else:
+                ok, out = add_note(self.root, note)
         elif name == "load_skill":
             req = str(args.get("name", "")).strip()
             skill = self.extensions.skills.get(req)

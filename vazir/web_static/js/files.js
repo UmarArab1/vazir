@@ -236,7 +236,7 @@
     const badgePlan = el("badge-plan");
     badgePlan.innerHTML = `${C.icon("list-todo", "", 11)}<span>PLAN</span>`;
     badgePlan.classList.toggle("hidden", !planMode);
-    el("btn-plan-toggle").textContent = planMode ? "PLAN: ON" : "PLAN: OFF";
+    el("plan-label").textContent = planMode ? "План: вкл" : "План";
     el("btn-plan-toggle").classList.toggle("btn-active", planMode);
 
     const confirmEdits = Boolean(st.confirm_edits);
@@ -278,6 +278,7 @@
     el("cost-label").textContent = `$${Number(st.total_cost_usd || 0).toFixed(4)}`;
     const prog = el("ctx-progress");
     prog.style.width = `${pct}%`;
+    el("ctx-ring").textContent = `${pct}%`;
     prog.className = `progress-fill ${pct >= 90 ? "crit" : pct >= 75 ? "warn" : ""}`;
 
     const steps = Number(st.total_steps || 0);
@@ -355,6 +356,7 @@
           `</div>`
       )
       .join("");
+    if (A.decorateSessions) A.decorateSessions(box, list);
     box.querySelectorAll("[data-sid]").forEach((row) => {
       const sid = row.getAttribute("data-sid");
       const sObj = list.find((x) => x.id === sid);
@@ -382,7 +384,12 @@
       btn.addEventListener("click", async (ev) => {
         ev.stopPropagation();
         const sid = btn.getAttribute("data-del-sid");
-        await C.api(`/api/sessions/${encodeURIComponent(sid)}`, { method: "DELETE" });
+if (!window.confirm("Удалить сессию? Отменить это нельзя.")) return;
+        try {
+          await C.api(`/api/sessions/${encodeURIComponent(sid)}`, { method: "DELETE" });
+        } catch (err) {
+          C.toast(err.message, "err");
+        }
         loadSessions();
       });
     });

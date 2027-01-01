@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, Dict, Tuple
 from vazir.agent.loop import AgentState
 from vazir.agent.router import LLMMessage
 from vazir.cli_commands import session_to_markdown
-from vazir.core.config import PROMPT_MODES, THINKING_LEVELS
+from vazir.core.config import PROMPT_MODES, THINKING_LEVELS, _atomic_write_text
 from vazir.core.sessions import SessionRecord, session_to_state, state_to_session
 
 if TYPE_CHECKING:
@@ -175,6 +175,10 @@ def fork_session(app: "WebAppState", data: Dict[str, Any]) -> Tuple[int, Dict[st
     state_to_session(new_rec, fork_state, app.router, app.cfg)
     new_rec.title = fork_title
     app.session_mgr.save(new_rec)
+    current = app.session_ref.get("record")
+    previews = app.load_image_previews(src_sid or (current.id if current is not None else ""))
+    if previews:
+        _atomic_write_text(app._preview_path(new_rec.id), json.dumps(previews, ensure_ascii=False))
     app.state = fork_state
     app.session_ref["record"] = new_rec
     app._file_ops.clear()
@@ -182,7 +186,7 @@ def fork_session(app: "WebAppState", data: Dict[str, Any]) -> Tuple[int, Dict[st
     return HTTPStatus.OK, {
         "ok": True,
         "session": _serialize_session_summary(new_rec),
-        "messages": _serialize_messages_for_ui(app.state),
+        "messages": _serialize_messages_for_ui(app.state, app.load_image_previews(new_rec.id)),
         "status": app.snapshot_status(),
     }
 
@@ -210,6 +214,9 @@ def rename_session(app: "WebAppState", sid: str, data: Dict[str, Any]) -> Tuple[
 
 
 def delete_session(app: "WebAppState", sid: str) -> Tuple[int, Dict[str, Any]]:
+    current = app.session_ref.get("record")
+    if app._busy and current is not None and current.id == sid:
+        return HTTPStatus.CONFLICT, {"ok": False, "error": "Агент работает в этой сессии. Сначала остановите его."}
     ok = app.session_mgr.delete(sid)
     app.delete_image_previews(sid)
     if ok and app.session_ref.get("record") is not None and app.session_ref["record"].id == sid:

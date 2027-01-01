@@ -46,6 +46,17 @@
       });
       actions.appendChild(copyBtn);
     }
+    if (role === "user" && rawContent) {
+      const editBtn = document.createElement("button");
+      editBtn.className = "msg-action-btn";
+      editBtn.innerHTML = `${C.icon("edit-pencil", "", 12)}<span>Изменить</span>`;
+      editBtn.addEventListener("click", () => {
+        el("chat-input").value = rawContent;
+        A.autoResizeInput();
+        el("chat-input").focus();
+      });
+      actions.appendChild(editBtn);
+    }
     if (typeof index === "number" && (role === "user" || role === "assistant")) {
       const forkBtn = document.createElement("button");
       forkBtn.className = "msg-action-btn";
@@ -78,6 +89,10 @@
       thumbsHtml +
       `<div class="msg-body">${bodyHtml}</div>`;
     card.dataset.rawContent = content || "";
+    if (role === "user" && (content || "").length > 700) {
+      card.classList.add("collapsed");
+      card.insertAdjacentHTML("beforeend", `<button class="msg-action-btn" data-expand>Показать полностью</button>`);
+    }
     attachMessageActions(card, role, content, index);
     feed.appendChild(card);
     if (role === "user") updatePromptOutline();
@@ -261,6 +276,7 @@
     const tpl = el("tpl-welcome-logo");
     if (wrap && tpl && tpl.content) wrap.appendChild(tpl.content.cloneNode(true));
     else if (wrap) wrap.innerHTML = `<img class="welcome-anim-logo" src="vazir_logo/animations/vazir_cli_logo_animated_transparent.svg" alt="vazir" />`;
+    if (A.renderRecent) A.renderRecent();
     feed.querySelectorAll(".starter-card").forEach((btn) => {
       btn.addEventListener("click", () => {
         el("chat-input").value = btn.getAttribute("data-prompt") || "";
@@ -307,6 +323,7 @@
             const argsStr = tc.arguments ? JSON.stringify(tc.arguments) : "";
             const shortArgs = argsStr.length > 90 ? argsStr.slice(0, 87) + "..." : argsStr;
             appendToolRow(`${tc.name}(${shortArgs})`, ok ? "ok" : "fail", rawOut.slice(0, 1200));
+            if (tc.diff) appendDiffCard((tc.arguments && tc.arguments.path) || "", tc.diff);
             rendered += 1;
           }
         }
@@ -358,7 +375,8 @@
         .map(
           (item, idx) =>
             `<span class="queue-pill">` +
-            `<span>${R.escapeHtml((item.text || "Изображение").slice(0, 36))}</span>` +
+            `<span data-edit-queue="${idx}" title="Изменить">${R.escapeHtml((item.text || "Изображение").slice(0, 36))}</span>` +
+            `<button type="button" data-up-queue="${idx}" title="Раньше">↑</button>` +
             `<button type="button" data-rm-queue="${idx}" title="Убрать">${C.icon("close", "", 11)}</button>` +
             `</span>`
         )
@@ -649,8 +667,9 @@
 
   function showConfirmModal(payload) {
     state.pendingConfirmId = payload.id;
+    const isNote = String(payload.title || "").startsWith("Записать в .ai/NOTES.md:");
     el("confirm-title").textContent =
-      payload.kind === "edit" ? `Подтвердить правку: ${payload.title}` : "Подтвердить команду";
+      payload.kind === "edit" ? `Подтвердить правку: ${payload.title}` : isNote ? "Сохранить заметку проекта?" : "Подтвердить команду";
     const detailEl = el("confirm-detail");
     if (payload.kind === "edit" && payload.detail) detailEl.innerHTML = R.renderDiffLines(payload.detail);
     else detailEl.textContent = payload.detail || payload.title || "";

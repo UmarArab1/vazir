@@ -58,6 +58,7 @@
             ev.stopPropagation();
             const action = btn.getAttribute("data-git-act");
             const path = btn.getAttribute("data-git-path");
+if (action === "revert_file" && !window.confirm(`Откатить изменения в ${path}?`)) return;
             try {
               await C.api("/api/git/commit", { method: "POST", body: { action, path } });
               C.toast(`${action}: ${path}`, "ok");

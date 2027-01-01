@@ -173,7 +173,7 @@ TOOL_SCHEMAS: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "add_note",
-            "description": "Append a concise project note to .ai/NOTES.md.",
+            "description": "Propose a concise durable project note for .ai/NOTES.md; it is saved only if the user approves.",
             "parameters": {
                 "type": "object",
                 "properties": {"text": {"type": "string"}},

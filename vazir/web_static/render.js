@@ -123,6 +123,7 @@
     return (
       `<div class="code-block">` +
       `<div class="code-head"><span class="code-lang">${langName}</span>` +
+      `<button type="button" class="code-copy-btn code-wrap-btn" data-wrap-code>Перенос</button>` +
       `<button type="button" class="code-copy-btn copy-btn" data-copy-code>` +
       `<svg class="ui-svg" width="13" height="13" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-copy"/></svg>` +
       `<span>Копировать</span></button></div>` +

@@ -56,7 +56,11 @@
   }
 
   function getTheme() {
-    return localStorage.getItem("vazir_theme") === "light" ? "light" : "dark";
+    return localStorage.getItem("vazir_theme") || systemTheme();
+  }
+
+  function systemTheme() {
+    return window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
   }
 
   function icon(name, cls, size) {
@@ -68,7 +72,9 @@
   function applyTheme(theme) {
     const norm = theme === "light" ? "light" : "dark";
     document.documentElement.setAttribute("data-theme", norm);
-    localStorage.setItem("vazir_theme", norm);
+    // Совпадение с системной темой не сохраняем, чтобы интерфейс продолжал следовать за ОС
+    if (norm === systemTheme()) localStorage.removeItem("vazir_theme");
+    else localStorage.setItem("vazir_theme", norm);
     const btn = document.getElementById("btn-theme");
     if (btn) btn.innerHTML = icon(norm === "light" ? "theme-moon" : "theme-sun", "", 16);
     return norm;

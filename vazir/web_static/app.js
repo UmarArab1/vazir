@@ -50,6 +50,7 @@
 
   function bindEvents() {
     C.bindNavTokenLinks();
+
     el("btn-theme").addEventListener("click", () => {
       state.theme = C.applyTheme(state.theme === "dark" ? "light" : "dark");
     });
@@ -343,7 +344,7 @@
       } else if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "k") {
         ev.preventDefault();
         A.openPalette();
-      } else if (ev.key === "Escape") {
+      } else if (ev.key === "Escape" && !ev.defaultPrevented) {
         if (!el("autocomplete-menu").classList.contains("hidden")) A.hideAutocomplete();
         else if (!el("palette-modal").classList.contains("hidden")) el("palette-modal").classList.add("hidden");
         else if (!el("task-logs-modal").classList.contains("hidden")) A.closeTaskLogs();

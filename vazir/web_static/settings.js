@@ -203,7 +203,15 @@
     C.toast(persist ? "Настройки применены и сохранены в конфиг" : "Настройки применены для сессии", "ok");
   }
 
+  let dirty = false;
+
   function bind() {
+    document.querySelector(".settings-content").addEventListener("input", (ev) => {
+      if (ev.target.id !== "ext-install-src") dirty = true;
+    });
+    window.addEventListener("beforeunload", (ev) => {
+      if (dirty) ev.preventDefault();
+    });
     C.bindNavTokenLinks();
     el("btn-theme").addEventListener("click", () => {
       currentTheme = C.applyTheme(currentTheme === "dark" ? "light" : "dark");
@@ -212,7 +220,7 @@
       btn.addEventListener("click", () => switchTab(btn.getAttribute("data-tab")));
     });
     el("btn-save-settings").addEventListener("click", () => {
-      saveAll().catch((err) => C.toast(err.message, "err"));
+      saveAll().then(() => { dirty = false; }).catch((err) => C.toast(err.message, "err"));
     });
     el("btn-discover-ollama").addEventListener("click", async () => {
       try {
@@ -230,6 +238,7 @@
       try {
         await C.api("/api/notes", { method: "POST", body: { content: el("notes-editor").value } });
         await loadAll();
+        dirty = false;
         C.toast("Заметки .ai/NOTES.md сохранены", "ok");
       } catch (err) {
         C.toast(err.message, "err");
