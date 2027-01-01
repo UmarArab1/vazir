@@ -29,6 +29,7 @@ if TYPE_CHECKING:
 _ALLOWED_LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _COOKIE_NAME = "vazir_token"
 _MAX_BODY_BYTES = 15 * 1024 * 1024
+_CLIENT_DISCONNECT_ERRORS = (BrokenPipeError, ConnectionAbortedError, ConnectionResetError)
 
 _MIME_OVERRIDES = {
     ".js": "application/javascript; charset=utf-8",
@@ -62,6 +63,12 @@ def make_handler(app: "WebAppState") -> type[BaseHTTPRequestHandler]:
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
 
+        def handle_one_request(self) -> None:
+            try:
+                super().handle_one_request()
+            except _CLIENT_DISCONNECT_ERRORS:
+                self.close_connection = True
+
         def _send_json(self, code: int, payload: Any) -> None:
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             self.send_response(code)
@@ -69,8 +76,11 @@ def make_handler(app: "WebAppState") -> type[BaseHTTPRequestHandler]:
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
-            self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.end_headers()
+                self.wfile.write(body)
+            except _CLIENT_DISCONNECT_ERRORS:
+                self.close_connection = True
 
         def _send_bytes(
             self,
@@ -87,8 +97,11 @@ def make_handler(app: "WebAppState") -> type[BaseHTTPRequestHandler]:
             self.send_header("X-Content-Type-Options", "nosniff")
             if set_cookie:
                 self.send_header("Set-Cookie", set_cookie)
-            self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.end_headers()
+                self.wfile.write(body)
+            except _CLIENT_DISCONNECT_ERRORS:
+                self.close_connection = True
 
         def _read_json(self) -> Tuple[bool, Dict[str, Any]]:
             try:
@@ -209,6 +222,7 @@ def make_handler(app: "WebAppState") -> type[BaseHTTPRequestHandler]:
                     self.wfile.write(f"id: {seq}\nevent: {evt_name}\ndata: {payload}\n\n".encode("utf-8"))
                     self.wfile.flush()
             except (BrokenPipeError, ConnectionResetError, OSError):
+                self.close_connection = True
                 return
             finally:
                 app.unsubscribe(q)
