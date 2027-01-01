@@ -34,6 +34,7 @@ from vazir.core.config import (
     ensure_user_configs,
     load_config,
     merge_ollama_models,
+    normalize_access_level,
 )
 from vazir.core.doctor import format_doctor_report, run_doctor
 from vazir.core.safety import SafetyManager
@@ -619,7 +620,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--yes", "-y", action="store_true", help="Автоматически подтверждать команды вне белого списка")
     p.add_argument("--confirm-edits", action="store_true", help="Запрашивать подтверждение перед каждой правкой файла")
     p.add_argument("--plan", action="store_true", help="Режим планирования / только чтение (без правок файлов)")
-    p.add_argument("--access-level", choices=ACCESS_LEVELS, help="Уровень доступа к ПК (repo/host-read/full-control)")
+    p.add_argument("--access-level", choices=(*ACCESS_LEVELS, "workspace", "inspect", "full"), help="Уровень доступа: workspace / inspect / full (алиасы: repo / host-read / full-control)")
     p.add_argument("--host-control", action="store_true", help="Включить режим full-control для управления ОС и GUI")
     p.add_argument("-c", "--continue", dest="continue_last", action="store_true", help="Продолжить последнюю сессию проекта")
     p.add_argument("--resume", type=str, help="Возобновить сессию по ID или номеру")
@@ -663,7 +664,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     task_text = " ".join(args.task).strip()
     allow_fallback: Optional[bool] = False if args.no_fallback else None
     confirm_edits: Optional[bool] = True if args.confirm_edits else None
-    access_level: Optional[str] = "full-control" if args.host_control else args.access_level
+    access_level: Optional[str] = "full-control" if args.host_control else (normalize_access_level(args.access_level) if args.access_level else None)
 
     if task_text.lower() == "doctor":
         cfg = load_config(root, explicit_path=explicit)

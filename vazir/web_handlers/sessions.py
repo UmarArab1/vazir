@@ -82,27 +82,31 @@ def load_session(app: "WebAppState", sid: str) -> Tuple[int, Dict[str, Any]]:
     rec = app.session_mgr.load(sid)
     if rec is None:
         return HTTPStatus.NOT_FOUND, {"ok": False, "error": "Session not found"}
-    if rec.active_model:
-        app.router.select_model(rec.active_model)
-    elif rec.selection_mode:
-        app.router.set_selection_mode(rec.selection_mode)
-    app.cfg.selection_mode = app.router.selection_mode
-    app.cfg.active_model = app.router.active_model
-    if rec.prompt_mode in PROMPT_MODES:
-        app.cfg.prompts.active_prompt = rec.prompt_mode
     with app._run_lock:
+        other_running = bool(app._active_runs)
         running_ctx = app._active_runs.get(sid)
     if running_ctx is not None:
         loaded = running_ctx["state"]
     else:
         loaded = session_to_state(rec, app.loop._build_system_prompt())
+        loaded.active_model = rec.active_model
+        loaded.selection_mode = rec.selection_mode or ""
+    if not other_running:
+        if rec.active_model:
+            app.router.select_model(rec.active_model)
+        elif rec.selection_mode:
+            app.router.set_selection_mode(rec.selection_mode)
+        app.cfg.selection_mode = app.router.selection_mode
+        app.cfg.active_model = app.router.active_model
+        if rec.prompt_mode in PROMPT_MODES:
+            app.cfg.prompts.active_prompt = rec.prompt_mode
+        app.loop.plan_mode = loaded.plan_mode
+        if loaded.thinking_level in THINKING_LEVELS:
+            app.router.set_thinking_level(loaded.thinking_level)
+            app.cfg.thinking_level = loaded.thinking_level
     app.state = loaded
     app.session_ref["record"] = rec
     app._file_ops.clear()
-    app.loop.plan_mode = loaded.plan_mode
-    if loaded.thinking_level in THINKING_LEVELS:
-        app.router.set_thinking_level(loaded.thinking_level)
-        app.cfg.thinking_level = loaded.thinking_level
     app.loop.refresh_system_prompt(app.state)
     app.broadcast("state", app.snapshot_status())
     return HTTPStatus.OK, {

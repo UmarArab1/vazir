@@ -112,10 +112,36 @@ CONFIG_FILE_CANDIDATES: Tuple[str, ...] = (
     ".vazir.toml",
     ".ai/config.toml",
 )
-MODEL_SELECTION_MODES: Tuple[str, ...] = ("auto", "primary", "fast", "manual")
+MODEL_SELECTION_MODES: Tuple[str, ...] = ("auto", "primary", "fast", "smart", "manual")
 PROMPT_MODES: Tuple[str, ...] = ("default", "custom")
 THINKING_LEVELS: Tuple[str, ...] = ("auto", "off", "low", "medium", "high")
 ACCESS_LEVELS: Tuple[str, ...] = ("repo", "host-read", "full-control")
+ACCESS_LEVEL_ALIASES: Dict[str, str] = {
+    "repo": "repo",
+    "workspace": "repo",
+    "safe": "repo",
+    "host-read": "host-read",
+    "inspect": "host-read",
+    "read": "host-read",
+    "full-control": "full-control",
+    "full": "full-control",
+    "unrestricted": "full-control",
+}
+ACCESS_LEVEL_LABELS: Dict[str, str] = {
+    "repo": "WORKSPACE",
+    "host-read": "INSPECT",
+    "full-control": "FULL",
+}
+
+
+def normalize_access_level(raw: str) -> Optional[str]:
+    """Нормализует уровни доступа (workspace/inspect/full и совместимые алиасы repo/host-read/full-control)."""
+    return ACCESS_LEVEL_ALIASES.get(raw.strip().lower())
+
+
+def access_level_label(level: str) -> str:
+    norm = normalize_access_level(level) or "repo"
+    return ACCESS_LEVEL_LABELS.get(norm, norm.upper())
 REPO_RULE_FILES: Tuple[str, ...] = tuple(_SECURITY_DEFAULTS.get("repo_rule_files") or ("VAZIR.md", "AGENTS.md"))
 COMPAT_RULE_FILES: Tuple[str, ...] = tuple(_SECURITY_DEFAULTS.get("compat_rule_files") or ("CLAUDE.md", "GEMINI.md"))
 

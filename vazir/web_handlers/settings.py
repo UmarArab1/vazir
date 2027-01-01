@@ -13,9 +13,11 @@ from vazir.core.config import (
     MODEL_SELECTION_MODES,
     PROMPT_MODES,
     THINKING_LEVELS,
+    access_level_label,
     discover_ollama_models,
     load_config,
     merge_ollama_models,
+    normalize_access_level,
     save_cli_config,
     save_models_config,
     save_prompts_config,
@@ -54,33 +56,59 @@ def get_settings_short(app: "WebAppState") -> Dict[str, Any]:
 def post_settings_short(app: "WebAppState", data: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
     applied: List[str] = []
     errors: List[str] = []
+    with app._run_lock:
+        any_running = bool(app._active_runs)
     if "access_level" in data:
-        lvl = str(data["access_level"]).strip().lower()
+        raw_lvl = str(data["access_level"]).strip().lower()
+        lvl = normalize_access_level(raw_lvl)
         if lvl in ACCESS_LEVELS:
             app.loop.access_level = lvl
             app.cfg.project.access_level = lvl
             app.loop.refresh_system_prompt(app.state)
-            applied.append(f"access_level={lvl}")
+            applied.append(f"access_level={access_level_label(lvl)}")
         else:
-            errors.append(f"Invalid access_level: {lvl}")
+            errors.append(f"Invalid access_level: {raw_lvl}")
     if "plan_mode" in data:
         pm = bool(data["plan_mode"])
-        app.loop.plan_mode = pm
         app.state.plan_mode = pm
+        if not any_running:
+            app.loop.plan_mode = pm
         app.loop.refresh_system_prompt(app.state)
         applied.append(f"plan_mode={pm}")
+    if "confirm_edits" in data:
+        ce = bool(data["confirm_edits"])
+        app.state.confirm_edits = ce
+        if not any_running:
+            app.loop.confirm_edits = ce
+        applied.append(f"confirm_edits={ce}")
     if data.get("untaint"):
         app.state.untrusted_external = False
         applied.append("untaint=true")
 
     for k, v in data.items():
-        if k in ("access_level", "plan_mode", "untaint", "persist"):
+        if k in ("access_level", "plan_mode", "confirm_edits", "untaint", "persist"):
             continue
+        if any_running and k in ("selection_mode", "thinking_level"):
+            if k == "selection_mode" and str(v).strip().lower() in MODEL_SELECTION_MODES:
+                mode_v = str(v).strip().lower()
+                app.state.selection_mode = mode_v
+                if mode_v != "manual":
+                    app.state.active_model = None
+                applied.append(f"selection_mode={mode_v}")
+                continue
+            if k == "thinking_level" and str(v).strip().lower() in THINKING_LEVELS:
+                app.state.thinking_level = str(v).strip().lower()
+                applied.append(f"thinking_level={app.state.thinking_level}")
+                continue
         val_str = ("on" if v else "off") if isinstance(v, bool) else str(v)
         ok_s, msg_s = apply_setting(
             k, val_str, app.cfg, app.router, app.loop, app.state, persist=bool(data.get("persist", False))
         )
         if ok_s:
+            if k == "selection_mode":
+                app.state.selection_mode = app.router.selection_mode
+                if app.router.selection_mode != "manual":
+                    app.state.active_model = None
             applied.append(msg_s)
         else:
             errors.append(msg_s)
@@ -294,8 +322,28 @@ def select_model(app: "WebAppState", data: Dict[str, Any]) -> Tuple[int, Dict[st
     target = str(data.get("model", "") or "").strip()
     if not target:
         return HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Missing model"}
+    with app._run_lock:
+        any_running = bool(app._active_runs)
+    if any_running:
+        if target.lower() in ("auto", "cascade"):
+            app.state.active_model = None
+            app.state.selection_mode = "auto"
+            msg = "Включён каскадный режим выбора модели для текущей сессии (auto)."
+            ok = True
+        else:
+            found = app.router._find_model(target)
+            if found is None:
+                return HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"Модель '{target}' не найдена.", "status": app.snapshot_status()}
+            app.state.active_model = found.name
+            app.state.selection_mode = "manual"
+            msg = f"Модель текущей сессии: {found.model} ({found.provider})"
+            ok = True
+        app.broadcast("state", app.snapshot_status())
+        return HTTPStatus.OK, {"ok": ok, "message": msg, "status": app.snapshot_status()}
     ok, msg = app.router.select_model(target)
     if ok:
+        app.state.active_model = app.router.active_model
+        app.state.selection_mode = app.router.selection_mode
         app.cfg.selection_mode = app.router.selection_mode
         app.cfg.active_model = app.router.active_model
         if app.cfg.ui.auto_save_model:

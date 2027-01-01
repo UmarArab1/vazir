@@ -251,3 +251,95 @@ def test_github_tools_and_rest_fallback(tmp_path: Path, monkeypatch):
     assert not ok_cpr
     ok_cpr2, out_cpr2 = gh_create_pr("My PR", repo="owner/repo", root=tmp_path, confirm_fn=lambda _: True)
     assert ok_cpr2 and "github.com" in out_cpr2
+
+
+def test_access_aliases_smart_routing_steering_sse_replay_and_branch_ops(tmp_path: Path):
+    from vazir.core.config import access_level_label, normalize_access_level
+    from vazir.tools.lsp import LSPManager
+    from vazir.web import WebAppState
+    from vazir.web_handlers.tickets import delete_branch, merge_branch
+
+    # 1. Нормализация новых и старых имён уровней доступа
+    assert normalize_access_level("workspace") == "repo"
+    assert normalize_access_level("inspect") == "host-read"
+    assert normalize_access_level("full") == "full-control"
+    assert normalize_access_level("repo") == "repo"
+    assert access_level_label("repo") == "WORKSPACE"
+    assert access_level_label("host-read") == "INSPECT"
+    assert access_level_label("full-control") == "FULL"
+
+    # 2. Гибридный smart роутинг и mid-turn steering
+    (tmp_path / "f.py").write_text("x = 1\n", encoding="utf-8")
+    models = [
+        ModelConfig(name="p", provider="ollama", model="primary-m", tier="primary", priority=1),
+        ModelConfig(name="f", provider="ollama", model="fast-m", tier="fast", priority=2),
+    ]
+    cfg = VazirConfig(models=models, selection_mode="smart")
+    cfg.project.auto_lsp_check = False
+    cfg.project.auto_context_map = False
+
+    seen_tiers: List[Optional[str]] = []
+    seen_steering: List[bool] = []
+
+    class _SmartRouter(ModelRouter):
+        def __init__(self) -> None:
+            super().__init__(models, selection_mode="smart")
+            self._n = 0
+
+        def chat_stream(self, messages, tools=None, *, tier_override=None, **kw):
+            seen_tiers.append(tier_override)
+            seen_steering.append(any("[USER STEERING" in m.content for m in messages))
+            self._n += 1
+            if self._n == 1:
+                loop.steer(st, "Не трогай другие файлы")
+                return LLMResponse(
+                    model_name="f", provider="ollama", model="fast-m",
+                    tool_calls=[ToolCall(id="w1", name="write_file", arguments={"path": "f.py", "content": "x = 2\n"})],
+                )
+            return LLMResponse(model_name="p", provider="ollama", model="primary-m", content="done")
+
+    s_router = _SmartRouter()
+    assert s_router.next_model_info()["model"] == "primary-m"
+    loop = AgentLoop(tmp_path, cfg, router=s_router)
+    st = AgentState(messages=[LLMMessage(role="system", content="sys")], selection_mode="smart")
+    ans, st = loop.run("edit f.py", state=st)
+    assert ans == "done"
+    assert seen_tiers == ["fast", "primary"]
+    assert seen_steering[1] is True
+
+    # 3. SSE Replay (Last-Event-ID) и per-session next_model_label
+    lsp = LSPManager(tmp_path)
+    app = WebAppState(tmp_path, cfg, s_router, lsp, loop, st)
+    app.broadcast("token", {"text": "a"})
+    app.broadcast("token", {"text": "b"})
+    missed, stale = app.replay_events_since(1)
+    assert not stale and len(missed) == 1 and missed[0][2]["text"] == "b"
+    snap = app.snapshot_status()
+    assert snap["access_label"] == "WORKSPACE"
+    assert "next_model_label" in snap
+
+    # 4. Merge (с проверкой чистого git status) и удаление ветки vazir/*
+    repo = tmp_path / "gitproj"
+    repo.mkdir()
+    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "t@t.local"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "T"], cwd=repo, check=True, capture_output=True)
+    (repo / "base.txt").write_text("base\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+    base_br = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=repo, capture_output=True, text=True).stdout.strip()
+    subprocess.run(["git", "checkout", "-b", "vazir/test-br"], cwd=repo, check=True, capture_output=True)
+    (repo / "feat.txt").write_text("ok\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "feat"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "checkout", base_br], cwd=repo, check=True, capture_output=True)
+
+    app_git = WebAppState(repo, cfg, s_router, LSPManager(repo), AgentLoop(repo, cfg, router=s_router))
+    (repo / "dirty.txt").write_text("dirty\n", encoding="utf-8")
+    code_dirty, _ = merge_branch(app_git, {"branch": "vazir/test-br"})
+    assert code_dirty == 409
+    (repo / "dirty.txt").unlink()
+    code_ok, _ = merge_branch(app_git, {"branch": "vazir/test-br"})
+    assert code_ok == 200 and (repo / "feat.txt").is_file()
+    code_del, _ = delete_branch(app_git, {"branch": "vazir/test-br"})
+    assert code_del == 200

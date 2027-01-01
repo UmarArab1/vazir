@@ -166,7 +166,15 @@ def make_handler(app: "WebAppState") -> type[BaseHTTPRequestHandler]:
             )
             self._send_bytes(HTTPStatus.OK, payload, ctype, set_cookie=cookie_val)
 
-        def _handle_sse(self) -> None:
+        def _handle_sse(self, query: Optional[Dict[str, List[str]]] = None) -> None:
+            raw_last_id = (self.headers.get("Last-Event-ID") or "").strip()
+            if not raw_last_id and query:
+                raw_last_id = ((query.get("last_event_id") or [""])[0]).strip()
+            try:
+                last_id = int(raw_last_id) if raw_last_id else 0
+            except ValueError:
+                last_id = 0
+
             q = app.subscribe()
             try:
                 self.send_response(HTTPStatus.OK)
@@ -175,9 +183,16 @@ def make_handler(app: "WebAppState") -> type[BaseHTTPRequestHandler]:
                 self.send_header("Connection", "keep-alive")
                 self.send_header("X-Accel-Buffering", "no")
                 self.end_headers()
-                init_payload = json.dumps(app.snapshot_status(), ensure_ascii=False)
-                self.wfile.write(f"event: state\ndata: {init_payload}\n\n".encode("utf-8"))
-                self.wfile.flush()
+                missed, stale = app.replay_events_since(last_id)
+                if last_id > 0 and not stale and missed:
+                    for seq, evt_name, data in missed:
+                        payload = json.dumps(data, ensure_ascii=False)
+                        self.wfile.write(f"id: {seq}\nevent: {evt_name}\ndata: {payload}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+                else:
+                    init_payload = json.dumps(app.snapshot_status(), ensure_ascii=False)
+                    self.wfile.write(f"event: state\ndata: {init_payload}\n\n".encode("utf-8"))
+                    self.wfile.flush()
                 while True:
                     try:
                         item = q.get(timeout=15.0)
@@ -187,9 +202,11 @@ def make_handler(app: "WebAppState") -> type[BaseHTTPRequestHandler]:
                         continue
                     if item is None:
                         break
-                    evt_name, data = item
+                    seq, evt_name, data = item
+                    if last_id > 0 and seq <= last_id:
+                        continue
                     payload = json.dumps(data, ensure_ascii=False)
-                    self.wfile.write(f"event: {evt_name}\ndata: {payload}\n\n".encode("utf-8"))
+                    self.wfile.write(f"id: {seq}\nevent: {evt_name}\ndata: {payload}\n\n".encode("utf-8"))
                     self.wfile.flush()
             except (BrokenPipeError, ConnectionResetError, OSError):
                 return
@@ -204,7 +221,7 @@ def make_handler(app: "WebAppState") -> type[BaseHTTPRequestHandler]:
                 return
 
             if path == "/api/stream":
-                self._handle_sse()
+                self._handle_sse(query)
                 return
             if path == "/api/state":
                 self._send_json(HTTPStatus.OK, {"ok": True, **app.snapshot_status()})
@@ -319,6 +336,12 @@ def make_handler(app: "WebAppState") -> type[BaseHTTPRequestHandler]:
                 ok, status_msg = app.start_chat(msg or "Проанализируй прикреплённое изображение.", images=imgs)
                 self._send_json(HTTPStatus.ACCEPTED if ok else HTTPStatus.CONFLICT, {"ok": ok, "status": status_msg})
                 return
+            if path == "/api/steer":
+                msg = str(data.get("message", "") or "").strip()
+                sid = str(data.get("session_id", "") or "").strip() or None
+                ok, status_msg = app.steer_chat(msg, session_id=sid)
+                self._send_json(HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST, {"ok": ok, "message": status_msg})
+                return
             if path == "/api/cancel":
                 app.cancel_chat()
                 self._send_json(HTTPStatus.OK, {"ok": True})
@@ -385,6 +408,14 @@ def make_handler(app: "WebAppState") -> type[BaseHTTPRequestHandler]:
                 return
             if path == "/api/tickets/branches/pr":
                 code, payload = tkt_h.create_branch_pr(app, data)
+                self._send_json(code, payload)
+                return
+            if path == "/api/tickets/branches/merge":
+                code, payload = tkt_h.merge_branch(app, data)
+                self._send_json(code, payload)
+                return
+            if path == "/api/tickets/branches/delete":
+                code, payload = tkt_h.delete_branch(app, data)
                 self._send_json(code, payload)
                 return
             if path == "/api/git/commit":

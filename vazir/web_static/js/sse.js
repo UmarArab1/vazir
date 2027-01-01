@@ -12,11 +12,15 @@
     const es = new EventSource(C.authUrl("/api/stream"));
     state.source = es;
 
+    let gotReplay = false;
     es.onopen = () => {
       if (state.sseDisconnected) {
         state.sseDisconnected = false;
         C.toast("Связь восстановлена", "ok");
-        A.loadInitialMessages().catch(() => {});
+        setTimeout(() => {
+          if (!gotReplay && !state.streamEl) A.loadInitialMessages().catch(() => {});
+          gotReplay = false;
+        }, 250);
       }
     };
 
@@ -59,6 +63,7 @@
       A.finishThinkingBox();
     });
     es.addEventListener("token", (ev) => {
+      if (ev.lastEventId) gotReplay = true;
       const data = JSON.parse(ev.data);
       if (!isForActiveSession(data)) return;
       if (!state.streamEl) {
@@ -66,7 +71,7 @@
         state.liveStep = "Генерирую ответ...";
         state.streamBuf = "";
         state.streamEl = A.appendMessage("assistant", "");
-        state.streamEl.classList.add("streaming");
+        A.setAssistantStreaming(state.streamEl, true);
       }
       state.streamBuf += data.text || "";
       state.streamEl.dataset.rawContent = state.streamBuf;
@@ -84,18 +89,24 @@
       const data = JSON.parse(ev.data || "{}");
       if (!isForActiveSession(data)) return;
       if (state.streamEl) {
-        state.streamEl.classList.remove("streaming");
+        A.setAssistantStreaming(state.streamEl, false);
         state.lastAssistantEl = state.streamEl;
       }
       state.streamEl = null;
       state.streamBuf = "";
     });
+    es.addEventListener("steering", (ev) => {
+      const data = JSON.parse(ev.data || "{}");
+      if (!isForActiveSession(data)) return;
+      A.appendToolRow(`⚡ Steering: ${data.message || ""}`, "ok");
+    });
     es.addEventListener("tool_call", (ev) => {
+      if (ev.lastEventId) gotReplay = true;
       const data = JSON.parse(ev.data);
       if (!isForActiveSession(data)) return;
       A.finishThinkingBox();
       if (state.streamEl) {
-        state.streamEl.classList.remove("streaming");
+        A.setAssistantStreaming(state.streamEl, false);
         state.lastAssistantEl = state.streamEl;
         state.streamEl = null;
       }
@@ -152,7 +163,7 @@
       const elapsed = state.statusStartTs ? (Date.now() - state.statusStartTs) / 1000 : 0;
       A.finishThinkingBox();
       if (state.streamEl) {
-        state.streamEl.classList.remove("streaming");
+        A.setAssistantStreaming(state.streamEl, false);
         state.lastAssistantEl = state.streamEl;
         state.streamEl = null;
       }

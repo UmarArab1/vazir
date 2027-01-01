@@ -85,6 +85,10 @@ class AgentState:
     file_read_versions: Dict[str, Tuple[int, int]] = field(default_factory=dict)
     prompt_mode: str = ""
     thinking_level: str = ""
+    active_model: Optional[str] = None
+    selection_mode: str = ""
+    confirm_edits: Optional[bool] = None
+    steering_queue: List[str] = field(default_factory=list)
     plan_mode: bool = False
     plan_items: List[Dict[str, str]] = field(default_factory=list)
     enabled_toolsets: Set[str] = field(default_factory=set)
@@ -191,6 +195,45 @@ class AgentLoop:
     def _emit(self, kind: str, message: str) -> None:
         if self.on_event is not None:
             self.on_event(kind, message)
+
+    def steer(self, state: AgentState, note: str) -> bool:
+        """Добавляет корректирующее сообщение пользователя в очередь текущего цикла (mid-turn steering)."""
+        clean = note.strip()
+        if not clean:
+            return False
+        with self._state_lock:
+            state.steering_queue.append(clean)
+        return True
+
+    def _drain_steering(self, state: AgentState) -> int:
+        with self._state_lock:
+            if not state.steering_queue:
+                return 0
+            notes = list(state.steering_queue)
+            state.steering_queue.clear()
+            for txt in notes:
+                state.messages.append(LLMMessage(
+                    role="user",
+                    content=f"[USER STEERING — скорректируй текущую работу]\n{txt}",
+                ))
+        for txt in notes:
+            self._emit("steering", txt)
+        return len(notes)
+
+    def _choose_smart_tier(
+        self,
+        state: AgentState,
+        *,
+        step_idx: int,
+        verify_fail_streak: int,
+        last_step_escalate: bool,
+    ) -> str:
+        """Выбирает tier в режиме smart: разведка на fast, план/правки/ошибки на primary."""
+        if self._is_plan_mode(state) or verify_fail_streak > 0 or last_step_escalate:
+            return "primary"
+        if step_idx == 1 and not state.modified_files:
+            return "fast"
+        return "fast" if not state.modified_files else "primary"
 
     @staticmethod
     def _format_tool_call(tc: ToolCall) -> str:
@@ -801,6 +844,7 @@ class AgentLoop:
         fail_streak_map: Dict[Tuple[str, str], int] = {}
         verify_fail_streak = 0
         last_verify_out = ""
+        last_step_escalate = False
         pending_tcs: List[ToolCall] = []
         completed_tcs = 0
         warned_budget = False
@@ -810,6 +854,7 @@ class AgentLoop:
             for step_idx in range(1, self.config.budget.max_steps + 1):
                 if cancel_event is not None and cancel_event.is_set():
                     raise TaskCancelled("Задача остановлена пользователем.")
+                self._drain_steering(st)
                 if st.total_cost_usd >= self.config.budget.max_cost_usd:
                     msg = f"Остановлено: достигнут лимит бюджета (${self.config.budget.max_cost_usd:.2f})."
                     self._emit("budget", msg)
@@ -851,10 +896,24 @@ class AgentLoop:
                         "on_thinking": _thinking_hook if thinking_cb is not None else None,
                         "cancel_event": cancel_event,
                     }
-                    if self.tier_override:
-                        chat_kw["tier_override"] = self.tier_override
-                    if self.model_override:
-                        chat_kw["model_override"] = self.model_override
+                    eff_sel_mode = st.selection_mode or self.router.selection_mode
+                    eff_model_ovr = self.model_override or st.active_model
+                    eff_tier_ovr = self.tier_override
+                    if not eff_tier_ovr and not eff_model_ovr and eff_sel_mode == "smart":
+                        eff_tier_ovr = self._choose_smart_tier(
+                            st,
+                            step_idx=step_idx,
+                            verify_fail_streak=verify_fail_streak,
+                            last_step_escalate=last_step_escalate,
+                        )
+                    if eff_tier_ovr:
+                        chat_kw["tier_override"] = eff_tier_ovr
+                    if eff_model_ovr:
+                        chat_kw["model_override"] = eff_model_ovr
+                    if st.selection_mode and not eff_model_ovr and not eff_tier_ovr:
+                        chat_kw["selection_mode_override"] = st.selection_mode
+                    if st.thinking_level and st.thinking_level != "auto":
+                        chat_kw["thinking_override"] = st.thinking_level
                     resp = self.router.chat_stream(
                         req_messages,
                         tools=active_tools,
@@ -1101,8 +1160,9 @@ class AgentLoop:
                     else:
                         self._emit("tool_call", self._format_tool_call(tc))
                         skipped_by_user = False
+                        eff_confirm_edits = self.confirm_edits if st.confirm_edits is None else bool(st.confirm_edits)
                         if (
-                            self.confirm_edits
+                            eff_confirm_edits
                             and not task_allow_all_edits
                             and not self._is_plan_mode(st)
                             and tc.name in _WRITE_TOOLS
@@ -1137,9 +1197,14 @@ class AgentLoop:
                         _record_tool_result(tc, result)
                         idx_tc += 1
 
+                last_step_escalate = any(
+                    (not r.ok) or (r.name in _WRITE_TOOLS) or r.name == "run_command"
+                    for r in step.tool_results
+                )
                 pending_tcs = []
                 completed_tcs = 0
                 st.steps.append(step)
+                self._drain_steering(st)
                 if loop_stop_msg is not None:
                     self._emit("limit", loop_stop_msg)
                     return loop_stop_msg, st

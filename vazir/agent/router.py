@@ -258,6 +258,7 @@ class ModelRouter:
         *,
         tier_override: Optional[str] = None,
         model_override: Optional[str] = None,
+        selection_mode_override: Optional[str] = None,
     ) -> List[ModelConfig]:
         """Возвращает включённые модели в порядке приоритета, для которых есть ключ API."""
         ready: List[ModelConfig] = []
@@ -286,6 +287,20 @@ class ModelRouter:
             ordered = matched if (matched and not self.allow_fallback) else (matched + rest)
             return self._apply_cooldown_order(ordered)
 
+        eff_mode = (selection_mode_override or "").strip().lower() or self.selection_mode
+        if selection_mode_override and eff_mode in ("auto", "smart", "primary", "fast"):
+            if eff_mode == "primary":
+                primary = [cfg for cfg in ready if cfg.tier == "primary"]
+                rest = [cfg for cfg in ready if cfg.tier != "primary"]
+                ordered = primary if (primary and not self.allow_fallback) else (primary + rest)
+                return self._apply_cooldown_order(ordered)
+            if eff_mode == "fast":
+                fast = [cfg for cfg in ready if cfg.tier == "fast"]
+                rest = [cfg for cfg in ready if cfg.tier != "fast"]
+                ordered = fast if (fast and not self.allow_fallback) else (fast + rest)
+                return self._apply_cooldown_order(ordered)
+            return self._apply_cooldown_order(ready)
+
         if self.active_model:
             pinned = [cfg for cfg in ready if cfg.name == self.active_model]
             if not pinned:
@@ -304,17 +319,41 @@ class ModelRouter:
             rest = [cfg for cfg in ready if cfg.provider.lower() != self.active_provider]
             return self._apply_cooldown_order(prov) + self._apply_cooldown_order(rest)
 
-        if self.selection_mode == "primary":
+        if eff_mode == "primary":
             primary = [cfg for cfg in ready if cfg.tier == "primary"]
             rest = [cfg for cfg in ready if cfg.tier != "primary"]
             ordered = primary if (primary and not self.allow_fallback) else (primary + rest)
             return self._apply_cooldown_order(ordered)
-        if self.selection_mode == "fast":
+        if eff_mode == "fast":
             fast = [cfg for cfg in ready if cfg.tier == "fast"]
             rest = [cfg for cfg in ready if cfg.tier != "fast"]
             ordered = fast if (fast and not self.allow_fallback) else (fast + rest)
             return self._apply_cooldown_order(ordered)
         return self._apply_cooldown_order(ready)
+
+    def next_model_info(
+        self,
+        *,
+        tier_override: Optional[str] = None,
+        model_override: Optional[str] = None,
+        selection_mode_override: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Возвращает сведения о модели, которая реально ответит следующей (с учётом cooldown)."""
+        cands = self.available_models(
+            tier_override=tier_override,
+            model_override=model_override,
+            selection_mode_override=selection_mode_override,
+        )
+        if not cands:
+            return {"name": "", "model": "нет модели", "provider": "", "tier": "", "cooled": False}
+        first = cands[0]
+        return {
+            "name": first.name,
+            "model": first.model,
+            "provider": first.provider,
+            "tier": first.tier,
+            "cooled": self.is_cooled_down(first.name),
+        }
 
     def fast_models(self) -> List[ModelConfig]:
         """Возвращает доступные модели уровня fast (для фоновых задач и сжатия истории)."""
@@ -558,11 +597,14 @@ class ModelRouter:
         cancel_event: Optional[threading.Event] = None,
         tier_override: Optional[str] = None,
         model_override: Optional[str] = None,
+        selection_mode_override: Optional[str] = None,
+        thinking_override: Optional[str] = None,
     ) -> LLMResponse:
         errors: List[str] = []
         candidates = self.available_models(
             tier_override=tier_override,
             model_override=model_override,
+            selection_mode_override=selection_mode_override,
         )
         if not candidates:
             raise RouterError(
@@ -575,7 +617,7 @@ class ModelRouter:
             try:
                 return self._invoke_with_retry(
                     cfg,
-                    lambda c=cfg: self._call_provider(c, messages, tools),
+                    lambda c=cfg: self._call_provider(c, messages, tools, thinking_override=thinking_override),
                     can_retry=lambda: True,
                     cancel_event=cancel_event,
                 )
@@ -605,6 +647,8 @@ class ModelRouter:
         cancel_event: Optional[threading.Event] = None,
         tier_override: Optional[str] = None,
         model_override: Optional[str] = None,
+        selection_mode_override: Optional[str] = None,
+        thinking_override: Optional[str] = None,
     ) -> LLMResponse:
         """Выполняет запрос с потоковым выводом токенов (или делегирует переопределённому chat)."""
         if on_token is None and on_thinking is None:
@@ -617,6 +661,8 @@ class ModelRouter:
                 cancel_event=cancel_event,
                 tier_override=tier_override,
                 model_override=model_override,
+                selection_mode_override=selection_mode_override,
+                thinking_override=thinking_override,
             )
 
         if type(self).chat is not ModelRouter.chat and type(self).chat_stream is ModelRouter.chat_stream:
@@ -632,6 +678,7 @@ class ModelRouter:
         candidates = self.available_models(
             tier_override=tier_override,
             model_override=model_override,
+            selection_mode_override=selection_mode_override,
         )
         if not candidates:
             raise RouterError(
@@ -662,7 +709,7 @@ class ModelRouter:
                 return self._invoke_with_retry(
                     cfg,
                     lambda c=cfg, cb=_emit, tcb=(_emit_thinking if on_thinking is not None else None): self._call_provider_stream(
-                        c, messages, tools, cb, on_thinking=tcb, cancel_event=cancel_event
+                        c, messages, tools, cb, on_thinking=tcb, cancel_event=cancel_event, thinking_override=thinking_override
                     ),
                     can_retry=lambda: not emitted,
                     cancel_event=cancel_event,

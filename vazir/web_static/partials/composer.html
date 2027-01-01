@@ -13,6 +13,7 @@
         <svg class="ui-svg" width="14" height="14" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-cpu"/></svg>
         <select id="model-select" class="select"><option value="auto">auto (каскад)</option></select>
       </label>
+      <span class="next-model-hint hidden" id="next-model-hint" title="Модель, которая ответит следующей с учётом cooldown"></span>
       <label class="opt" title="Глубина мышления">
         <svg class="ui-svg" width="14" height="14" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-brain"/></svg>
         <select id="think-select" class="select">
@@ -45,6 +46,9 @@
         <button class="btn btn-ghost btn-sm hidden" id="btn-retry" title="Повторить последний запрос (/retry)">
           <svg class="ui-svg" width="14" height="14" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-retry"/></svg>
           <span>Повторить</span>
+        </button>
+        <button class="btn btn-accent hidden" id="btn-steer" type="button" title="Скорректировать текущий ход без остановки (steering)">
+          <span>Направить</span>
         </button>
         <button class="btn btn-danger hidden" id="btn-cancel" title="Остановить задачу (Esc)">
           <svg class="ui-svg" width="14" height="14" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-stop"/></svg>

@@ -37,9 +37,11 @@ from vazir.core.config import (
     PROMPT_MODES,
     THINKING_LEVELS,
     VazirConfig,
+    access_level_label,
     discover_ollama_models,
     load_config,
     merge_ollama_models,
+    normalize_access_level,
     save_models_config,
 )
 from vazir.core.doctor import format_doctor_report, run_doctor
@@ -505,21 +507,24 @@ def handle_slash_command(
             ui.show_warning("Использование: /confirm-edits [on|off]")
     elif cmd == "/access":
         if not arg:
-            ui.show_info(f"Уровень доступа (/access): {loop.access_level} (доступны: {', '.join(ACCESS_LEVELS)})")
+            ui.show_info(
+                f"Уровень доступа (/access): {access_level_label(loop.access_level).lower()} "
+                "(доступны: workspace, inspect, full)"
+            )
         else:
-            lvl = arg.strip().lower()
-            if lvl not in ACCESS_LEVELS:
-                ui.show_warning(f"Неизвестный уровень '{arg}'. Доступны: {', '.join(ACCESS_LEVELS)}")
+            lvl = normalize_access_level(arg)
+            if lvl is None or lvl not in ACCESS_LEVELS:
+                ui.show_warning(f"Неизвестный уровень '{arg}'. Доступны: workspace, inspect, full")
                 return True
             if lvl == "full-control" and loop.access_level != "full-control" and not auto_confirm:
-                if not ui.confirm_command("Повысить уровень доступа до full-control (процессы, службы, GUI)?"):
+                if not ui.confirm_command("Повысить уровень доступа до FULL (процессы, службы, GUI)?"):
                     ui.show_info("Повышение доступа отменено.")
                     return True
             loop.access_level = lvl
             cfg.project.access_level = lvl
             if state is not None:
                 loop.refresh_system_prompt(state)
-            ui.show_info(f"Уровень доступа: {lvl}")
+            ui.show_info(f"Уровень доступа: {access_level_label(lvl)}")
     elif cmd == "/models":
         ollama_cfg = next((m for m in cfg.models if m.provider == "ollama"), None)
         tags = _discover_ollama(ollama_cfg.base_url if ollama_cfg else None, timeout=0.5)

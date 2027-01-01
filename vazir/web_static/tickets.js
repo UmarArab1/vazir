@@ -165,6 +165,7 @@ if (!window.confirm(`Удалить тикет ${name}?`)) return;
       }
       if (data.running === false) {
         loadTickets().catch(() => {});
+        loadBranches().catch(() => {});
       } else if (data.running === true) {
         const loader = el("backlog-loader");
         if (loader) loader.classList.remove("hidden");
@@ -189,6 +190,43 @@ if (impBtn) {
       const r = await C.api("/api/tickets/import-github", { method: "POST", body: { label } });
       renderTickets(r);
       C.toast(`Импортировано из GitHub: ${(r.imported || []).length}`, "ok");
+    } catch (err) {
+      C.toast(err.message, "err");
+    }
+  });
+}
+const mergeBtn = el("btn-merge-branch");
+if (mergeBtn) {
+  mergeBtn.addEventListener("click", async () => {
+    if (!activeBranchName) return;
+    if (!window.confirm(`Выполнить merge ветки ${activeBranchName} в текущую базовую ветку?`)) return;
+    try {
+      const r = await C.api("/api/tickets/branches/merge", {
+        method: "POST",
+        body: { branch: activeBranchName },
+      });
+      C.toast(r.message || "Merge выполнен", "ok");
+      el("branch-diff-wrap").classList.add("hidden");
+      loadBranches();
+    } catch (err) {
+      C.toast(err.message, "err");
+    }
+  });
+}
+const delBrBtn = el("btn-delete-branch");
+if (delBrBtn) {
+  delBrBtn.addEventListener("click", async () => {
+    if (!activeBranchName) return;
+    if (!window.confirm(`Удалить ветку ${activeBranchName}? Это действие необратимо.`)) return;
+    try {
+      const r = await C.api("/api/tickets/branches/delete", {
+        method: "POST",
+        body: { branch: activeBranchName },
+      });
+      C.toast(r.message || "Ветка удалена", "ok");
+      el("branch-diff-wrap").classList.add("hidden");
+      activeBranchName = "";
+      loadBranches();
     } catch (err) {
       C.toast(err.message, "err");
     }

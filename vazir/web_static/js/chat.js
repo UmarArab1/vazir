@@ -84,7 +84,7 @@
       thumbsHtml = `<div class="msg-images-note"><span class="msg-img-badge">${C.icon("image", "", 13)} Изображений: ${extras.imagesCount}</span></div>`;
     }
     const headLabelHtml = role === "assistant"
-      ? `<span class="msg-agent-head"><img class="msg-agent-anim" src="vazir_logo/animations/vazir-thinking-loader.svg" alt="" width="18" height="18" /><span>${R.escapeHtml(label)}</span></span>`
+      ? `<span class="msg-agent-head"><img class="msg-agent-anim" src="vazir_logo/vazir_mark.svg" alt="" width="16" height="16" /><span>${R.escapeHtml(label)}</span></span>`
       : `<span>${R.escapeHtml(label)}</span>`;
     const bodyHtml = role === "assistant" ? R.renderMarkdown(content) : R.escapeHtml(content).replace(/\n/g, "<br>");
     card.innerHTML =
@@ -103,7 +103,39 @@
     return card;
   }
 
-  function ensureThinkingBox() {
+  function setAssistantStreaming(card, isStreaming) {
+  if (!card) return;
+  card.classList.toggle("streaming", Boolean(isStreaming));
+  const img = card.querySelector(".msg-agent-anim");
+  if (img) {
+    img.src = isStreaming
+      ? "vazir_logo/animations/vazir-thinking-loader.svg"
+      : "vazir_logo/vazir_mark.svg";
+    img.width = isStreaming ? 18 : 16;
+    img.height = isStreaming ? 18 : 16;
+  }
+}
+
+async function steerChat() {
+  const input = el("chat-input");
+  const text = input.value.trim();
+  if (!text) return;
+  input.value = "";
+  A.autoResizeInput();
+  hideAutocomplete();
+  try {
+    await C.api("/api/steer", {
+      method: "POST",
+      body: { message: text, session_id: state.status.session_id || "" },
+    });
+    appendToolRow(`↳ Направлено: ${text.slice(0, 80)}`, "ok");
+    C.toast("Корректировка передана агенту", "ok");
+  } catch (err) {
+    C.toast(err.message, "err");
+  }
+}
+
+function ensureThinkingBox() {
     if (!state.thinkingEl) {
       const feed = el("chat-feed");
       const welcome = feed.querySelector(".welcome-empty");
@@ -725,6 +757,8 @@
     renderAutocomplete,
     applyAutocomplete,
     updateAutocomplete,
+    setAssistantStreaming,
+    steerChat,
     sendChat,
     flushNextQueued,
     filterChatMessages,

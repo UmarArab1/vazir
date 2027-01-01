@@ -222,3 +222,122 @@ def get_branch_diff(app: "WebAppState", branch: str) -> Tuple[int, Dict[str, Any
         "log": (log_res.stdout or "").strip(),
         "diff": (diff_res.stdout or "").strip() or "Изменений относительно базовой ветки нет.",
     }
+
+
+def import_github_to_tickets(app: "WebAppState", data: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+    label = str(data.get("label", "") or "").strip()
+    repo = str(data.get("repo", "") or "").strip()
+    raw_limit = data.get("limit", 10)
+    try:
+        limit = max(1, min(50, int(raw_limit)))
+    except (TypeError, ValueError):
+        limit = 10
+    ok, created, msg = import_github_tickets(app.root, label=label, repo=repo, limit=limit)
+    if not ok:
+        return HTTPStatus.BAD_REQUEST, {"ok": False, "error": msg}
+    return HTTPStatus.OK, {
+        "ok": True,
+        "imported": [p.name for p in created],
+        "message": msg,
+        **list_tickets_payload(app),
+    }
+
+
+def create_branch_pr(app: "WebAppState", data: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+    bname = str(data.get("branch", "") or "").strip()
+    if not bname or ".." in bname or not _SAFE_BRANCH_RE.match(bname):
+        return HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Недопустимое имя ветки"}
+    title = str(data.get("title", "") or f"Backlog: {bname}").strip()
+    body = str(data.get("body", "") or "").strip()
+    draft = bool(data.get("draft", True))
+    base = str(data.get("base", "") or (_current_branch(app.root) or "")).strip()
+    ok, msg = gh_create_pr(
+        title,
+        body=body,
+        base=base,
+        head=bname,
+        draft=draft,
+        root=app.root,
+        confirm_fn=lambda _: True,
+    )
+    if not ok:
+        return HTTPStatus.BAD_REQUEST, {"ok": False, "error": msg}
+    return HTTPStatus.OK, {"ok": True, "branch": bname, "message": msg}
+
+
+def merge_branch(app: "WebAppState", data: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+    bname = str(data.get("branch", "") or "").strip()
+    if not bname or ".." in bname or not _SAFE_BRANCH_RE.match(bname):
+        return HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Недопустимое имя ветки"}
+    if app._busy or app._backlog_running:
+        return HTTPStatus.CONFLICT, {"ok": False, "error": "Агент или backlog сейчас выполняется."}
+    cur = _current_branch(app.root) or ""
+    if cur and bname == cur:
+        return HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Нельзя выполнить merge текущей ветки в саму себя"}
+    try:
+        st_res = subprocess.run(
+            ["git", "status", "--porcelain"],
+            cwd=app.root,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)}
+    if st_res.returncode != 0:
+        return HTTPStatus.BAD_REQUEST, {"ok": False, "error": (st_res.stderr or "Не удалось проверить git status").strip()}
+    if (st_res.stdout or "").strip():
+        return HTTPStatus.CONFLICT, {
+            "ok": False,
+            "error": "Рабочее дерево содержит незакоммиченные изменения. Закоммитьте или очистите их перед merge.",
+        }
+    try:
+        m_res = subprocess.run(
+            ["git", "merge", "--no-ff", bname],
+            cwd=app.root,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)}
+    if m_res.returncode != 0:
+        subprocess.run(["git", "merge", "--abort"], cwd=app.root, capture_output=True, timeout=15)
+        err = (m_res.stderr or m_res.stdout or "Ошибка merge ветки").strip()
+        return HTTPStatus.CONFLICT, {"ok": False, "error": err}
+    return HTTPStatus.OK, {
+        "ok": True,
+        "branch": bname,
+        "base": cur,
+        "message": f"Ветка {bname} успешно влита в {cur or 'текущую ветку'}",
+    }
+
+
+def delete_branch(app: "WebAppState", data: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+    bname = str(data.get("branch", "") or "").strip()
+    if not bname or ".." in bname or not _SAFE_BRANCH_RE.match(bname):
+        return HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Недопустимое имя ветки"}
+    cur = _current_branch(app.root) or ""
+    if cur and bname == cur:
+        return HTTPStatus.CONFLICT, {"ok": False, "error": "Нельзя удалить текущую активную ветку"}
+    try:
+        d_res = subprocess.run(
+            ["git", "branch", "-D", bname],
+            cwd=app.root,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)}
+    if d_res.returncode != 0:
+        err = (d_res.stderr or d_res.stdout or "Не удалось удалить ветку").strip()
+        return HTTPStatus.BAD_REQUEST, {"ok": False, "error": err}
+    return HTTPStatus.OK, {
+        "ok": True,
+        "branch": bname,
+        "message": f"Ветка {bname} удалена",
+    }

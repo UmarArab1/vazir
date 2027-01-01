@@ -64,6 +64,8 @@
 
     el("btn-new-session").addEventListener("click", A.newSession);
     el("btn-send").addEventListener("click", A.sendChat);
+    const steerBtn = el("btn-steer");
+    if (steerBtn) steerBtn.addEventListener("click", A.steerChat);
     el("btn-retry").addEventListener("click", A.retryLastTurn);
     el("btn-cancel").addEventListener("click", () => C.api("/api/cancel", { method: "POST" }));
     el("btn-toggle-right").addEventListener("click", () => el("app-shell").classList.toggle("right-collapsed"));

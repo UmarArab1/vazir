@@ -288,6 +288,7 @@ class VazirUI:
             ),
             "/mode": (
                 ("auto", "Каскад всех моделей"),
+                ("smart", "Гибрид: fast на разведку, primary на правки/ошибки"),
                 ("primary", "Приоритет основных моделей"),
                 ("fast", "Приоритет быстрых моделей"),
                 ("manual", "Ручной выбор модели"),
@@ -295,9 +296,9 @@ class VazirUI:
             "/plan": (("on", "Включить read-only режим"), ("off", "Выключить режим планирования")),
             "/confirm-edits": (("on", "Спрашивать перед каждой правкой"), ("off", "Применять правки без запроса")),
             "/access": (
-                ("repo", "Только каталог проекта (по умолчанию)"),
-                ("host-read", "Чтение файлов ОС, службы status, скриншоты"),
-                ("full-control", "Полный контроль процессов, служб и GUI"),
+                ("workspace", "Только каталог проекта (по умолчанию)"),
+                ("inspect", "Чтение файлов ОС, службы status, скриншоты"),
+                ("full", "Полный контроль процессов, служб и GUI"),
             ),
             "/fallback": (("on", "Разрешить переход на резервные модели"), ("off", "Только выбранная модель")),
             "/mcp": (("import", "Импорт из Claude/Gemini/Codex"), ("reload", "Перезагрузить MCP-серверы")),
@@ -517,7 +518,8 @@ class VazirUI:
                     mode_tag = "CONFIRM-EDITS"
                 else:
                     mode_tag = "NORMAL"
-                access_raw = str(ctx.get("access_level", "repo") or "repo").upper()
+                access_map = {"repo": "WORKSPACE", "host-read": "INSPECT", "full-control": "FULL"}
+                access_raw = access_map.get(str(ctx.get("access_level", "repo") or "repo").lower(), str(ctx.get("access_level", "repo")).upper())
                 access_tag = f"[{access_raw}]"
                 if ui_ref.submit_key == "ctrl+enter":
                     keys_hint = "Ctrl+Enter/Alt+Enter — отправить · Enter — новая строка"
@@ -632,13 +634,14 @@ class VazirUI:
 
                 p_label = "CLI+свой" if prompt_mode == "custom" else "CLI"
                 sess_label = f"{session_title[:24]} ({session_id[-6:]})" if session_id else f"новая · всего {session_count}"
-                access_level = str(ctx.get("access_level", "repo") or "repo").upper()
+                access_raw_k = str(ctx.get("access_level", "repo") or "repo").lower()
+                access_level = {"repo": "WORKSPACE", "host-read": "INSPECT", "full-control": "FULL"}.get(access_raw_k, access_raw_k.upper())
                 untrusted = bool(ctx.get("untrusted_external", False))
                 status = Text()
                 status.append("─ ", style="bright_black")
                 if plan_mode:
                     status.append("[PLAN] ", style="bold yellow")
-                access_style = "bold red" if access_level == "FULL-CONTROL" else ("bold yellow" if access_level == "HOST-READ" else "bold cyan")
+                access_style = "bold red" if access_level == "FULL" else ("bold yellow" if access_level == "INSPECT" else "bold cyan")
                 status.append(f"[{access_level}] ", style=access_style)
                 if untrusted:
                     status.append("[TAINT] ", style="bold red")

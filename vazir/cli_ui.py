@@ -70,7 +70,7 @@ _HELP_SECTIONS: List[Tuple[str, List[Tuple[str, str]]]] = [
         [
             ("/models", "статус каскада моделей и cooldown"),
             ("/model [name|auto]", "выбрать активную модель или вернуть каскад"),
-            ("/mode [auto|primary|fast|manual]", "режим автовыбора моделей"),
+            ("/mode [auto|smart|primary|fast|manual]", "режим автовыбора моделей"),
             ("/fallback [on|off]", "переключение резервных моделей каскада"),
             ("/think [auto|off|low|medium|high]", "глубина рассуждений модели"),
             ("/prompt [default|custom|<text>]", "базовый CLI или CLI + пользовательский поверх"),
@@ -90,7 +90,7 @@ _HELP_SECTIONS: List[Tuple[str, List[Tuple[str, str]]]] = [
             ("/mcp [import|reload]", "статус, импорт и перезагрузка MCP-серверов"),
             ("/extensions [add|remove|reload]", "расширения и пользовательские команды"),
             ("/confirm-edits [on|off]", "подтверждение каждой правки перед записью"),
-            ("/access [repo|host-read|full-control]", "уровень доступа к ПК"),
+            ("/access [workspace|inspect|full]", "уровень доступа к ПК"),
             ("/settings [key val]", "интерактивное табовое меню настроек"),
             ("/doctor [--ping]", "диагностика конфигов, ключей, Ollama, LSP и пинг моделей"),
             ("/copy", "скопировать последний ответ модели в буфер обмена"),

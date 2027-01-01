@@ -226,9 +226,10 @@
     el("session-heading").textContent = st.session_title || "Новая сессия";
 
     const access = String(st.access_level || "repo").toLowerCase();
+    const accessLabel = st.access_label || (access === "full-control" ? "FULL" : access === "host-read" ? "INSPECT" : "WORKSPACE");
     const badgeAccess = el("badge-access");
     const accessIcon = access === "full-control" ? "shield-alert" : access === "host-read" ? "shield-eye" : "shield-repo";
-    badgeAccess.innerHTML = `${C.icon(accessIcon, "", 11)}<span>${R.escapeHtml(access.toUpperCase())}</span>`;
+    badgeAccess.innerHTML = `${C.icon(accessIcon, "", 11)}<span>${R.escapeHtml(accessLabel)}</span>`;
     badgeAccess.className = `badge badge-access ${access}`;
     el("access-select").value = access;
 
@@ -247,10 +248,16 @@
     badgeTaint.innerHTML = `${C.icon("warning-triangle", "", 11)}<span>TAINT</span>`;
     badgeTaint.classList.toggle("hidden", !st.untrusted_external);
 
-    const modelName = st.active_model_label || st.last_model || st.active_model || st.selection_mode || "auto";
+    const modelName = st.active_model_label || st.next_model_label || st.last_model || st.active_model || st.selection_mode || "auto";
     el("badge-model").textContent = modelName;
     el("badge-model").classList.remove("hidden");
     el("model-select").value = st.active_model || "auto";
+    const nextHint = el("next-model-hint");
+    if (nextHint) {
+      const showNext = !st.active_model && st.next_model_label;
+      nextHint.classList.toggle("hidden", !showNext);
+      if (showNext) nextHint.textContent = `→ ${st.next_model_label}`;
+    }
     if (st.selection_mode) el("mode-select").value = st.selection_mode;
     if (st.thinking_level) el("think-select").value = st.thinking_level;
 
@@ -262,6 +269,8 @@
     el("btn-retry").classList.toggle("hidden", !state.hasUserMessages || Boolean(st.busy));
 
     el("btn-cancel").classList.toggle("hidden", !st.busy);
+    const steerBtn = el("btn-steer");
+    if (steerBtn) steerBtn.classList.toggle("hidden", !st.busy);
     const sendBtn = el("btn-send");
     sendBtn.disabled = false;
     const sendSpan = sendBtn.querySelector("span");

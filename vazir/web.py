@@ -12,14 +12,15 @@ import sys
 import threading
 import time
 import webbrowser
+from collections import deque
 from http.server import ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 
 from vazir.agent.loop import AgentLoop, AgentState
 from vazir.agent.router import LLMMessage, ModelRouter, RouterError, TaskCancelled, ToolCall
 from vazir.context.mapper import estimate_tokens
-from vazir.core.config import VazirConfig, _atomic_write_text
+from vazir.core.config import VazirConfig, _atomic_write_text, access_level_label
 from vazir.core.sessions import (
     SessionManager,
     SessionRecord,
@@ -158,7 +159,9 @@ class WebAppState:
         self.static_dir = get_web_static_dir()
 
         self._clients_lock = threading.Lock()
-        self._clients: List[queue.Queue[Optional[Tuple[str, Dict[str, Any]]]]] = []
+        self._clients: List[queue.Queue[Optional[Tuple[int, str, Dict[str, Any]]]]] = []
+        self._sse_seq = 0
+        self._sse_buffer: Deque[Tuple[int, str, Dict[str, Any]]] = deque(maxlen=250)
         self._run_lock = threading.Lock()
         self._active_runs: Dict[str, Dict[str, Any]] = {}
         self._tls = threading.local()
@@ -313,30 +316,46 @@ class WebAppState:
         self._lsp_cache = (now, servers)
         return servers
 
-    def subscribe(self) -> queue.Queue[Optional[Tuple[str, Dict[str, Any]]]]:
-        q: queue.Queue[Optional[Tuple[str, Dict[str, Any]]]] = queue.Queue(maxsize=500)
+    def subscribe(self) -> queue.Queue[Optional[Tuple[int, str, Dict[str, Any]]]]:
+        q: queue.Queue[Optional[Tuple[int, str, Dict[str, Any]]]] = queue.Queue(maxsize=500)
         with self._clients_lock:
             self._clients.append(q)
         return q
 
-    def unsubscribe(self, q: queue.Queue[Optional[Tuple[str, Dict[str, Any]]]]) -> None:
+    def unsubscribe(self, q: queue.Queue[Optional[Tuple[int, str, Dict[str, Any]]]]) -> None:
         with self._clients_lock:
             if q in self._clients:
                 self._clients.remove(q)
 
+    def replay_events_since(self, last_id: int) -> Tuple[List[Tuple[int, str, Dict[str, Any]]], bool]:
+        """Возвращает (пропущенные_события, буфер_устарел)."""
+        if last_id <= 0:
+            return [], False
+        with self._clients_lock:
+            if not self._sse_buffer:
+                return [], False
+            oldest_seq = self._sse_buffer[0][0]
+            stale = last_id < (oldest_seq - 1)
+            missed = [item for item in self._sse_buffer if item[0] > last_id]
+            return missed, stale
+
     def broadcast(self, event: str, data: Dict[str, Any]) -> None:
         with self._clients_lock:
+            self._sse_seq += 1
+            seq = self._sse_seq
+            item = (seq, event, data)
+            self._sse_buffer.append(item)
             clients = list(self._clients)
         critical = event in _CRITICAL_SSE_EVENTS
         for q in clients:
             try:
-                q.put_nowait((event, data))
+                q.put_nowait(item)
             except queue.Full:
                 if not critical and event != "state":
                     continue
                 try:
                     q.get_nowait()
-                    q.put_nowait((event, data))
+                    q.put_nowait(item)
                 except (queue.Empty, queue.Full):
                     pass
 
@@ -411,6 +430,8 @@ class WebAppState:
                 self.broadcast("taint", {"untrusted_external": True, "session_id": sid})
         elif kind in ("budget", "limit", "cancelled"):
             self.broadcast("error", {"message": message, "kind": kind, "session_id": sid})
+        elif kind == "steering":
+            self.broadcast("steering", {"message": message, "session_id": sid})
         elif kind == "cmd_line":
             self.broadcast("cmd_line", {"line": message, "session_id": sid})
         elif kind in ("thinking_start", "thinking_end", "thinking_stream_end", "stream_end"):
@@ -508,7 +529,26 @@ class WebAppState:
             plan_mode_st = st.plan_mode
             untrusted = bool(st.untrusted_external)
             prompt_mode_st = st.prompt_mode
+            st_active_model = st.active_model
+            st_sel_mode = st.selection_mode
+            st_think = st.thinking_level
+            st_confirm = st.confirm_edits
         budget_tok = self.loop._effective_context_budget()
+        eff_sel = st_sel_mode or self.router.selection_mode
+        eff_active = (st_active_model if st_sel_mode else (st_active_model or self.router.active_model)) or ""
+        eff_think = st_think or self.router.thinking_level
+        eff_confirm = bool(self.loop.confirm_edits if st_confirm is None else st_confirm)
+        eff_model_cfg = self.router._find_model(eff_active) if eff_active else None
+        eff_active_label = (
+            eff_model_cfg.model
+            if eff_model_cfg is not None
+            else (self.router.active_model_label() if eff_active else "")
+        )
+        next_info = self.router.next_model_info(
+            model_override=eff_active or None,
+            selection_mode_override=eff_sel,
+        )
+        next_label = str(next_info.get("model") or next_info.get("name") or "")
         rec = self.session_ref.get("record")
         cur_sid = rec.id if rec is not None else ""
         with self._run_lock:
@@ -529,13 +569,15 @@ class WebAppState:
             "active_session_ids": active_ids,
             "backlog_running": self._backlog_running,
             "access_level": self.loop.access_level,
+            "access_label": access_level_label(self.loop.access_level),
             "plan_mode": bool(self.loop.plan_mode or plan_mode_st),
-            "confirm_edits": bool(self.loop.confirm_edits),
+            "confirm_edits": eff_confirm,
             "untrusted_external": untrusted,
-            "thinking_level": self.router.thinking_level,
-            "selection_mode": self.router.selection_mode,
-            "active_model": self.router.active_model or "",
-            "active_model_label": self.router.active_model_label() if self.router.active_model else "",
+            "thinking_level": eff_think,
+            "selection_mode": eff_sel,
+            "active_model": eff_active,
+            "active_model_label": eff_active_label,
+            "next_model_label": next_label,
             "allow_fallback": bool(self.router.allow_fallback),
             "active_prompt": prompt_mode_st or self.cfg.prompts.active_prompt,
             "session_id": rec.id if rec is not None else "",
@@ -656,6 +698,19 @@ class WebAppState:
 
         threading.Thread(target=_worker, daemon=True, name=f"vazir-web-agent-{run_sid[-6:]}").start()
         return True, "started"
+
+    def steer_chat(self, message: str, session_id: Optional[str] = None) -> Tuple[bool, str]:
+        """Отправляет корректирующую инструкцию активному ходу (mid-turn steering)."""
+        clean = message.strip()
+        if not clean:
+            return False, "Пустое сообщение."
+        target_sid = session_id or (self.session_ref["record"].id if self.session_ref.get("record") else "")
+        with self._run_lock:
+            ctx = self._active_runs.get(target_sid)
+        if ctx is None:
+            return False, "В этой сессии сейчас нет активной задачи."
+        self.loop.steer(ctx["state"], clean)
+        return True, "Корректировка передана агенту."
 
     def cancel_chat(self, session_id: Optional[str] = None) -> None:
         target_sid = session_id or (self.session_ref["record"].id if self.session_ref.get("record") else "")

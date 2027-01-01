@@ -24,6 +24,9 @@ ai_context.txt
 *.pem
 *.key
 
+# Local evals (private)
+evals/
+
 # Editors / OS
 .idea/
 .vscode/
