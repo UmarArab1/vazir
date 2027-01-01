@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import io
-import json
 import subprocess
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import List, Optional
 
 from vazir.agent.loop import AgentLoop, AgentState
 from vazir.agent.router import LLMMessage, LLMResponse, ModelRouter, TaskCancelled, ToolCall

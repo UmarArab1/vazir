@@ -8,10 +8,10 @@ import subprocess
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Dict, List
 
 from vazir.agent.loop import AgentLoop, AgentState
-from vazir.agent.router import LLMMessage, LLMResponse, ModelRouter, ToolCall
+from vazir.agent.router import LLMResponse, ModelRouter, ToolCall
 from vazir.agent.subagents import run_subagent_task
 from vazir.backlog import run_backlog
 from vazir.core.config import ModelConfig, VazirConfig, discover_ollama_models
