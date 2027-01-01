@@ -140,7 +140,8 @@ class VazirUI:
         notify_on_complete: bool = True,
         notify_threshold_sec: int = 15,
     ) -> None:
-        self.use_rich = HAS_RICH and not force_plain
+        self.force_plain = bool(force_plain)
+        self.use_rich = HAS_RICH and not self.force_plain
         self.console = Console() if self.use_rich else None
         self.root = root.resolve() if root is not None else None
         self._enable_history = enable_history
