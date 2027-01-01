@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vazir"
-version = "0.3.1"
+version = "0.3.2"
 description = "vazir CLI: context engine, atomic patching with checkpoints, LSP feedback, and ReAct agent loop."
 readme = "README.md"
 license = { text = "MIT" }
