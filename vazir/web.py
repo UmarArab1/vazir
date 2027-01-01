@@ -29,7 +29,7 @@ from vazir.core.sessions import (
 )
 from vazir.tools.lsp import LSPManager
 from vazir.web_console import SystemTerminalSession
-from vazir.web_routes import make_handler as _make_handler
+from vazir.web_routes import _CLIENT_DISCONNECT_ERRORS, make_handler as _make_handler
 
 _HTML_INCLUDE_RE = re.compile(r"<!--\s*include:([a-zA-Z0-9_./-]+)\s*-->")
 _CRITICAL_SSE_EVENTS = frozenset({"done", "confirm_request", "error", "taint", "backlog"})
@@ -1029,6 +1029,16 @@ class WebAppState:
                 self._pending_confirm["event"].set()
 
 
+class _VazirThreadingHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer, подавляющий шумные трейсбеки при обрыве соединения клиентом."""
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        exc = sys.exc_info()[1]
+        if isinstance(exc, _CLIENT_DISCONNECT_ERRORS):
+            return
+        super().handle_error(request, client_address)
+
+
 def _bind_server_with_fallback(
     host: str,
     port: int,
@@ -1037,12 +1047,12 @@ def _bind_server_with_fallback(
     max_attempts: int = 20,
 ) -> Tuple[ThreadingHTTPServer, int]:
     if port == 0:
-        srv = ThreadingHTTPServer((host, 0), handler_cls)
+        srv = _VazirThreadingHTTPServer((host, 0), handler_cls)
         return srv, int(srv.server_address[1])
     last_exc: Optional[OSError] = None
     for candidate in range(port, min(65536, port + max_attempts)):
         try:
-            srv = ThreadingHTTPServer((host, candidate), handler_cls)
+            srv = _VazirThreadingHTTPServer((host, candidate), handler_cls)
             return srv, candidate
         except OSError as exc:
             last_exc = exc
