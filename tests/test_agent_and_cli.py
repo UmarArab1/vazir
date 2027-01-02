@@ -753,6 +753,7 @@ def test_cli_new_load_cost_sync_and_write_stale_guard(tmp_path: Path, monkeypatc
 
 
 def test_ux_model_selection_thinking_stream_and_ui_completer(tmp_path: Path, monkeypatch, capsys):
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     monkeypatch.setenv("GEMINI_API_KEY", "gk")
     models = [
         ModelConfig(name="openai-default", provider="openai", model="gpt-4.1", api_key_env="OPENAI_API_KEY"),

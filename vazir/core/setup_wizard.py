@@ -114,6 +114,8 @@ PROVIDER_SPECS: Tuple[ProviderSpec, ...] = (
     ),
 )
 
+DEFAULT_GITHUB_CLIENT_ID = "Iv23li2JZJLEzkW46DP1"
+
 _CRED_ENV_KEYS = frozenset({
     "OPENAI_API_KEY",
     "ANTHROPIC_API_KEY",
@@ -127,6 +129,127 @@ _CRED_ENV_KEYS = frozenset({
     "GEMINI_BASE_URL",
     "OLLAMA_HOST",
 })
+
+
+def get_github_client_id() -> str:
+    return os.environ.get("VAZIR_GITHUB_CLIENT_ID", "").strip() or DEFAULT_GITHUB_CLIENT_ID
+
+
+def _github_oauth_post(url: str, payload: Dict[str, Any], timeout: float = 10.0) -> Dict[str, Any]:
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "User-Agent": "vazir-cli",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8", errors="replace"))
+
+
+def request_github_device_code(
+    client_id: Optional[str] = None,
+    *,
+    scopes: str = "repo,read:user",
+    timeout: float = 8.0,
+) -> Dict[str, Any]:
+    """Запрашивает у GitHub одноразовый user_code и device_code для авторизации устройства (RFC 8628)."""
+    cid = (client_id or get_github_client_id()).strip()
+    if not cid:
+        return {"ok": False, "error": "Не задан Client ID GitHub App"}
+    try:
+        data = _github_oauth_post(
+            "https://github.com/login/device/code",
+            {"client_id": cid, "scope": scopes},
+            timeout=timeout,
+        )
+    except urllib.error.HTTPError as e:
+        return {"ok": False, "error": f"Ошибка запроса кода устройства (HTTP {e.code})"}
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
+        return {"ok": False, "error": f"Нет соединения с GitHub: {e}"}
+
+    if "device_code" not in data or "user_code" not in data:
+        err_msg = data.get("error_description") or data.get("error") or "Не удалось получить код устройства"
+        return {"ok": False, "error": err_msg}
+
+    return {
+        "ok": True,
+        "device_code": data["device_code"],
+        "user_code": data["user_code"],
+        "verification_uri": data.get("verification_uri", "https://github.com/login/device"),
+        "expires_in": data.get("expires_in", 900),
+        "interval": max(5, int(data.get("interval", 5))),
+    }
+
+
+def poll_github_device_token(
+    device_code: str,
+    client_id: Optional[str] = None,
+    *,
+    timeout: float = 8.0,
+) -> Dict[str, Any]:
+    """Опрашивает GitHub на предмет подтверждения авторизации устройства пользователем."""
+    cid = (client_id or get_github_client_id()).strip()
+    clean_code = device_code.strip()
+    if not clean_code:
+        return {"ok": False, "error": "Отсутствует device_code"}
+    try:
+        data = _github_oauth_post(
+            "https://github.com/login/oauth/access_token",
+            {
+                "client_id": cid,
+                "device_code": clean_code,
+                "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+            },
+            timeout=timeout,
+        )
+    except urllib.error.HTTPError as e:
+        return {"ok": False, "error": f"Ошибка проверки авторизации (HTTP {e.code})"}
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
+        return {"ok": False, "error": f"Нет соединения с GitHub: {e}"}
+
+    token = data.get("access_token")
+    if token:
+        save_user_credentials({"GITHUB_TOKEN": token}, apply_env=True)
+        login = ""
+        try:
+            req_u = urllib.request.Request(
+                "https://api.github.com/user",
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Accept": "application/vnd.github+json",
+                    "User-Agent": "vazir-cli",
+                    "X-GitHub-Api-Version": "2022-11-28",
+                },
+                method="GET",
+            )
+            with urllib.request.urlopen(req_u, timeout=5.0) as resp_u:
+                u_data = json.loads(resp_u.read().decode("utf-8", errors="replace"))
+                login = str(u_data.get("login") or "").strip()
+        except Exception:
+            pass
+        return {
+            "ok": True,
+            "status": "approved",
+            "access_token_masked": mask_secret(token),
+            "login": login,
+            "message": f"GitHub успешно подключён (@{login})" if login else "GitHub успешно подключён",
+        }
+
+    err = data.get("error")
+    if err == "authorization_pending":
+        return {"ok": True, "status": "pending"}
+    if err == "slow_down":
+        return {"ok": True, "status": "slow_down", "interval": int(data.get("interval", 10))}
+    if err == "expired_token":
+        return {"ok": False, "status": "expired", "error": "Время действия кода истекло. Повторите вход."}
+    if err == "access_denied":
+        return {"ok": False, "status": "denied", "error": "Авторизация отклонена."}
+
+    return {"ok": False, "error": data.get("error_description") or err or "Неизвестный ответ авторизации"}
 
 
 def credentials_path(target_dir: Optional[Path] = None) -> Path:

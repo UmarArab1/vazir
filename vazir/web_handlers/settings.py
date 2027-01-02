@@ -32,7 +32,9 @@ from vazir.core.setup_wizard import (
     provider_key_status,
     refresh_provider_models,
     save_user_credentials,
-    test_provider_key,
+    poll_github_device_token,
+request_github_device_code,
+test_provider_key,
 )
 from vazir.tools.fs import write_text
 from vazir.tools.mcp import import_external_mcp_configs
@@ -571,6 +573,23 @@ def post_attribution_settings(app: "WebAppState", data: Dict[str, Any]) -> Tuple
     if data.get("persist", True):
         save_cli_config(app.cfg)
     return HTTPStatus.OK, {"ok": True, "attribution": updated, "status": app.snapshot_status()}
+
+
+def start_github_device_flow_api(app: "WebAppState", data: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+    client_id = str(data.get("client_id", "") or "").strip() or None
+    res = request_github_device_code(client_id=client_id)
+    return (HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST), res
+
+
+def poll_github_device_flow_api(app: "WebAppState", data: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+    device_code = str(data.get("device_code", "") or "").strip()
+    client_id = str(data.get("client_id", "") or "").strip() or None
+    if not device_code:
+        return HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Укажите device_code"}
+    res = poll_github_device_token(device_code, client_id=client_id)
+    if res.get("status") == "approved":
+        app.broadcast("state", app.snapshot_status())
+    return (HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST), res
 
 
 def test_provider_key_api(app: "WebAppState", data: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:

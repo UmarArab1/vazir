@@ -385,7 +385,38 @@
     </div>
   </div>
 
-  <div class="toast-container" id="toast-container"></div>
+  <div class="modal-backdrop hidden" id="github-device-modal">
+  <div class="modal modal-card gh-device-modal">
+    <div class="modal-head">
+      <div class="modal-title modal-title-icon">
+        <svg class="ui-svg" width="16" height="16" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-plug"/></svg>
+        <span>Подключение GitHub</span>
+      </div>
+      <button class="btn btn-ghost btn-sm" id="btn-close-gh-device" type="button" title="Закрыть">
+        <svg class="ui-svg" width="14" height="14" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-close"/></svg>
+      </button>
+    </div>
+    <p class="pane-desc">Для быстрой авторизации перейдите на страницу GitHub и введите этот одноразовый код:</p>
+    <div class="gh-user-code-wrap">
+      <span class="gh-user-code-text" id="gh-device-user-code">----</span>
+      <button class="btn btn-ghost btn-sm copy-btn" id="btn-copy-gh-code" type="button">
+        <svg class="ui-svg" width="13" height="13" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-copy"/></svg>
+        <span>Копировать код</span>
+      </button>
+    </div>
+    <div class="gh-device-action-row">
+      <a class="btn btn-primary" id="btn-open-gh-device" href="https://github.com/login/device" target="_blank" rel="noopener noreferrer">
+        <span>Открыть страницу GitHub ↗</span>
+      </a>
+    </div>
+    <div class="gh-device-poll-status" id="gh-device-poll-status">
+      <img src="vazir_logo/animations/tool-spinner.svg" alt="" width="16" height="16" />
+      <span>Ожидание подтверждения на GitHub...</span>
+    </div>
+  </div>
+</div>
+
+<div class="toast-container" id="toast-container"></div>
 
   <script src="render.js"></script>
   <script src="common.js"></script>

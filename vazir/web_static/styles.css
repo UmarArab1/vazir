@@ -1107,5 +1107,42 @@ details.tool-group { border-left: 0; padding-left: 0; }
   grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
   gap: 16px;
 }
+.gh-device-modal {
+  text-align: center;
+  max-width: 440px;
+}
+.gh-user-code-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 16px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius);
+  background: var(--surface);
+  margin: 8px 0;
+}
+.gh-user-code-text {
+  font-family: var(--mono);
+  font-size: 28px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  color: var(--accent);
+  user-select: all;
+}
+.gh-device-action-row {
+  display: flex;
+  justify-content: center;
+  margin: 4px 0 10px;
+}
+.gh-device-poll-status {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  color: var(--dim);
+  font-size: 12.5px;
+}
 
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }

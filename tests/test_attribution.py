@@ -240,3 +240,76 @@ def test_backlog_commit_includes_co_author_and_stealth(tmp_path: Path):
     ).stdout
     assert "Co-authored-by: Vazir AI <vazir-ai[bot]@users.noreply.github.com>" in body
     assert "Signed-off-by: Developer <dev@test.local>" in body
+
+
+    def test_github_device_flow_endpoints(tmp_path: Path, monkeypatch):
+        monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path / "home"))
+        (tmp_path / "home").mkdir(parents=True, exist_ok=True)
+        monkeypatch.setenv("VAZIR_CONFIG_DIR", str(tmp_path / "cfg"))
+        monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+        monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+        monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+        monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+        monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+        monkeypatch.delenv("GH_TOKEN", raising=False)
+
+        cfg = VazirConfig(models=[ModelConfig(name="local", provider="ollama", model="m")])
+        router = ModelRouter(cfg.models)
+        lsp = LSPManager(tmp_path)
+        loop = AgentLoop(tmp_path, cfg, router=router, lsp=lsp)
+
+        server, app, _ = create_web_server(tmp_path, cfg, router, lsp, loop, host="127.0.0.1", port=0)
+        port = server.server_address[1]
+        base = f"http://127.0.0.1:{port}"
+        hdr = {"X-Vazir-Token": app.token}
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+
+        try:
+            device_poll_calls = 0
+
+            def _fake_gh_oauth(url: str, payload: dict, timeout: float = 10.0):
+                nonlocal device_poll_calls
+                if "device/code" in url:
+                    return {
+                        "device_code": "dev_code_12345",
+                        "user_code": "WDJB-MJHT",
+                        "verification_uri": "https://github.com/login/device",
+                        "interval": 5,
+                    }
+                if "oauth/access_token" in url:
+                    device_poll_calls += 1
+                    if device_poll_calls == 1:
+                        return {"error": "authorization_pending"}
+                    return {"access_token": "ghu_test_token_approved_98765", "token_type": "bearer"}
+                return {}
+
+            monkeypatch.setattr("vazir.core.setup_wizard._github_oauth_post", _fake_gh_oauth)
+            monkeypatch.setattr(
+                "vazir.core.setup_wizard.test_provider_key",
+                lambda prov, **kw: {"ok": True, "provider": prov, "message": "Подключение успешно (@octocat)"},
+            )
+
+            st_start, data_start = _http_post(f"{base}/api/auth/github/device/start", {}, headers=hdr)
+            assert st_start == 200 and data_start["ok"] is True
+            assert data_start["user_code"] == "WDJB-MJHT"
+            assert data_start["device_code"] == "dev_code_12345"
+
+            st_poll1, data_poll1 = _http_post(
+                f"{base}/api/auth/github/device/poll",
+                {"device_code": "dev_code_12345"},
+                headers=hdr,
+            )
+            assert st_poll1 == 200 and data_poll1["status"] == "pending"
+
+            st_poll2, data_poll2 = _http_post(
+                f"{base}/api/auth/github/device/poll",
+                {"device_code": "dev_code_12345"},
+                headers=hdr,
+            )
+            assert st_poll2 == 200 and data_poll2["status"] == "approved"
+        finally:
+            app.close_streams()
+            app.restore_loop_hooks()
+            server.shutdown()
+            server.server_close()

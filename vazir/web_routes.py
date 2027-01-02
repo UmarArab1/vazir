@@ -419,6 +419,14 @@ def make_handler(app: "WebAppState") -> type[BaseHTTPRequestHandler]:
                 code, payload = set_h.clear_all_keys_api(app)
                 self._send_json(code, payload)
                 return
+            if path == "/api/auth/github/device/start":
+                code, payload = set_h.start_github_device_flow_api(app, data)
+                self._send_json(code, payload)
+                return
+            if path == "/api/auth/github/device/poll":
+                code, payload = set_h.poll_github_device_flow_api(app, data)
+                self._send_json(code, payload)
+                return
             if path == "/api/settings/attribution":
                 code, payload = set_h.post_attribution_settings(app, data)
                 self._send_json(code, payload)

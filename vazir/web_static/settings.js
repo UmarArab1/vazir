@@ -125,6 +125,10 @@
           ? `<a class="btn btn-ghost btn-sm" href="${R.escapeHtml(p.portal_url)}" target="_blank" rel="noopener noreferrer">Получить ключ ↗</a>`
           : "";
 
+        const connectGhBtn = p.id === "github"
+          ? `<button class="btn btn-primary btn-sm" type="button" data-connect-github="1">${C.icon("plug", "", 13)}<span>Connect GitHub</span></button>`
+          : "";
+
         return (
           `<article class="provider-card" data-provider-card="${R.escapeHtml(p.id)}">` +
           `<div class="provider-card-head">` +
@@ -135,6 +139,7 @@
           advHtml +
           `<div class="provider-test-msg hidden" data-test-msg="${R.escapeHtml(p.id)}"></div>` +
           `<div class="provider-card-foot">` +
+          connectGhBtn +
           `<button class="btn btn-sm" type="button" data-test-provider="${R.escapeHtml(p.id)}">${C.icon("activity", "", 13)}<span>Проверить связь</span></button>` +
           portalLink +
           `</div>` +
@@ -154,7 +159,11 @@
       });
     });
 
-    box.querySelectorAll("[data-test-provider]").forEach((btn) => {
+    box.querySelectorAll("[data-connect-github]").forEach((btn) => {
+  btn.addEventListener("click", () => startGitHubDeviceFlow(btn));
+});
+
+box.querySelectorAll("[data-test-provider]").forEach((btn) => {
       btn.addEventListener("click", async () => {
         const prov = btn.getAttribute("data-test-provider");
         const card = btn.closest("[data-provider-card]");
@@ -216,6 +225,67 @@
       });
     });
   }
+let ghDevicePollTimer = null;
+
+function stopGitHubDevicePoll() {
+  if (ghDevicePollTimer) {
+    clearInterval(ghDevicePollTimer);
+    ghDevicePollTimer = null;
+  }
+  el("github-device-modal")?.classList.add("hidden");
+}
+
+async function startGitHubDeviceFlow(btn) {
+  if (btn) btn.disabled = true;
+  try {
+    const r = await C.api("/api/auth/github/device/start", { method: "POST", body: {} });
+    const modal = el("github-device-modal");
+    const codeEl = el("gh-device-user-code");
+    const openLink = el("btn-open-gh-device");
+    const statusEl = el("gh-device-poll-status");
+    if (!r.ok || !r.user_code) {
+      throw new Error(r.error || "Не удалось запустить авторизацию GitHub");
+    }
+    if (codeEl) codeEl.textContent = r.user_code;
+    if (openLink) openLink.href = r.verification_uri || "https://github.com/login/device";
+    if (statusEl) {
+      statusEl.innerHTML = `<img src="vazir_logo/animations/tool-spinner.svg" alt="" width="16" height="16" /><span>Ожидание подтверждения на GitHub...</span>`;
+    }
+    modal?.classList.remove("hidden");
+    C.copyText(r.user_code, `Код ${r.user_code} скопирован в буфер!`);
+
+    const devCode = r.device_code;
+    let pollInterval = Math.max(5000, Number(r.interval || 5) * 1000);
+    stopGitHubDevicePoll();
+
+    const doPoll = async () => {
+      try {
+        const pr = await C.api("/api/auth/github/device/poll", {
+          method: "POST",
+          body: { device_code: devCode },
+        });
+        if (pr.status === "approved") {
+          stopGitHubDevicePoll();
+          C.toast(pr.message || "GitHub успешно подключён!", "ok");
+          await loadAll();
+        } else if (pr.status === "slow_down") {
+          pollInterval = Math.max(pollInterval + 5000, Number(pr.interval || 10) * 1000);
+          clearInterval(ghDevicePollTimer);
+          ghDevicePollTimer = setInterval(doPoll, pollInterval);
+        } else if (pr.ok === false) {
+          stopGitHubDevicePoll();
+          C.toast(pr.error || "Ошибка авторизации GitHub", "err");
+        }
+      } catch (_) {}
+    };
+    ghDevicePollTimer = setInterval(doPoll, pollInterval);
+  } catch (err) {
+    C.toast(err.message, "err");
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
 function renderTools(tools) {
     const mcpRows = tools.mcp || [];
     el("mcp-table-body").innerHTML = mcpRows.length
@@ -354,7 +424,12 @@ function renderTools(tools) {
     document.querySelectorAll(".settings-tab").forEach((btn) => {
       btn.addEventListener("click", () => switchTab(btn.getAttribute("data-tab")));
     });
-    el("btn-save-settings").addEventListener("click", () => {
+    el("btn-close-gh-device")?.addEventListener("click", stopGitHubDevicePoll);
+el("btn-copy-gh-code")?.addEventListener("click", () => {
+  const code = el("gh-device-user-code")?.textContent || "";
+  if (code) C.copyText(code, "Код скопирован");
+});
+el("btn-save-settings").addEventListener("click", () => {
       saveAll().then(() => { dirty = false; }).catch((err) => C.toast(err.message, "err"));
     });
     el("btn-discover-ollama").addEventListener("click", async () => {
