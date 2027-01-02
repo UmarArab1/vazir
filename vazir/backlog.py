@@ -16,6 +16,7 @@ from vazir.agent.router import LLMMessage, ModelRouter, RouterError
 import json
 from vazir.core.config import VazirConfig
 from vazir.core.security import is_secret
+from vazir.tools.git_commit_helper import commit_with_attribution
 from vazir.tools.github import fetch_github_issues_for_backlog, gh_create_pr
 from vazir.tools.lsp import LSPManager
 from vazir.ui import VazirUI
@@ -409,7 +410,7 @@ def _solve_single_ticket(
         if not ok_staged:
             first_line = next((ln.strip().lstrip("#").strip() for ln in ticket_text.splitlines() if ln.strip()), ticket_path.stem)
             commit_msg = f"chore(backlog): {first_line[:60]}"
-            ok_cm, cm_out = _git(work_root, "commit", "-m", commit_msg)
+            ok_cm, cm_out, _ = commit_with_attribution(work_root, commit_msg, cfg.attribution)
             if not ok_cm:
                 if ticket_removed and ticket_backup is not None and not ticket_path.exists():
                     try:
@@ -429,6 +430,7 @@ def _solve_single_ticket(
                     draft=draft_pr,
                     root=work_root,
                     confirm_fn=pr_confirm,
+                    attribution=cfg.attribution,
                 )
                 if ok_pr:
                     ui.show_info(f"PR создан: {pr_msg}")

@@ -47,9 +47,17 @@
           <svg class="ui-svg" width="15" height="15" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-cpu"/></svg>
           <span>Модели и роутинг</span>
         </button>
+        <button class="settings-tab" data-tab="keys">
+          <svg class="ui-svg" width="15" height="15" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-key"/></svg>
+          <span>API-ключи и доступ</span>
+        </button>
         <button class="settings-tab" data-tab="agent">
           <svg class="ui-svg" width="15" height="15" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-gauge"/></svg>
           <span>Агент и бюджет</span>
+        </button>
+        <button class="settings-tab" data-tab="contributing">
+          <svg class="ui-svg" width="15" height="15" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-git-branch"/></svg>
+          <span>Git и GitHub</span>
         </button>
         <button class="settings-tab" data-tab="prompts">
           <svg class="ui-svg" width="15" height="15" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-file-text"/></svg>
@@ -70,7 +78,7 @@
           <div class="pane-head">
             <div>
               <h2>Модели и каскад роутинга</h2>
-              <p class="pane-desc">Выбор активной модели, режима каскада, API-ключей и обновление моделей от провайдеров.</p>
+              <p class="pane-desc">Выбор активной модели, режима каскада и обновление моделей от провайдеров.</p>
             </div>
             <div class="pane-head-actions">
               <button class="btn btn-sm" id="btn-discover-ollama">
@@ -107,15 +115,6 @@
             </label>
           </div>
 
-          <div class="pane-head">
-            <h3><svg class="ui-svg" width="14" height="14" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-key"/></svg> API-ключи провайдеров</h3>
-            <button class="btn btn-sm" id="btn-save-provider-keys">
-              <svg class="ui-svg" width="14" height="14" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-check"/></svg>
-              <span>Сохранить ключи и обновить модели</span>
-            </button>
-          </div>
-          <div class="form-grid" id="provider-keys-grid"></div>
-
           <h3>Доступные модели</h3>
           <div class="table-wrap">
             <table class="data-table">
@@ -128,7 +127,33 @@
           <div id="models-missing-box" class="empty-hint"></div>
         </section>
 
-        <section class="settings-pane" data-pane="agent">
+        <section class="settings-pane" data-pane="keys">
+  <div class="pane-head">
+    <div>
+      <h2>API-ключи и доступ</h2>
+      <p class="pane-desc">Управление ключами провайдеров, кастомными эндпоинтами и быстрая проверка подключения.</p>
+    </div>
+    <div class="pane-head-actions">
+      <button class="btn btn-danger btn-sm" id="btn-clear-all-keys" type="button">
+        <svg class="ui-svg" width="14" height="14" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-trash"/></svg>
+        <span>Очистить все ключи</span>
+      </button>
+      <button class="btn btn-primary btn-sm" id="btn-save-provider-keys" type="button">
+        <svg class="ui-svg" width="14" height="14" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-check"/></svg>
+        <span>Сохранить ключи и обновить модели</span>
+      </button>
+    </div>
+  </div>
+
+  <div class="keys-storage-banner">
+    <svg class="ui-svg" width="15" height="15" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-shield-check"/></svg>
+    <span>Ключи сохраняются локально в защищённый <code>~/.config/vazir/credentials.json</code> (права <code>0600</code> на POSIX), автоматически маскируются в логах и никогда не коммитятся в проект.</span>
+  </div>
+
+  <div class="provider-cards-grid" id="provider-keys-grid"></div>
+</section>
+
+<section class="settings-pane" data-pane="agent">
           <h2>Агент, бюджет и безопасность</h2>
           <p class="pane-desc">Ограничения шагов и стоимости, уровень доступа к системе и команды автопроверки.</p>
 
@@ -176,6 +201,47 @@
             <span>Команды автопроверки после правок (по одной на строке)</span>
             <textarea id="set-verify-cmds" class="input" rows="3" placeholder="pytest -q"></textarea>
           </label>
+
+          </section>
+
+          <section class="settings-pane" data-pane="contributing">
+            <div class="pane-head">
+              <div>
+                <h2>Контрибьютинг в Git &amp; GitHub</h2>
+                <p class="pane-desc">Режим авторства коммитов (<code>Co-authored-by</code> в списке Contributors), DCO и бейдж в Pull Request.</p>
+              </div>
+              <button class="btn btn-primary btn-sm" id="btn-save-attribution" type="button">
+                <svg class="ui-svg" width="14" height="14" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-check"/></svg>
+                <span>Сохранить авторство</span>
+              </button>
+            </div>
+
+            <div class="attribution-grid">
+              <label class="field field-full">
+                <span>Режим авторства (attribution_mode)</span>
+                <select id="set-attr-mode" class="select">
+                  <option value="co_author">Co-Author (Соавтор Vazir AI в Contributors)</option>
+                  <option value="stealth">Stealth (Инкогнито — без упоминаний)</option>
+                  <option value="bot">Bot (От имени Vazir AI)</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>Имя соавтора / бота (co_author_name)</span>
+                <input id="set-attr-name" class="input" type="text" placeholder="Vazir AI" />
+              </label>
+              <label class="field">
+                <span>Email соавтора / бота (co_author_email)</span>
+                <input id="set-attr-email" class="input mono-cell" type="text" placeholder="vazir-ai[bot]@users.noreply.github.com" />
+              </label>
+            </div>
+
+            <div class="checks-stack">
+              <label class="field-check"><input id="set-attr-pr-badge" type="checkbox" /><span>Добавлять бейдж «Powered by Vazir» в описание Pull Request</span></label>
+              <label class="field-check"><input id="set-attr-dco" type="checkbox" /><span>Добавлять DCO подпись (Signed-off-by) в коммиты</span></label>
+            </div>
+          </section>
+
+          <section class="settings-pane" data-pane="prompts">
         </section>
 
         <section class="settings-pane" data-pane="prompts">

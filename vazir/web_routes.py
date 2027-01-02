@@ -411,6 +411,18 @@ def make_handler(app: "WebAppState") -> type[BaseHTTPRequestHandler]:
                 code, payload = set_h.post_setup_save(app, data)
                 self._send_json(code, payload)
                 return
+            if path == "/api/keys/test":
+                code, payload = set_h.test_provider_key_api(app, data)
+                self._send_json(code, payload)
+                return
+            if path == "/api/keys/clear":
+                code, payload = set_h.clear_all_keys_api(app)
+                self._send_json(code, payload)
+                return
+            if path == "/api/settings/attribution":
+                code, payload = set_h.post_attribution_settings(app, data)
+                self._send_json(code, payload)
+                return
             if path == "/api/models/discover":
                 self._send_json(HTTPStatus.OK, set_h.discover_ollama(app, data))
                 return

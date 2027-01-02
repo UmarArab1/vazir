@@ -7,6 +7,8 @@ import json
 import os
 import stat
 import sys
+import urllib.error
+import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -46,6 +48,7 @@ class ProviderSpec:
     default_url: str
     placeholder: str
     supports_cloud_refresh: bool = False
+    portal_url: str = ""
 
 
 PROVIDER_SPECS: Tuple[ProviderSpec, ...] = (
@@ -57,6 +60,7 @@ PROVIDER_SPECS: Tuple[ProviderSpec, ...] = (
         default_url="https://api.openai.com/v1",
         placeholder="sk-...",
         supports_cloud_refresh=True,
+        portal_url="https://platform.openai.com/api-keys",
     ),
     ProviderSpec(
         id="anthropic",
@@ -66,6 +70,7 @@ PROVIDER_SPECS: Tuple[ProviderSpec, ...] = (
         default_url="https://api.anthropic.com/v1",
         placeholder="sk-ant-...",
         supports_cloud_refresh=False,
+        portal_url="https://console.anthropic.com/settings/keys",
     ),
     ProviderSpec(
         id="gemini",
@@ -75,6 +80,7 @@ PROVIDER_SPECS: Tuple[ProviderSpec, ...] = (
         default_url="https://generativelanguage.googleapis.com/v1beta",
         placeholder="AIza...",
         supports_cloud_refresh=True,
+        portal_url="https://aistudio.google.com/app/apikey",
     ),
     ProviderSpec(
         id="openrouter",
@@ -84,6 +90,7 @@ PROVIDER_SPECS: Tuple[ProviderSpec, ...] = (
         default_url="https://openrouter.ai/api/v1",
         placeholder="sk-or-...",
         supports_cloud_refresh=True,
+        portal_url="https://openrouter.ai/keys",
     ),
     ProviderSpec(
         id="ollama",
@@ -93,6 +100,17 @@ PROVIDER_SPECS: Tuple[ProviderSpec, ...] = (
         default_url="http://127.0.0.1:11434",
         placeholder="http://127.0.0.1:11434",
         supports_cloud_refresh=False,
+        portal_url="https://ollama.com/download",
+    ),
+    ProviderSpec(
+        id="github",
+        label="GitHub Personal Access Token",
+        env_key="GITHUB_TOKEN",
+        base_url_env=None,
+        default_url="https://api.github.com",
+        placeholder="ghp_... / github_pat_...",
+        supports_cloud_refresh=False,
+        portal_url="https://github.com/settings/tokens",
     ),
 )
 
@@ -102,6 +120,8 @@ _CRED_ENV_KEYS = frozenset({
     "GEMINI_API_KEY",
     "GOOGLE_API_KEY",
     "OPENROUTER_API_KEY",
+    "GITHUB_TOKEN",
+    "GH_TOKEN",
     "OPENAI_BASE_URL",
     "ANTHROPIC_BASE_URL",
     "GEMINI_BASE_URL",
@@ -192,6 +212,84 @@ def mark_setup_done(done: bool = True, *, target_dir: Optional[Path] = None) -> 
     return p
 
 
+def clear_all_credentials(*, apply_env: bool = True, target_dir: Optional[Path] = None) -> Path:
+    return save_user_credentials({k: None for k in _CRED_ENV_KEYS}, apply_env=apply_env, target_dir=target_dir)
+
+
+def test_provider_key(
+    provider: str,
+    *,
+    api_key: str = "",
+    base_url: str = "",
+    timeout: float = 2.5,
+) -> Dict[str, Any]:
+    """Отправляет микро-запрос проверки авторизации к провайдеру без генерации токенов."""
+    prov = provider.strip().lower()
+    spec = next((s for s in PROVIDER_SPECS if s.id == prov), None)
+    if spec is None:
+        return {"ok": False, "provider": prov, "error": f"Неизвестный провайдер: {provider}"}
+
+    eff_key = api_key.strip()
+    if not eff_key and spec.env_key:
+        eff_key = os.environ.get(spec.env_key, "").strip()
+        if not eff_key and prov == "gemini":
+            eff_key = os.environ.get("GOOGLE_API_KEY", "").strip()
+        elif not eff_key and prov == "github":
+            eff_key = os.environ.get("GH_TOKEN", "").strip()
+
+    if spec.env_key and not eff_key:
+        return {"ok": False, "provider": prov, "error": "API-ключ не задан"}
+
+    eff_url = (base_url.strip() or (os.environ.get(spec.base_url_env, "").strip() if spec.base_url_env else "") or spec.default_url).rstrip("/")
+    if prov == "ollama" and not eff_url.startswith(("http://", "https://")):
+        eff_url = f"http://{eff_url}"
+
+    headers: Dict[str, str] = {"Accept": "application/json", "User-Agent": "vazir-cli"}
+    if prov in ("openai", "openrouter"):
+        url = f"{eff_url}/models"
+        headers["Authorization"] = f"Bearer {eff_key}"
+    elif prov == "anthropic":
+        url = f"{eff_url}/models"
+        headers["x-api-key"] = eff_key
+        headers["anthropic-version"] = "2023-06-01"
+    elif prov == "gemini":
+        url = f"{eff_url}/models"
+        headers["x-goog-api-key"] = eff_key
+    elif prov == "ollama":
+        url = f"{eff_url}/api/tags"
+    elif prov == "github":
+        url = f"{eff_url}/user"
+        headers["Authorization"] = f"Bearer {eff_key}"
+        headers["Accept"] = "application/vnd.github+json"
+        headers["X-GitHub-Api-Version"] = "2022-11-28"
+    else:
+        return {"ok": False, "provider": prov, "error": f"Проверка для {prov} не поддерживается"}
+
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+        data = json.loads(raw) if raw.strip() else {}
+        if prov in ("openai", "anthropic", "openrouter"):
+            count = len(data.get("data") or []) if isinstance(data, dict) else 0
+            return {"ok": True, "provider": prov, "models_count": count, "message": "Подключение успешно"}
+        if prov in ("gemini", "ollama"):
+            count = len(data.get("models") or []) if isinstance(data, dict) else 0
+            return {"ok": True, "provider": prov, "models_count": count, "message": "Подключение успешно"}
+        if prov == "github":
+            login = str((data or {}).get("login") or "").strip() if isinstance(data, dict) else ""
+            msg = f"Подключение успешно (@{login})" if login else "Подключение успешно"
+            return {"ok": True, "provider": prov, "models_count": 0, "login": login, "message": msg}
+        return {"ok": True, "provider": prov, "models_count": 0, "message": "Подключение успешно"}
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403):
+            return {"ok": False, "provider": prov, "error": f"Неверный API ключ (HTTP {e.code})"}
+        return {"ok": False, "provider": prov, "error": f"Ошибка HTTP {e.code} {e.reason}"}
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
+        reason = getattr(e, "reason", None) or str(e)
+        return {"ok": False, "provider": prov, "error": f"Нет соединения: {reason}"}
+
+
 def provider_key_status(cfg: Optional[VazirConfig] = None, *, target_dir: Optional[Path] = None) -> List[Dict[str, Any]]:
     creds = load_user_credentials(target_dir)
     rows: List[Dict[str, Any]] = []
@@ -201,6 +299,8 @@ def provider_key_status(cfg: Optional[VazirConfig] = None, *, target_dir: Option
             raw_val = os.environ.get(spec.env_key, "").strip()
             if not raw_val and spec.id == "gemini":
                 raw_val = os.environ.get("GOOGLE_API_KEY", "").strip()
+            elif not raw_val and spec.id == "github":
+                raw_val = os.environ.get("GH_TOKEN", "").strip()
         base_url = spec.default_url
         if spec.base_url_env and os.environ.get(spec.base_url_env, "").strip():
             base_url = os.environ.get(spec.base_url_env, "").strip()
@@ -214,6 +314,9 @@ def provider_key_status(cfg: Optional[VazirConfig] = None, *, target_dir: Option
             "env_key": spec.env_key or "",
             "base_url_env": spec.base_url_env or "",
             "base_url": base_url,
+            "default_url": spec.default_url,
+            "has_base_url": bool(spec.base_url_env or spec.id in ("openai", "anthropic", "gemini", "ollama")),
+            "portal_url": spec.portal_url,
             "placeholder": spec.placeholder,
             "configured": bool(raw_val) if spec.env_key else True,
             "masked": mask_secret(raw_val) if raw_val else "",
@@ -229,6 +332,8 @@ def is_first_run(cfg: Optional[VazirConfig] = None, *, target_dir: Optional[Path
     if load_user_credentials(target_dir):
         return False
     for spec in PROVIDER_SPECS:
+        if spec.id == "github":
+            continue
         if spec.env_key and os.environ.get(spec.env_key, "").strip():
             return False
     if os.environ.get("GOOGLE_API_KEY", "").strip():
@@ -353,6 +458,8 @@ def run_cli_setup_wizard(
     cred_updates: Dict[str, Optional[str]] = {}
     try:
         for spec in PROVIDER_SPECS:
+            if spec.id == "github":
+                continue
             if spec.env_key:
                 cur = next((r for r in status_rows if r["id"] == spec.id), {})
                 cur_hint = f" [{cur.get('masked')}]" if cur.get("configured") else ""

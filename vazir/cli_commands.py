@@ -189,6 +189,7 @@ def _handle_commit_command(
     ui: VazirUI,
     *,
     auto_confirm: bool = False,
+    cfg: Optional[VazirConfig] = None,
 ) -> None:
     ok, diff_out = GitDetector.get_diff(root, staged=True)
     if not ok:
@@ -228,22 +229,15 @@ def _handle_commit_command(
     if not auto_confirm and not ui.confirm_command(f'git commit -m "{commit_msg}"'):
         ui.show_info("Коммит отменён.")
         return
-    try:
-        res = subprocess.run(
-            ["git", "commit", "-m", commit_msg],
-            cwd=root,
-            capture_output=True,
-            encoding="utf-8",
-            errors="replace",
-        )
-    except OSError as e:
-        ui.show_error(f"Ошибка запуска git commit: {e}")
-        return
-    out_txt = (res.stdout or res.stderr or "").strip()
-    if res.returncode == 0:
+    from vazir.core.config import AttributionConfig
+    from vazir.tools.git_commit_helper import commit_with_attribution
+
+    eff_attr = cfg.attribution if cfg is not None else AttributionConfig()
+    ok_c, out_txt, _ = commit_with_attribution(root, commit_msg, eff_attr)
+    if ok_c:
         ui.show_info(out_txt or f"Коммит создан: {commit_msg}")
     else:
-        ui.show_error(out_txt or f"git commit завершился с кодом {res.returncode}")
+        ui.show_error(out_txt or "git commit завершился с ошибкой")
 
 
 def handle_slash_command(
@@ -395,7 +389,7 @@ def handle_slash_command(
             ui.end_stream()
             ui.show_error(str(e))
     elif cmd == "/commit":
-        _handle_commit_command(root, router, ui, auto_confirm=auto_confirm)
+        _handle_commit_command(root, router, ui, auto_confirm=auto_confirm, cfg=cfg)
     elif cmd == "/release-notes":
         tag = arg.strip()
         if not tag:

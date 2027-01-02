@@ -9,6 +9,7 @@ from vazir.context.extensions import install_extension, remove_extension
 from vazir.context.notes import add_note, load_notes, notes_path
 from vazir.core.config import (
     ACCESS_LEVELS,
+    ATTRIBUTION_MODES,
     MAX_NOTES_BYTES,
     MODEL_SELECTION_MODES,
     PROMPT_MODES,
@@ -25,11 +26,13 @@ from vazir.core.config import (
 from vazir.core.doctor import run_doctor
 from vazir.core.settings_service import apply_setting
 from vazir.core.setup_wizard import (
+    clear_all_credentials,
     is_first_run,
     mark_setup_done,
     provider_key_status,
     refresh_provider_models,
     save_user_credentials,
+    test_provider_key,
 )
 from vazir.tools.fs import write_text
 from vazir.tools.mcp import import_external_mcp_configs
@@ -187,6 +190,14 @@ def get_settings_full(app: "WebAppState") -> Dict[str, Any]:
             "safe_command_prefixes": sorted(app.cfg.project.safe_command_prefixes),
             "denied_command_patterns": sorted(app.cfg.project.denied_command_patterns),
         },
+        "attribution": {
+            "mode": app.cfg.attribution.mode,
+            "modes": list(ATTRIBUTION_MODES),
+            "co_author_name": app.cfg.attribution.co_author_name,
+            "co_author_email": app.cfg.attribution.co_author_email,
+            "pr_badge": bool(app.cfg.attribution.pr_badge),
+            "dco_signoff": bool(app.cfg.attribution.dco_signoff),
+        },
         "prompts": {
             "active_prompt": app.cfg.prompts.active_prompt,
             "prompt_modes": list(PROMPT_MODES),
@@ -289,6 +300,9 @@ def post_settings_full(app: "WebAppState", data: Dict[str, Any]) -> Tuple[int, D
     if "custom_prompt" in data:
         app.cfg.prompts.custom_prompt = str(data["custom_prompt"] or "")
         applied.append("custom_prompt")
+    if isinstance(data.get("attribution"), dict):
+        _apply_attribution_payload(app, data["attribution"])
+        applied.append("attribution")
 
     handled = {
         "persist",
@@ -300,6 +314,7 @@ def post_settings_full(app: "WebAppState", data: Dict[str, Any]) -> Tuple[int, D
         "max_tool_output_chars",
         "verification_commands",
         "custom_prompt",
+        "attribution",
     }
     for k, v in data.items():
         if k in handled:
@@ -448,6 +463,25 @@ def post_setup_save(app: "WebAppState", data: Dict[str, Any]) -> Tuple[int, Dict
             sk = str(env_k).strip()
             if sk:
                 cred_updates[sk] = None
+    raw_urls = data.get("base_urls")
+    if isinstance(raw_urls, dict):
+        url_to_prov = {
+            "OPENAI_BASE_URL": "openai",
+            "ANTHROPIC_BASE_URL": "anthropic",
+            "GEMINI_BASE_URL": "gemini",
+            "OLLAMA_HOST": "ollama",
+        }
+        for env_u, raw_u in raw_urls.items():
+            su = str(env_u).strip()
+            if su not in url_to_prov:
+                continue
+            val_u = str(raw_u or "").strip()
+            cred_updates[su] = val_u or None
+            if val_u:
+                prov_u = url_to_prov[su]
+                for m in app.cfg.models:
+                    if m.provider == prov_u:
+                        m.base_url = val_u
     if "ollama_url" in data:
         o_url = str(data.get("ollama_url") or "").strip()
         cred_updates["OLLAMA_HOST"] = o_url or None
@@ -499,6 +533,68 @@ def post_setup_save(app: "WebAppState", data: Dict[str, Any]) -> Tuple[int, Dict
         "refresh": ref_res,
         "status": app.snapshot_status(),
         "models": app.router.model_table_data()[0],
+    }
+
+
+def _apply_attribution_payload(app: "WebAppState", data: Dict[str, Any]) -> Dict[str, Any]:
+    attr = app.cfg.attribution
+    if data.get("mode") is not None:
+        m = str(data["mode"]).strip().lower()
+        if m in ATTRIBUTION_MODES:
+            attr.mode = m
+    if data.get("co_author_name") is not None:
+        name = str(data["co_author_name"]).strip()
+        if name:
+            attr.co_author_name = name[:120]
+    if data.get("co_author_email") is not None:
+        email = str(data["co_author_email"]).strip()
+        if email:
+            attr.co_author_email = email[:160]
+    if "pr_badge" in data and data["pr_badge"] is not None:
+        attr.pr_badge = bool(data["pr_badge"])
+    if "dco_signoff" in data and data["dco_signoff"] is not None:
+        attr.dco_signoff = bool(data["dco_signoff"])
+    app.cfg.project.attribution = attr
+    return {
+        "mode": attr.mode,
+        "co_author_name": attr.co_author_name,
+        "co_author_email": attr.co_author_email,
+        "pr_badge": bool(attr.pr_badge),
+        "dco_signoff": bool(attr.dco_signoff),
+    }
+
+
+def post_attribution_settings(app: "WebAppState", data: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+    if data.get("mode") is not None and str(data["mode"]).strip().lower() not in ATTRIBUTION_MODES:
+        return HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"Неизвестный режим: {data['mode']}"}
+    updated = _apply_attribution_payload(app, data)
+    if data.get("persist", True):
+        save_cli_config(app.cfg)
+    return HTTPStatus.OK, {"ok": True, "attribution": updated, "status": app.snapshot_status()}
+
+
+def test_provider_key_api(app: "WebAppState", data: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+    prov = str(data.get("provider", "") or "").strip().lower()
+    if not prov:
+        return HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Укажите provider"}
+    api_key = str(data.get("api_key", "") or "").strip()
+    base_url = str(data.get("base_url", "") or "").strip()
+    if not base_url:
+        m_match = next((m for m in app.cfg.models if m.provider == prov and m.base_url), None)
+        if m_match and m_match.base_url:
+            base_url = m_match.base_url
+    res = test_provider_key(prov, api_key=api_key, base_url=base_url, timeout=2.5)
+    return HTTPStatus.OK, res
+
+
+def clear_all_keys_api(app: "WebAppState") -> Tuple[int, Dict[str, Any]]:
+    clear_all_credentials(apply_env=True)
+    app.broadcast("state", app.snapshot_status())
+    return HTTPStatus.OK, {
+        "ok": True,
+        "providers": provider_key_status(app.cfg),
+        "models": app.router.model_table_data()[0],
+        "status": app.snapshot_status(),
     }
 
 

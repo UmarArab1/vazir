@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 from vazir.agent.router import LLMMessage
 from vazir.context.mapper import GitDetector
 from vazir.core.security import resolve_inside
+from vazir.tools.git_commit_helper import commit_with_attribution
 
 if TYPE_CHECKING:
     from vazir.web import WebAppState
@@ -129,9 +130,7 @@ def handle_git_action(app: "WebAppState", data: Dict[str, Any]) -> Tuple[int, Di
         commit_msg = str(data.get("message", "") or "").strip()
         if not commit_msg:
             return HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Пустое сообщение коммита"}
-        res = subprocess.run(["git", "commit", "-m", commit_msg], cwd=app.root, capture_output=True, encoding="utf-8", errors="replace")
-        out_txt = (res.stdout or res.stderr or "").strip()
-        ok_c = res.returncode == 0
+        ok_c, out_txt, _ = commit_with_attribution(app.root, commit_msg, app.cfg.attribution)
         return (
             HTTPStatus.OK if ok_c else HTTPStatus.BAD_REQUEST,
             {"ok": ok_c, "message": out_txt or f"Коммит создан: {commit_msg}"},

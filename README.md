@@ -14,9 +14,10 @@
 - **Состязательная верификация «Red Team / Blue Team» (`--adversarial` / `/adversarial`):** двухфазный протокол проверки критичной логики — изолированный субагент `adversary` анализирует `git diff` и генерирует атакующие тесты в `tests/adversarial/test_redteam_*.py` (Path Traversal, инъекции, ReDoS, границы, гонки), после чего `coder` устраняет уязвимости под защитой Anti-Cheat Guard (запрет изменения состязательных тестов).
 - **Экономия контекста (`enable_toolset`):** редкие категории инструментов (`net_ops`, `system`, `desktop`) подключаются по требованию, не раздувая каждый запрос; история сжимается с сохранением скелетов редактируемых файлов.
 - **GitHub-интеграция для модели:** чтение Issues/PR (включая diff, inline review-комментарии и статусы CI), логов упавших Actions (`gh_run`), поиск по GitHub, чтение удалённых файлов (`gh_blob`), алерты безопасности (`gh_alerts`) и создание Draft PR / комментариев / ревью с подтверждением (через `gh` CLI или REST API с `GITHUB_TOKEN`).
+- **Атрибуция и контрибьютинг (Git / GitHub):** гибкие режимы авторства коммитов и PR (`co_author` с трейлером `Co-authored-by` для отображения `Vazir AI` в Contributors на GitHub, `stealth` без упоминаний для NDA-проектов и `bot` от имени бота), опциональная подпись DCO (`Signed-off-by`) и бейдж в описании Pull Request (`pr_badge`).
 - **Автономный бэклог (`vazir backlog` / `/backlog`):** решение тикетов из `.ai/tickets/` в отдельных ветках или изолированных `git worktree` (включая параллельный режим `--parallel` и состязательную приёмку `--adversarial`), импорт из GitHub Issues (`--from-github`) и автосоздание Draft PR (`--pr`).
 - **Управление сессиями (`SessionManager`):** автоматическое сохранение диалогов, токенов, шагов, стоимости и стека `/undo` по проектам в `~/.config/vazir/sessions`.
-- **Самодиагностика окружения (`vazir doctor` / `/doctor`):** проверка конфигов, переменных окружения API-ключей, доступности Ollama, git и LSP-серверов.
+- **Самодиагностика и проверка ключей (`vazir doctor` / `/doctor`, `POST /api/keys/test`):** проверка конфигов, переменных окружения API-ключей, доступности Ollama, git и LSP-серверов; в Web UI — валидация каждого провайдера (включая `GITHUB_TOKEN`) в 1 клик без списания токенов на генерацию.
 - **Безопасные правки с чекпоинтами:** атомарная запись файлов (с сохранением CRLF/LF), откат всей задачи (`/undo`), пошаговый откат (`/rewind`), интерактивное подтверждение правок (`--confirm-edits`), защита путей/секретов и автоматическая редакция токенов (`redact_secrets`) в выводе инструментов.
 - **Контекстный движок:** карта кода, дерево проекта, поиск файлов по маскам (`find_files`), `grep`, универсальный экстрактор скелетов (AST для Python и сканер для C-family) со строковыми диапазонами, постоянная память `.ai/NOTES.md`.
 - **LSP-обратная связь:** автодиагностика изменённых файлов через LSP-клиент (`pyright-langserver`/`pylsp`, `typescript-language-server`, `rust-analyzer`, `gopls`).
@@ -32,12 +33,13 @@ vazir/
 ├── ui.py               # Вывод на rich (diff, Markdown, стриминг) с fallback на stdout
 ├── defaults/           # Встроенные настройки и шаблоны по умолчанию (.json / .md)
 ├── core/
-│   ├── config.py       # Загрузка и слияние многоуровневых конфигов (.json / .toml)
+│   ├── config.py       # Загрузка и слияние многоуровневых конфигов (.json / .toml, AttributionConfig)
 │   ├── doctor.py       # Диагностика окружения, ключей, Ollama и LSP
 │   ├── safety.py       # Менеджер чекпоинтов, откат задач (/undo, /rewind)
 │   ├── security.py     # Фильтры секретов, redact_secrets и проверка путей (is_secret, resolve_inside)
 │   ├── sessions.py     # Сохранение, загрузка и Markdown-экспорт сессий (SessionManager)
 │   ├── settings_service.py # Общий сервис применения настроек для CLI и Web UI
+│   ├── setup_wizard.py # Мастер настройки, хранилище credentials.json и test_provider_key()
 │   ├── updater.py      # Проверка обновлений и самообновление из GitHub Releases
 │   └── __init__.py
 ├── context/
@@ -48,7 +50,8 @@ vazir/
 │   └── __init__.py
 ├── tools/
 │   ├── fs.py           # Файловые инструменты (read, write, patch, replace_symbol, grep, diff)
-│   ├── github.py       # Инструменты GitHub (gh CLI + REST API fallback с GITHUB_TOKEN)
+│   ├── git_commit_helper.py # Форматирование коммитов (Co-authored-by / DCO / bot) и бейдж PR
+│   ├── github.py       # Инструменты GitHub (gh CLI + REST API fallback с GITHUB_TOKEN и PR badge)
 │   ├── lsp.py          # JSON-RPC клиент к pyright / tsserver / rust-analyzer / gopls
 │   ├── mcp.py          # Zero-dependency MCP-клиент (stdio и Streamable HTTP)
 │   ├── net.py          # Веб/сетевые инструменты (web_fetch, web_search, http_request, ssh, ports)
@@ -234,7 +237,7 @@ vazir doctor --ping
 
 ### Переменные окружения
 
-- Ключи API: `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY` (или `GOOGLE_API_KEY`), `OPENROUTER_API_KEY`, `GITHUB_TOKEN` / `GH_TOKEN` (fallback для GitHub REST API при отсутствии `gh` CLI).
+- Ключи API: `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY` (или `GOOGLE_API_KEY`), `OPENROUTER_API_KEY`, `GITHUB_TOKEN` / `GH_TOKEN` (fallback для GitHub REST API при отсутствии `gh` CLI). Из Web UI и мастера настройки ключи сохраняются локально в `~/.config/vazir/credentials.json` (права `0600` на POSIX) и автоматически маскируются через `redact_secrets`.
 - Переопределение моделей/эндпоинтов по умолчанию: `VAZIR_OPENAI_MODEL`, `VAZIR_ANTHROPIC_MODEL`, `VAZIR_GEMINI_MODEL`, `VAZIR_OPENROUTER_MODEL`, `VAZIR_OLLAMA_MODEL`, `OPENAI_BASE_URL`, `ANTHROPIC_BASE_URL`, `GEMINI_BASE_URL`, `OLLAMA_HOST`, `VAZIR_CONFIG_DIR`.
 
 ### Пример `.vazir.json`
@@ -259,6 +262,13 @@ vazir doctor --ping
     "ignore_dirs": [".cache"],
     "safe_command_prefixes": ["poetry run pytest"]
   },
+  "attribution": {
+    "mode": "co_author",
+    "co_author_name": "Vazir AI",
+    "co_author_email": "vazir-ai[bot]@users.noreply.github.com",
+    "pr_badge": true,
+    "dco_signoff": false
+  },
   "models": [
     {
       "name": "fast-local",
@@ -281,6 +291,13 @@ max_cost_usd = 1.0
 verification_commands = ["pytest -q"]
 auto_lsp_check = true
 notes_enabled = true
+
+[attribution]
+mode = "co_author" # "co_author" | "stealth" | "bot"
+co_author_name = "Vazir AI"
+co_author_email = "vazir-ai[bot]@users.noreply.github.com"
+pr_badge = true
+dco_signoff = false
 
 [[models]]
 name = "openai-main"
@@ -308,7 +325,7 @@ tier = "primary"
 Запустить браузерный интерфейс можно командой `vazir web` (или `/web [port]` прямо из REPL). По умолчанию используется `http://127.0.0.1:8765/`; если порт занят, сервер автоматически выбирает ближайший свободный и сообщает об этом в консоль. Доступ защищён одноразовым токеном (`X-Vazir-Token` / `HttpOnly` cookie) и проверкой `Host`/`Origin`.
 
 - **Чат (`index.html`):** стриминг ответов и мыслей, группировка инструментов и шагов субагентов с живым выводом `cmd_line`, переключатель **«Red/Blue Team»** и сворачиваемая карточка состязания через SSE (`[RED TEAM: ATTACK]`, `[BLUE TEAM: DEFENSE]`, `✓ HARDENED` / `⚠ VULNERABILITY DETECTED`) с сохранением истории после перезагрузки страницы, очередь сообщений при занятом агенте, подсветка синтаксиса без внешних библиотек, дерево файлов, просмотрщик с нумерацией строк и выбором диапазона `@path:L1-L2`, отображение официальных имён моделей поставщика, разбивка расходов `cost_by_model`, просмотр живых логов `bg_tasks`, пофайловый Git-модал (`Unified` / `Split` + авто-коммит), встроенный системный терминал, сохранение превью скриншотов, очистка `?token=` из адресной строки и автопереподключение SSE (`reconnecting…`).
-- **Настройки (`settings.html`):** вкладки моделей/Ollama, бюджета и безопасности, системного промпта и `.ai/NOTES.md`, интерфейса, а также управление MCP (включая импорт), расширениями, хуками и запуском `Doctor --ping`.
+- **Настройки (`settings.html`):** вкладки «Модели и роутинг», выделенная вкладка **«API-ключи и доступ»** (карточки для OpenAI, Anthropic, Gemini, OpenRouter, Ollama и GitHub `GITHUB_TOKEN`, маскировка/показ ключа, кастомный `Base URL`, кнопка **«Проверить связь»** через `POST /api/keys/test`, ссылки «Получить ключ ↗» и очистка всех ключей через `POST /api/keys/clear`), «Агент и бюджет» (включая блок **«Контрибьютинг в Git & GitHub»**: режимы `co_author` / `stealth` / `bot`, `pr_badge`, `dco_signoff`, имя/email соавтора через `POST /api/settings/attribution`), системного промпта и `.ai/NOTES.md`, интерфейса, а также управление MCP (включая импорт), расширениями, хуками и запуском `Doctor --ping`.
 - **Тикеты (`tickets.html`):** создание, редактирование и удаление `.md`-тикетов в `.ai/tickets/`, импорт открытых GitHub Issues в бэклог, автономный запуск `run_backlog` (с опцией **«Red/Blue Team»**) в изолированном цикле со стримингом шагов и модалкой подтверждения прямо на вкладке тикетов, просмотр `git log` / `git diff` веток `vazir/*`, merge/удаление ветки и создание Draft PR.
 - **PWA:** подключён `manifest.webmanifest` — интерфейс можно установить из Chrome/Edge как отдельное окно приложения.
 

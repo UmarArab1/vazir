@@ -74,6 +74,13 @@
     el("set-allow-local-net").checked = Boolean(p.allow_local_net);
     el("set-verify-cmds").value = (p.verification_commands || []).join("\n");
 
+    const attr = data.attribution || {};
+    if (el("set-attr-mode")) el("set-attr-mode").value = attr.mode || "co_author";
+    if (el("set-attr-name")) el("set-attr-name").value = attr.co_author_name || "Vazir AI";
+    if (el("set-attr-email")) el("set-attr-email").value = attr.co_author_email || "vazir-ai[bot]@users.noreply.github.com";
+    if (el("set-attr-pr-badge")) el("set-attr-pr-badge").checked = attr.pr_badge !== false;
+    if (el("set-attr-dco")) el("set-attr-dco").checked = Boolean(attr.dco_signoff);
+
     fillSelect(el("set-active-prompt"), (pr.prompt_modes || []).map((v) => ({ value: v, label: v })), pr.active_prompt);
     el("set-custom-prompt").value = pr.custom_prompt || "";
     el("effective-prompt-preview").textContent = pr.effective_prompt || "";
@@ -90,28 +97,125 @@
   }
 
   function renderProviderKeys(providers) {
-  const box = el("provider-keys-grid");
-  if (!box) return;
-  box.innerHTML = (providers || [])
-    .map((p) => {
-      const isKey = Boolean(p.env_key);
-      const badge = isKey
-        ? `<span class="${p.configured ? "ok-cell" : "err-cell"}">${p.configured ? `✓ ${R.escapeHtml(p.masked || "задан")}` : "не задан"}</span>`
-        : `<span class="session-meta">URL</span>`;
-      const inpType = isKey ? "password" : "text";
-      const valAttr = isKey ? "" : ` value="${R.escapeHtml(p.base_url || "")}"`;
-      const ph = isKey ? (p.configured ? `Оставить (${p.masked})` : p.placeholder) : p.placeholder;
-      const attr = isKey ? `data-cred-key="${R.escapeHtml(p.env_key)}"` : `data-ollama-url="1"`;
-      return (
-        `<label class="field">` +
-        `<span>${R.escapeHtml(p.label)} · ${badge}</span>` +
-        `<input class="input mono-cell" type="${inpType}" ${attr} placeholder="${R.escapeHtml(ph)}"${valAttr} autocomplete="off" />` +
-        `</label>`
-      );
-    })
-    .join("");
-}
+    const box = el("provider-keys-grid");
+    if (!box) return;
+    box.innerHTML = (providers || [])
+      .map((p) => {
+        const isKey = Boolean(p.env_key);
+        const isConfigured = isKey ? Boolean(p.configured) : Boolean(p.base_url);
+        const dotCls = isKey ? (p.configured ? "ok" : "idle") : "ok";
+        const statusTxt = isKey
+          ? (p.configured ? `✓ Активен (${R.escapeHtml(p.masked || "задан")})` : "— Не настроен")
+          : "Локальный сервер";
+        const keyFieldHtml = isKey
+          ? `<div class="provider-input-wrap">` +
+            `<input class="input mono-cell" type="password" data-cred-key="${R.escapeHtml(p.env_key)}" placeholder="${R.escapeHtml(p.configured ? `Оставить (${p.masked}) или ввести новый` : p.placeholder)}" autocomplete="off" />` +
+            `<button class="btn-icon" type="button" data-toggle-secret="${R.escapeHtml(p.id)}" title="Показать / скрыть ключ">${C.icon("eye", "", 15)}</button>` +
+            `</div>`
+          : `<input class="input mono-cell" type="text" data-ollama-url="1" value="${R.escapeHtml(p.base_url || p.default_url || "")}" placeholder="${R.escapeHtml(p.placeholder)}" autocomplete="off" />`;
 
+        const advHtml = (isKey && p.has_base_url && p.base_url_env)
+          ? `<details class="provider-advanced">` +
+            `<summary><span>Дополнительно (Base URL)</span></summary>` +
+            `<input class="input input-sm mono-cell" type="text" data-base-url-env="${R.escapeHtml(p.base_url_env)}" value="${R.escapeHtml(p.base_url || "")}" placeholder="${R.escapeHtml(p.default_url || "")}" autocomplete="off" />` +
+            `</details>`
+          : "";
+
+        const portalLink = p.portal_url
+          ? `<a class="btn btn-ghost btn-sm" href="${R.escapeHtml(p.portal_url)}" target="_blank" rel="noopener noreferrer">Получить ключ ↗</a>`
+          : "";
+
+        return (
+          `<article class="provider-card" data-provider-card="${R.escapeHtml(p.id)}">` +
+          `<div class="provider-card-head">` +
+          `<div class="provider-card-title"><span class="provider-status-dot ${dotCls}" data-status-dot="${R.escapeHtml(p.id)}"></span><strong>${R.escapeHtml(p.label)}</strong></div>` +
+          `<span class="provider-status-badge ${isConfigured ? "ok-cell" : "session-meta"}" data-status-badge="${R.escapeHtml(p.id)}">${statusTxt}</span>` +
+          `</div>` +
+          keyFieldHtml +
+          advHtml +
+          `<div class="provider-test-msg hidden" data-test-msg="${R.escapeHtml(p.id)}"></div>` +
+          `<div class="provider-card-foot">` +
+          `<button class="btn btn-sm" type="button" data-test-provider="${R.escapeHtml(p.id)}">${C.icon("activity", "", 13)}<span>Проверить связь</span></button>` +
+          portalLink +
+          `</div>` +
+          `</article>`
+        );
+      })
+      .join("");
+
+    box.querySelectorAll("[data-toggle-secret]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const card = btn.closest("[data-provider-card]");
+        const inp = card?.querySelector("[data-cred-key]");
+        if (!inp) return;
+        const reveal = inp.type === "password";
+        inp.type = reveal ? "text" : "password";
+        btn.innerHTML = C.icon(reveal ? "eye-off" : "eye", "", 15);
+      });
+    });
+
+    box.querySelectorAll("[data-test-provider]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const prov = btn.getAttribute("data-test-provider");
+        const card = btn.closest("[data-provider-card]");
+        const keyInp = card?.querySelector("[data-cred-key]");
+        const urlInp = card?.querySelector("[data-base-url-env], [data-ollama-url]");
+        const msgBox = card?.querySelector(`[data-test-msg="${prov}"]`);
+        const dot = card?.querySelector(`[data-status-dot="${prov}"]`);
+        const badge = card?.querySelector(`[data-status-badge="${prov}"]`);
+        btn.disabled = true;
+        if (msgBox) {
+          msgBox.className = "provider-test-msg session-meta";
+          msgBox.textContent = "Проверка связи...";
+        }
+        try {
+          const r = await C.api("/api/keys/test", {
+            method: "POST",
+            body: {
+              provider: prov,
+              api_key: keyInp ? keyInp.value.trim() : "",
+              base_url: urlInp ? urlInp.value.trim() : "",
+            },
+          });
+          if (r.ok) {
+            const cnt = typeof r.models_count === "number" && r.models_count > 0 ? ` · моделей: ${r.models_count}` : "";
+            const txt = `${r.message || "Подключение успешно"}${cnt}`;
+            if (msgBox) {
+              msgBox.className = "provider-test-msg ok-cell";
+              msgBox.textContent = `✓ ${txt}`;
+            }
+            if (dot) dot.className = "provider-status-dot ok";
+            if (badge) {
+              badge.className = "provider-status-badge ok-cell";
+              badge.textContent = "✓ Подключён";
+            }
+            C.toast(`${prov}: ${txt}`, "ok");
+          } else {
+            const errTxt = r.error || "Ошибка доступа";
+            if (msgBox) {
+              msgBox.className = "provider-test-msg err-cell";
+              msgBox.textContent = `✗ ${errTxt}`;
+            }
+            if (dot) dot.className = "provider-status-dot err";
+            if (badge) {
+              badge.className = "provider-status-badge err-cell";
+              badge.textContent = "✗ Ошибка доступа";
+            }
+            C.toast(`${prov}: ${errTxt}`, "err");
+          }
+        } catch (err) {
+          if (msgBox) {
+            msgBox.className = "provider-test-msg err-cell";
+            msgBox.textContent = `✗ ${err.message}`;
+          }
+          if (dot) dot.className = "provider-status-dot err";
+          C.toast(err.message, "err");
+        } finally {
+          btn.disabled = false;
+        }
+      });
+    });
+  }
 function renderTools(tools) {
     const mcpRows = tools.mcp || [];
     el("mcp-table-body").innerHTML = mcpRows.length
@@ -215,6 +319,13 @@ function renderTools(tools) {
       notes_enabled: el("set-notes-enabled").checked,
       allow_local_net: el("set-allow-local-net").checked,
       verification_commands: el("set-verify-cmds").value.split("\n").map((s) => s.trim()).filter(Boolean),
+      attribution: {
+        mode: el("set-attr-mode")?.value || "co_author",
+        co_author_name: el("set-attr-name")?.value.trim() || "Vazir AI",
+        co_author_email: el("set-attr-email")?.value.trim() || "vazir-ai[bot]@users.noreply.github.com",
+        pr_badge: Boolean(el("set-attr-pr-badge")?.checked),
+        dco_signoff: Boolean(el("set-attr-dco")?.checked),
+      },
       active_prompt: el("set-active-prompt").value,
       custom_prompt: el("set-custom-prompt").value,
       submit_key: el("set-cli-submit").value,
@@ -285,8 +396,14 @@ function renderTools(tools) {
           if (v === "-") keys[inp.getAttribute("data-cred-key")] = null;
           else if (v) keys[inp.getAttribute("data-cred-key")] = v;
         });
+        const baseUrls = {};
+        document.querySelectorAll("[data-base-url-env]").forEach((inp) => {
+          const envK = inp.getAttribute("data-base-url-env");
+          const v = inp.value.trim();
+          if (envK) baseUrls[envK] = v;
+        });
         const ollamaInp = document.querySelector("[data-ollama-url]");
-        const body = { keys, refresh_models: true };
+        const body = { keys, base_urls: baseUrls, refresh_models: true };
         if (ollamaInp && ollamaInp.value.trim()) body.ollama_url = ollamaInp.value.trim();
         saveKeysBtn.disabled = true;
         try {
@@ -302,6 +419,36 @@ function renderTools(tools) {
         }
       });
     }
+    el("btn-clear-all-keys")?.addEventListener("click", async () => {
+      if (!window.confirm("Удалить все сохранённые API-ключи из credentials.json?")) return;
+      try {
+        await C.api("/api/keys/clear", { method: "POST", body: {} });
+        await loadAll();
+        dirty = false;
+        C.toast("Все сохранённые ключи очищены", "ok");
+      } catch (err) {
+        C.toast(err.message, "err");
+      }
+    });
+    el("btn-save-attribution")?.addEventListener("click", async () => {
+      try {
+        await C.api("/api/settings/attribution", {
+          method: "POST",
+          body: {
+            persist: el("chk-persist").checked,
+            mode: el("set-attr-mode")?.value || "co_author",
+            co_author_name: el("set-attr-name")?.value.trim() || "Vazir AI",
+            co_author_email: el("set-attr-email")?.value.trim() || "vazir-ai[bot]@users.noreply.github.com",
+            pr_badge: Boolean(el("set-attr-pr-badge")?.checked),
+            dco_signoff: Boolean(el("set-attr-dco")?.checked),
+          },
+        });
+        dirty = false;
+        C.toast("Настройки авторства сохранены", "ok");
+      } catch (err) {
+        C.toast(err.message, "err");
+      }
+    });
     el("btn-save-notes").addEventListener("click", async () => {
       try {
         await C.api("/api/notes", { method: "POST", body: { content: el("notes-editor").value } });

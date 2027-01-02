@@ -14,6 +14,7 @@ import json
 from vazir.agent.loop import AgentLoop
 from vazir.backlog import _current_branch, _list_tickets, _slugify, import_github_tickets, run_backlog
 from vazir.core.config import _atomic_write_text
+from vazir.tools.git_commit_helper import format_commit_message, get_git_user_identity
 from vazir.tools.github import gh_create_pr
 from vazir.tools.lsp import LSPManager
 
@@ -347,6 +348,7 @@ def create_branch_pr(app: "WebAppState", data: Dict[str, Any]) -> Tuple[int, Dic
         draft=draft,
         root=app.root,
         confirm_fn=lambda _: True,
+        attribution=app.cfg.attribution,
     )
     if not ok:
         return HTTPStatus.BAD_REQUEST, {"ok": False, "error": msg}
@@ -380,9 +382,16 @@ def merge_branch(app: "WebAppState", data: Dict[str, Any]) -> Tuple[int, Dict[st
             "ok": False,
             "error": "Рабочее дерево содержит незакоммиченные изменения. Закоммитьте или очистите их перед merge.",
         }
+    u_name, u_email = get_git_user_identity(app.root)
+    merge_msg = format_commit_message(
+        f"Merge branch '{bname}'",
+        app.cfg.attribution,
+        user_name=u_name,
+        user_email=u_email,
+    )
     try:
         m_res = subprocess.run(
-            ["git", "merge", "--no-ff", bname],
+            ["git", "merge", "--no-ff", "-m", merge_msg, bname],
             cwd=app.root,
             capture_output=True,
             encoding="utf-8",

@@ -604,6 +604,7 @@ def _handle_gh_create_pr(loop: "AgentLoop", args: Dict[str, Any], state: Optiona
         repo=str(args.get("repo", "") or ""),
         root=loop.root,
         confirm_fn=loop.confirm_fn,
+        attribution=loop.config.attribution,
     )
     return DispatchOutcome(ok, out)
 

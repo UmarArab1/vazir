@@ -72,10 +72,10 @@ def resolve_host_path(root: Path, raw_path: str, *, access_level: str = "repo") 
 
 
 _SECRET_TOKEN_PATTERNS = (
-    re.compile(r'\bsk-(?:proj-|ant-|svcacct-)?[A-Za-z0-9_-]{20,}\b'),
+    re.compile(r'\bsk-(?:proj-|ant-|svcacct-|or-v1-|or-)?[A-Za-z0-9_-]{20,}\b'),
     re.compile(r'\bAIza[0-9A-Za-z_-]{30,}\b'),
-    re.compile(r'\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{25,}\b'),
-    re.compile(r'\bgithub_pat_[A-Za-z0-9_]{30,}\b'),
+    re.compile(r'\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{20,}\b'),
+    re.compile(r'\bgithub_pat_[A-Za-z0-9_]{25,}\b'),
     re.compile(r'\bAKIA[0-9A-Z]{16}\b'),
     re.compile(r'(?i)(authorization:\s*bearer\s+|bearer\s+)([A-Za-z0-9._\-+/=]{24,})'),
 )

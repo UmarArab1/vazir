@@ -116,6 +116,7 @@ MODEL_SELECTION_MODES: Tuple[str, ...] = ("auto", "primary", "fast", "smart", "m
 PROMPT_MODES: Tuple[str, ...] = ("default", "custom")
 THINKING_LEVELS: Tuple[str, ...] = ("auto", "off", "low", "medium", "high")
 ACCESS_LEVELS: Tuple[str, ...] = ("repo", "host-read", "full-control")
+ATTRIBUTION_MODES: Tuple[str, ...] = ("co_author", "stealth", "bot")
 ACCESS_LEVEL_ALIASES: Dict[str, str] = {
     "repo": "repo",
     "workspace": "repo",
@@ -250,6 +251,15 @@ class BudgetConfig:
 
 
 @dataclass
+class AttributionConfig:
+    mode: str = "co_author"  # "co_author" | "stealth" | "bot"
+    co_author_name: str = "Vazir AI"
+    co_author_email: str = "vazir-ai[bot]@users.noreply.github.com"
+    pr_badge: bool = True
+    dco_signoff: bool = False
+
+
+@dataclass
 class ProjectConfig:
     ignore_dirs: Set[str] = field(default_factory=lambda: set(DEFAULT_IGNORE_DIRS))
     ignore_files: Set[str] = field(default_factory=lambda: set(DEFAULT_IGNORE_FILES))
@@ -269,6 +279,7 @@ class ProjectConfig:
     adversarial_mode: bool = bool(_CLI_PROJECT_DEFAULTS.get("adversarial_mode", False))
     adversarial_test_dir: str = str(_CLI_PROJECT_DEFAULTS.get("adversarial_test_dir", "tests/adversarial"))
     adversarial_max_rounds: int = int(_CLI_PROJECT_DEFAULTS.get("adversarial_max_rounds", 2))
+    attribution: AttributionConfig = field(default_factory=AttributionConfig)
 
 
 @dataclass
@@ -513,6 +524,7 @@ class VazirConfig:
     cooldown_sec: int = DEFAULT_COOLDOWN_SEC
     budget: BudgetConfig = field(default_factory=BudgetConfig)
     project: ProjectConfig = field(default_factory=ProjectConfig)
+    attribution: AttributionConfig = field(default_factory=AttributionConfig)
     ui: UIConfig = field(default_factory=UIConfig)
     prompts: PromptsConfig = field(default_factory=PromptsConfig)
     mcp_servers: Dict[str, MCPServerConfig] = field(default_factory=dict)
@@ -522,6 +534,13 @@ class VazirConfig:
     config_files: Dict[str, Path] = field(default_factory=dict)
     project_config_files: Dict[str, Path] = field(default_factory=dict)
     warnings: List[str] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        default_attr = AttributionConfig()
+        if self.project.attribution != default_attr and self.attribution == default_attr:
+            self.attribution = self.project.attribution
+        else:
+            self.project.attribution = self.attribution
 
 
 def user_config_dir() -> Path:
@@ -649,6 +668,13 @@ def save_cli_config(cfg: VazirConfig, target_dir: Optional[Path] = None) -> Path
             "ignore_files": sorted(cfg.project.ignore_files - DEFAULT_IGNORE_FILES),
             "safe_command_prefixes": sorted(cfg.project.safe_command_prefixes - SAFE_COMMAND_PREFIXES),
         },
+    }
+    payload["attribution"] = {
+        "mode": cfg.attribution.mode,
+        "co_author_name": cfg.attribution.co_author_name,
+        "co_author_email": cfg.attribution.co_author_email,
+        "pr_badge": cfg.attribution.pr_badge,
+        "dco_signoff": cfg.attribution.dco_signoff,
     }
     _atomic_write_text(path, json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
     cfg.config_files["cli"] = path
@@ -814,7 +840,31 @@ def _apply_models_dict(cfg: VazirConfig, raw: Dict[str, Any], *, trusted: bool =
             cfg.models = parsed
 
 
+def _apply_attribution_dict(cfg: VazirConfig, raw: Dict[str, Any]) -> None:
+    attr = cfg.attribution
+    if raw.get("mode") is not None:
+        m = str(raw["mode"]).strip().lower()
+        if m in ATTRIBUTION_MODES:
+            attr.mode = m
+    if raw.get("co_author_name") is not None:
+        name = str(raw["co_author_name"]).strip()
+        if name:
+            attr.co_author_name = name[:120]
+    if raw.get("co_author_email") is not None:
+        email = str(raw["co_author_email"]).strip()
+        if email:
+            attr.co_author_email = email[:160]
+    if "pr_badge" in raw and raw["pr_badge"] is not None:
+        attr.pr_badge = bool(raw["pr_badge"])
+    if "dco_signoff" in raw and raw["dco_signoff"] is not None:
+        attr.dco_signoff = bool(raw["dco_signoff"])
+    cfg.project.attribution = attr
+
+
 def _apply_cli_dict(cfg: VazirConfig, raw: Dict[str, Any], *, trusted: bool = True) -> None:
+    if isinstance(raw.get("attribution"), dict):
+        _apply_attribution_dict(cfg, raw["attribution"])
+
     if isinstance(raw.get("ui"), dict):
         u = raw["ui"]
         mode = str(u.get("mode") or cfg.ui.mode).lower()
@@ -921,6 +971,8 @@ def _apply_cli_dict(cfg: VazirConfig, raw: Dict[str, Any], *, trusted: bool = Tr
                 cfg.project.search_provider = sp
         if p.get("search_url") is not None:
             cfg.project.search_url = str(p["search_url"]).strip()
+        if isinstance(p.get("attribution"), dict):
+            _apply_attribution_dict(cfg, p["attribution"])
 
 
 _HOOK_EVENT_ALIASES: Dict[str, str] = {
