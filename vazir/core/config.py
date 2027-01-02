@@ -295,6 +295,12 @@ class UIConfig:
 
 
 @dataclass
+class VazirBenchConfig:
+    suite: str = "core"
+    task_timeout_sec: int = 180
+
+
+@dataclass
 class PromptsConfig:
     active_prompt: str = "default"  # "default" (CLI) | "custom" (CLI + пользовательский)
     custom_prompt: str = ""
@@ -527,6 +533,7 @@ class VazirConfig:
     attribution: AttributionConfig = field(default_factory=AttributionConfig)
     ui: UIConfig = field(default_factory=UIConfig)
     prompts: PromptsConfig = field(default_factory=PromptsConfig)
+    bench: VazirBenchConfig = field(default_factory=VazirBenchConfig)
     mcp_servers: Dict[str, MCPServerConfig] = field(default_factory=dict)
     hooks: List[HookRule] = field(default_factory=list)
     source_path: Optional[Path] = None
@@ -669,6 +676,7 @@ def save_cli_config(cfg: VazirConfig, target_dir: Optional[Path] = None) -> Path
             "safe_command_prefixes": sorted(cfg.project.safe_command_prefixes - SAFE_COMMAND_PREFIXES),
         },
     }
+    payload["bench"] = {"suite": cfg.bench.suite, "task_timeout_sec": cfg.bench.task_timeout_sec}
     payload["attribution"] = {
         "mode": cfg.attribution.mode,
         "co_author_name": cfg.attribution.co_author_name,
@@ -864,6 +872,11 @@ def _apply_attribution_dict(cfg: VazirConfig, raw: Dict[str, Any]) -> None:
 def _apply_cli_dict(cfg: VazirConfig, raw: Dict[str, Any], *, trusted: bool = True) -> None:
     if isinstance(raw.get("attribution"), dict):
         _apply_attribution_dict(cfg, raw["attribution"])
+
+    if isinstance(raw.get("bench"), dict):
+        bench = raw["bench"]
+        cfg.bench.suite = str(bench.get("suite") or cfg.bench.suite)
+        cfg.bench.task_timeout_sec = _safe_int(bench.get("task_timeout_sec"), cfg.bench.task_timeout_sec, min_val=10)
 
     if isinstance(raw.get("ui"), dict):
         u = raw["ui"]

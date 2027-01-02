@@ -1146,3 +1146,14 @@ details.tool-group { border-left: 0; padding-left: 0; }
 }
 
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
+
+/* Страница бенчмарка (bench.html) */
+.bench-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.bench-toolbar h2 { margin: 0 12px 0 0; font-size: 20px; }
+.bench-toolbar .select { width: auto; max-width: 260px; }
+.bench-table th[data-key], .bench-table tbody tr { cursor: pointer; }
+.bench-table tbody tr:hover { background: var(--raised); }
+.bench-radar { display: block; width: 100%; max-width: 480px; margin: 0 auto; flex-shrink: 0; fill: currentColor; font-size: 11px; }
+.bench-dialog { margin: auto; color: var(--text); overflow: auto; }
+.bench-dialog:not([open]) { display: none; }
+.bench-dialog pre { white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.6 var(--mono); }

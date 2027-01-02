@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Vazir-Bench</title>
+  <link rel="stylesheet" href="styles.css">
+  <script src="common.js"></script>
+</head>
+<body>
+  <main class="search-page-main">
+    <div class="bench-toolbar">
+      <a class="btn btn-ghost btn-sm" href="index.html">← Чат</a>
+      <h2>Vazir-Bench</h2>
+      <select id="model" class="select" aria-label="Модель"></select>
+      <select id="suite" class="select" aria-label="Набор"></select>
+      <button id="run" class="btn btn-primary">Запустить бенчмарк</button>
+      <button id="stop" class="btn">Остановить</button>
+      <img id="loader" src="vazir_logo/animations/bench-loader.svg" alt="" width="20" height="20" hidden>
+      <span id="status" class="metric-sub"></span>
+    </div>
+    <div class="table-wrap">
+      <table class="data-table bench-table">
+        <thead>
+          <tr>
+            <th>Сравнить</th><th>Модель</th><th>Набор</th><th>Грейд</th>
+            <th data-key="fitness_score">Score</th>
+            <th data-key="total_cost_usd">Цена ($)</th>
+            <th data-key="total_duration_sec">Время (с)</th>
+          </tr>
+        </thead>
+        <tbody id="rows"></tbody>
+      </table>
+    </div>
+    <svg id="radar" class="bench-radar" viewBox="0 0 440 320" role="img" aria-label="Матрица навыков"></svg>
+  </main>
+  <dialog id="details" class="modal modal-wide bench-dialog">
+    <form method="dialog"><button class="btn btn-sm">Закрыть</button></form>
+    <div id="tasks"></div>
+  </dialog>
+  <script src="bench.js"></script>
+</body>
+</html>

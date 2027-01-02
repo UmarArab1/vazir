@@ -565,6 +565,29 @@ def _render_setup_header(ui: Any, rows: List[Dict[str, Any]]) -> None:
             ui.show_info(f"  - {r['label']} [{r['env_key'] or r['base_url_env']}]: {st_txt}")
 
 
+def _offer_benchmark(root: Path, ui: Any, cfg: VazirConfig) -> None:
+    if not sys.stdin.isatty():
+        return
+    from vazir.agent.router import ModelRouter
+
+    router = ModelRouter(cfg.models, active_model=cfg.active_model, selection_mode=cfg.selection_mode)
+    if not router.available_models():
+        return
+    try:
+        answer = _prompt_line(ui, "  Проверить модель быстрым бенчмарком (3 задачи)? [y/N]: ").lower()
+        if answer not in ("y", "yes", "д", "да"):
+            return
+        from vazir.bench import BenchmarkRunner
+        from vazir.bench.report import format_cli_report, run_with_progress
+
+        report = run_with_progress(BenchmarkRunner(cfg, router, root), "prompt-check", None)
+        ui.show_info(format_cli_report(report))
+    except (EOFError, KeyboardInterrupt):
+        ui.show_warning("\nБенчмарк прерван.")
+    except Exception as e:
+        ui.show_warning(f"Бенчмарк не выполнен: {e}")
+
+
 def run_cli_setup_wizard(
     root: Path,
     ui: Any,
@@ -666,6 +689,7 @@ def run_cli_setup_wizard(
         save_cli_config(eff_cfg)
         mark_setup_done(True)
         ui.show_info("\n✓ Настройка завершена! Конфиги сохранены в ~/.config/vazir (можно перезапустить через /setup).")
+        _offer_benchmark(root, ui, eff_cfg)
         return True, eff_cfg
     except (EOFError, KeyboardInterrupt):
         if not force:

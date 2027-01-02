@@ -53,6 +53,7 @@ include = ["vazir*"]
 vazir = [
     "defaults/*.json",
     "defaults/*.md",
+    "bench/*.json",
     "web_static/*",
     "web_static/js/*",
     "web_static/partials/*",

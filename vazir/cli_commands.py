@@ -1471,6 +1471,24 @@ def handle_slash_command(
             if cmds:
                 c_rows = [[f"/{n}", c.source, c.description[:60]] for n, c in sorted(cmds.items())]
                 render_table(ui, "Пользовательские команды", [("Команда", "bold cyan"), ("Источник", "dim"), ("Описание", "")], c_rows)
+    elif cmd == "/bench":
+        from vazir.bench import BenchmarkRunner
+        from vazir.bench.report import format_cli_report
+
+        bench_router = ModelRouter(router.models, active_model=router.active_model, selection_mode=router.selection_mode)
+        runner = BenchmarkRunner(cfg, bench_router, root)
+        try:
+            report = runner.run_suite(
+                arg or cfg.bench.suite,
+                on_progress=lambda i, n, t: ui.show_info(f"[{i}/{n}] {t}"),
+            )
+        except ValueError as e:
+            ui.show_error(str(e))
+            return True
+        if report.total_tasks:
+            ui.show_info(format_cli_report(report))
+        else:
+            ui.show_warning(f"Набор '{arg}' пуст или не найден.")
     elif cmd == "/lsp":
         servers = lsp.available_servers()
         if not servers:

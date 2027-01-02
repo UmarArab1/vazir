@@ -714,6 +714,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--list", action="store_true", dest="list_only", help="Показать список скиллов без установки")
     p.add_argument("--purge", action="store_true", help="Удалить пользовательские конфиги и данные (для vazir uninstall)")
     p.add_argument("--plain", action="store_true", help="Отключить rich-оформление (чистый текст)")
+    p.add_argument("--suite", type=str, default="", help="Набор задач для vazir bench")
+    p.add_argument("--compare", type=str, default="", help="Модели через запятую для vazir bench")
+    p.add_argument("--prompt-check", action="store_true", help="Micro-suite регрессии промптов для vazir bench")
+    p.add_argument("--dry-run", action="store_true", help="vazir bench без обращения к моделям")
     p.add_argument("--classic", action="store_true", help="Минималистичный inline CLI (режим по умолчанию)")
     return p
 
@@ -892,6 +896,32 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             target_ticket=target_ticket,
         ))
 
+
+    if task_text.lower() == "bench":
+        from vazir.bench import BenchmarkRunner
+        from vazir.bench.report import format_cli_report, print_comparison, run_with_progress
+
+        cfg = load_config(root, explicit_path=explicit)
+        if _should_discover_ollama(cfg, args.model):
+            ollama_cfg = next((m for m in cfg.models if m.provider == "ollama"), None)
+            merge_ollama_models(cfg, discover_ollama_models(ollama_cfg.base_url if ollama_cfg else None, timeout=0.4))
+        router = _init_router(cfg, ui, model=args.model, selection_mode=args.mode, allow_fallback=False)
+        runner = BenchmarkRunner(cfg, router, root, dry_run=args.dry_run)
+        suite = "project" if args.project else "prompt-check" if args.prompt_check else args.suite or cfg.bench.suite
+        names = [n.strip() for n in args.compare.split(",") if n.strip()] or [args.model]
+        try:
+            reports = [run_with_progress(runner, suite, name, plain=args.plain) for name in names]
+        except ValueError as e:
+            ui.show_error(str(e))
+            sys.exit(1)
+        except KeyboardInterrupt:
+            runner.cancel()
+            sys.exit(130)
+        if not reports[0].total_tasks:
+            ui.show_error(f"Набор '{suite}' пуст или не найден.")
+            sys.exit(1)
+        print_comparison(reports, plain=args.plain) if len(reports) > 1 else print(format_cli_report(reports[0]))
+        sys.exit(0)
 
     piped_stdin = ""
     if not sys.stdin.isatty():

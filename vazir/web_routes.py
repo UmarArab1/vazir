@@ -17,6 +17,7 @@ from vazir.core.safety import SafetyManager
 from vazir.core.security import resolve_inside
 from vazir.core.sessions import extract_user_prompt_text
 from vazir.tools.fs import read_file
+from vazir.web_handlers import bench as bench_h
 from vazir.web_handlers import git as git_h
 from vazir.web_handlers import sessions as sess_h
 from vazir.web_handlers import settings as set_h
@@ -234,6 +235,10 @@ def make_handler(app: "WebAppState") -> type[BaseHTTPRequestHandler]:
             if not self._authorize(query):
                 return
 
+            if path.startswith("/api/bench/"):
+                code, payload = bench_h.handle_get(app, path)
+                self._send_json(code, payload)
+                return
             if path == "/api/stream":
                 self._handle_sse(query)
                 return
@@ -364,6 +369,10 @@ def make_handler(app: "WebAppState") -> type[BaseHTTPRequestHandler]:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid JSON body"})
                 return
 
+            if path.startswith("/api/bench/"):
+                code, payload = bench_h.handle_post(app, path, data)
+                self._send_json(code, payload)
+                return
             if path == "/api/chat":
                 msg = str(data.get("message", "") or "").strip()
                 imgs = data.get("images") if isinstance(data.get("images"), list) else None
