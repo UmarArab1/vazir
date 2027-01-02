@@ -16,6 +16,7 @@ venv/
 *.ai_tmp
 summator.py
 ai_context.txt
+.ai
 
 # Secrets & local config
 .env

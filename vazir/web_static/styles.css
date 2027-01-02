@@ -405,7 +405,7 @@ a { color: inherit; text-decoration: none; }
 }
 .scroll-bottom-btn:hover { border-color: var(--accent); color: var(--accent); }
 
-.msg, details.thinking-box, .tool-group, .diff-card {
+.msg, details.thinking-box, .tool-group, .diff-card, .adversarial-card {
   width: 100%;
   max-width: var(--column);
   margin: 0 auto;
@@ -983,4 +983,69 @@ details.tool-group { border-left: 0; padding-left: 0; }
 .welcome-recent { display: flex; flex-wrap: wrap; justify-content: center; gap: 4px; margin-top: 16px; }
 .sessions-list > .section-caption { padding-top: 8px; }
 @media (min-width: 761px) { .mobile-only { display: none !important; } }
+/* Карточка состязательного режима Red Team / Blue Team */
+.adversarial-card {
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius);
+  background: var(--surface);
+  padding: 8px 12px;
+}
+.adv-card-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  cursor: pointer;
+  list-style: none;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+.adv-rounds {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+.adv-step {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: var(--field);
+  border-left: 2px solid var(--line-strong);
+  font-size: 12px;
+}
+.adv-step-attack { border-left-color: var(--red); }
+.adv-step-defense { border-left-color: var(--accent); }
+.adv-step-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.adv-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 5px;
+  font: 600 10.5px var(--mono);
+}
+.adv-badge-red { background: var(--red-soft); color: var(--red); }
+.adv-badge-blue { background: var(--accent-soft); color: var(--accent); }
+.adv-vectors { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 2px; }
+.adv-vector-chip {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--raised);
+  color: var(--dim);
+  font: 11px var(--mono);
+}
+.adv-status {
+  padding: 2px 8px;
+  border-radius: 999px;
+  font: 600 11px var(--mono);
+}
+.adv-status-running { background: var(--raised); color: var(--dim); }
+.adv-status-hardened { background: var(--green-soft); color: var(--green); }
+.adv-status-breached { background: var(--amber-soft); color: var(--amber); }
+.adv-step-summary { color: var(--dim); font-family: var(--mono); font-size: 11.5px; }
+
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }

@@ -100,13 +100,15 @@ def apply_setting(
         if state is not None:
             state.thinking_level = router.thinking_level
         target_file = "models"
-    elif k in ("auto_context_map", "auto_lsp_check", "notes_enabled", "confirm_edits"):
+    elif k in ("auto_context_map", "auto_lsp_check", "notes_enabled", "confirm_edits", "adversarial_mode"):
         b = parse_bool_arg(v)
         if b is None:
             return False, f"Ожидается on/off для {k}"
         setattr(cfg.project, k, b)
         if k == "confirm_edits":
             loop.confirm_edits = b
+        if k == "adversarial_mode" and state is not None:
+            state.adversarial_mode = b
         if k == "notes_enabled" and state is not None:
             loop.refresh_system_prompt(state)
     elif k == "active_prompt":

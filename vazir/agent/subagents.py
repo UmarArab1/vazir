@@ -30,6 +30,16 @@ _REVIEWER_TOOLS: FrozenSet[str] = frozenset({
     "find_references", "check_file",
 })
 _TESTER_TOOLS: FrozenSet[str] = _EXPLORER_TOOLS | frozenset({"run_command"})
+_ADVERSARY_TOOLS: FrozenSet[str] = frozenset({
+    "read_file", "read_files", "get_skeleton", "grep", "find_files",
+    "git_diff", "git_log", "write_file", "apply_patch", "run_command",
+})
+_ADVERSARY_TEST_RUNNERS: Tuple[str, ...] = (
+    "pytest", "python -m pytest", "python3 -m pytest",
+    "python -m unittest", "python3 -m unittest",
+    "npm test", "cargo test", "go test", "flutter test",
+    "mvn test", "gradle test",
+)
 
 BUILTIN_ROLES: Dict[str, BuiltinSubagentRole] = {
     "explorer": BuiltinSubagentRole(
@@ -81,13 +91,39 @@ BUILTIN_ROLES: Dict[str, BuiltinSubagentRole] = {
             "and report modified files and verification results."
         ),
     ),
+    "adversary": BuiltinSubagentRole(
+        name="adversary",
+        description="Независимый Red Team субагент для поиска уязвимостей и генерации атакующих тестов.",
+        tier="primary",
+        read_only=False,
+        max_steps=8,
+        allowed_tools=_ADVERSARY_TOOLS,
+        system_hint=(
+            "Ты независимый инженер по безопасности и состязательному тестированию (Red Team Adversary). "
+            "Твоя цель — найти уязвимости, архитектурные дыры, утечки ресурсов, необработанные исключения "
+            "и логические обходы в предложенном коде. Пиши жесткие, минималистичные и детерминированные тесты, "
+            "воспроизводящие эксплойт. Не предлагай исправления кода — только тесты, доказывающие наличие проблемы.\n\n"
+            "Чеклист векторов атак (Adversary Guidelines):\n"
+            "- Границы и типы: пустые структуры, гигантские строки, null/None, NaN, отрицательные числа, Unicode-нормализация, спецсимволы.\n"
+            "- Инъекции и парсинг: Path Traversal (../, ..\\), SQL/NoSQL инъекции, Command Injection, ReDoS (катастрофический бэктрекинг регулярок), SSRF.\n"
+            "- Состояние и гонки: повторный вызов (replay/idempotency), нарушение порядка вызовов, одновременный доступ к разделяемому ресурсу.\n"
+            "- Авторизация и бизнес-логика: подмена ID, обход проверок прав, повышение привилегий, манипуляция суммами/валютами.\n\n"
+            "Правила работы:\n"
+            "1. Запись и патчи разрешены СТРОГО в файлы внутри tests/adversarial/ (например tests/adversarial/test_redteam_<name>.py).\n"
+            "2. Не редактируй production-код.\n"
+            "3. После создания тестов обязательно запусти их через run_command (pytest / unittest / npm test / cargo test)."
+        ),
+    ),
 }
+
+
+_ROLE_ALIASES: Dict[str, str] = {"red_team": "adversary", "red-team": "adversary"}
 
 
 def resolve_subagent_role(loop: "AgentLoop", role_name: str) -> Tuple[Optional[Dict[str, Any]], str]:
     """Возвращает (спецификация_роли, ошибка) из встроенных ролей или .vazir/.claude/agents/*.md."""
     req = (role_name or "explorer").strip()
-    low = req.lower()
+    low = _ROLE_ALIASES.get(req.lower(), req.lower())
     if low in BUILTIN_ROLES:
         b = BUILTIN_ROLES[low]
         return {
@@ -168,10 +204,24 @@ def run_subagent_task(
         req_steps = int(spec["max_steps"])
     max_steps = max(1, min(15, req_steps))
 
+    label = spec["name"]
+    is_adversary = label == "adversary"
     parent_budget = parent_loop.config.budget
     used_cost = parent_state.total_cost_usd if parent_state is not None else 0.0
     remaining_cost = max(0.0, parent_budget.max_cost_usd - used_cost)
-    sub_max_cost = max(0.01, remaining_cost * 0.4) if parent_budget.max_cost_usd > 0 else parent_budget.max_cost_usd
+    if parent_budget.max_cost_usd > 0 and remaining_cost <= 0.0:
+        return False, f"Бюджет задачи исчерпан (${used_cost:.4f} / ${parent_budget.max_cost_usd:.2f}).", []
+    share = 0.35 if is_adversary else 0.4
+    sub_max_cost = (
+        min(remaining_cost, remaining_cost * share)
+        if parent_budget.max_cost_usd > 0
+        else parent_budget.max_cost_usd
+    )
+
+    adv_dir = (parent_loop.config.project.adversarial_test_dir or "tests/adversarial").replace("\\", "/").strip("/")
+    safe_cmds = set(parent_loop.config.project.safe_command_prefixes)
+    if is_adversary:
+        safe_cmds |= set(_ADVERSARY_TEST_RUNNERS)
 
     sub_cfg = VazirConfig(
         models=parent_loop.config.models,
@@ -190,27 +240,28 @@ def run_subagent_task(
         project=type(parent_loop.config.project)(
             ignore_dirs=parent_loop.config.project.ignore_dirs,
             ignore_files=parent_loop.config.project.ignore_files,
-            safe_command_prefixes=parent_loop.config.project.safe_command_prefixes,
+            safe_command_prefixes=safe_cmds,
             denied_command_patterns=parent_loop.config.project.denied_command_patterns,
-            verification_commands=[] if read_only else list(parent_loop.config.project.verification_commands),
-            access_level="repo" if read_only else parent_loop.access_level,
+            verification_commands=[] if (read_only or is_adversary) else list(parent_loop.config.project.verification_commands),
+            access_level="repo" if (read_only or is_adversary) else parent_loop.access_level,
             allow_local_net=parent_loop.config.project.allow_local_net,
             search_provider=parent_loop.config.project.search_provider,
             search_url=parent_loop.config.project.search_url,
             notes_enabled=parent_loop.config.project.notes_enabled,
-            auto_lsp_check=parent_loop.config.project.auto_lsp_check,
+            auto_lsp_check=False if is_adversary else parent_loop.config.project.auto_lsp_check,
             auto_context_map=False,
-            confirm_edits=False if read_only else parent_loop.confirm_edits,
+            confirm_edits=False if (read_only or is_adversary) else parent_loop.confirm_edits,
             max_checkpoints=parent_loop.config.project.max_checkpoints,
             command_timeout=parent_loop.config.project.command_timeout,
+            adversarial_mode=parent_loop.config.project.adversarial_mode,
+            adversarial_test_dir=adv_dir,
+            adversarial_max_rounds=parent_loop.config.project.adversarial_max_rounds,
         ),
         ui=parent_loop.config.ui,
         prompts=parent_loop.config.prompts,
         mcp_servers=parent_loop.config.mcp_servers,
         hooks=parent_loop.config.hooks,
     )
-
-    label = spec["name"]
 
     def _sub_event(kind: str, msg: str) -> None:
         if kind in ("tool_call", "tool_result", "limit", "budget"):
@@ -229,9 +280,9 @@ def run_subagent_task(
         edit_confirm_fn=parent_loop.edit_confirm_fn,
         ask_fn=None,
         auto_confirm=parent_loop.auto_confirm and not (parent_state is not None and parent_state.untrusted_external),
-        confirm_edits=False if read_only else parent_loop.confirm_edits,
+        confirm_edits=False if (read_only or is_adversary) else parent_loop.confirm_edits,
         plan_mode=read_only,
-        access_level="repo" if read_only else parent_loop.access_level,
+        access_level="repo" if (read_only or is_adversary) else parent_loop.access_level,
         close_lsp_on_finish=False,
         close_mcp_on_finish=False,
         depth=parent_loop.depth + 1,
@@ -240,6 +291,8 @@ def run_subagent_task(
         allowed_tools=spec["allowed_tools"],
         agent_label=label,
         custom_system_prompt=spec["prompt"],
+        write_scope_prefixes=(adv_dir,) if is_adversary else None,
+        command_prefixes_override=_ADVERSARY_TEST_RUNNERS if is_adversary else None,
     )
 
     sub_state = AgentState(

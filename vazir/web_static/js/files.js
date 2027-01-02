@@ -318,6 +318,14 @@ function renderTasks(tasks) {
     el("plan-label").textContent = planMode ? "План: вкл" : "План";
     el("btn-plan-toggle").classList.toggle("btn-active", planMode);
 
+    const advMode = Boolean(st.adversarial_mode);
+    const advBtn = el("btn-adversarial-toggle");
+    if (advBtn) {
+      advBtn.classList.toggle("btn-active", advMode);
+      const advLbl = el("adversarial-label");
+      if (advLbl) advLbl.textContent = advMode ? "Red/Blue Team: вкл" : "Red/Blue Team";
+    }
+
     const confirmEdits = Boolean(st.confirm_edits);
     el("btn-confirm-edits").textContent = confirmEdits ? "EDITS: ASK" : "EDITS: AUTO";
     el("btn-confirm-edits").classList.toggle("btn-active", confirmEdits);
@@ -508,7 +516,7 @@ if (!window.confirm("Удалить сессию? Отменить это нел
     try {
       const res = await C.api(`/api/sessions/${encodeURIComponent(sid)}`);
       renderStatus(res.status);
-      A.renderMessages(res.messages);
+      A.renderMessages(res.messages, res.adversarial_events || []);
       loadSessions();
       loadRepoFiles();
       loadCheckpoints();
@@ -550,7 +558,7 @@ if (!window.confirm("Удалить сессию? Отменить это нел
   async function loadInitialMessages() {
     const res = await C.api("/api/messages");
     if (res.status) renderStatus(res.status);
-    A.renderMessages(res.messages || []);
+    A.renderMessages(res.messages || [], res.adversarial_events || []);
   }
 
   Object.assign(A, {

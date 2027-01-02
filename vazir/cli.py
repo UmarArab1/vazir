@@ -10,8 +10,10 @@ from pathlib import Path
 from typing import List, Optional, Sequence, Tuple
 
 from vazir import __version__
+from vazir.agent.adversarial import run_adversarial_duel
 from vazir.agent.loop import AgentLoop, AgentState
 from vazir.agent.router import LLMMessage, ModelRouter, RouterError
+from vazir.context.mapper import GitDetector
 from vazir.cli_commands import (
     apply_setting as _apply_setting,
     handle_slash_command as _handle_slash_command,
@@ -251,6 +253,7 @@ def run_single_task(
     allow_fallback: Optional[bool] = None,
     access_level: Optional[str] = None,
     json_output: bool = False,
+    adversarial: Optional[bool] = None,
 ) -> int:
     """Выполняет одну задачу автономно из CLI и завершается с кодом возврата."""
     cfg = load_config(root, explicit_path=config_path)
@@ -281,9 +284,26 @@ def run_single_task(
     ui.set_terminal_title("thinking...", project_name=root.name, model_name=router.active_model or "")
     try:
         answer, st = loop.run(task)
+        eff_adv = cfg.project.adversarial_mode if adversarial is None else adversarial
+        adv_res = None
+        if eff_adv and not plan_mode:
+            target_files = list(st.modified_files)
+            if not target_files and GitDetector.is_git_repo(root):
+                target_files = list(GitDetector.get_changed_files(root) or [])
+            if target_files:
+                adv_res = run_adversarial_duel(
+                    loop,
+                    task,
+                    st,
+                    target_files,
+                    max_rounds=cfg.project.adversarial_max_rounds,
+                )
+        exit_code = 0
+        if adv_res is not None and not adv_res.ok and adv_res.status == "breached":
+            exit_code = 1
         if json_output:
             payload = {
-                "ok": True,
+                "ok": exit_code == 0,
                 "answer": answer,
                 "model": st.last_model,
                 "steps": st.last_steps,
@@ -291,23 +311,38 @@ def run_single_task(
                 "output_tokens": st.last_output_tokens,
                 "cached_tokens": st.last_cached_tokens,
                 "thinking_tokens": st.last_thinking_tokens,
-                "cost_usd": round(st.last_cost_usd, 6),
+                "cost_usd": round(st.total_cost_usd if adv_res is not None else st.last_cost_usd, 6),
                 "modified_files": list(st.modified_files),
             }
+            if adv_res is not None:
+                payload["adversarial"] = {
+                    "ok": adv_res.ok,
+                    "status": adv_res.status,
+                    "rounds": adv_res.rounds,
+                    "vulnerabilities_found": adv_res.vulnerabilities_found,
+                    "adversarial_tests_path": adv_res.adversarial_tests_path,
+                    "summary": adv_res.summary,
+                    "cost_usd": round(adv_res.total_cost_usd, 6),
+                }
             print(json.dumps(payload, ensure_ascii=False))
         else:
             ui.show_answer(answer, already_streamed=True)
+            if adv_res is not None and adv_res.summary:
+                if adv_res.ok:
+                    ui.show_info(f"\n{adv_res.summary}")
+                else:
+                    ui.show_error(f"\n{adv_res.summary}")
             ui.show_stats(
                 st.last_steps,
                 st.last_input_tokens,
                 st.last_output_tokens,
-                st.last_cost_usd,
+                st.total_cost_usd if adv_res is not None else st.last_cost_usd,
                 st.last_model,
                 cached_tok=st.last_cached_tokens,
                 thinking_tok=st.last_thinking_tokens,
             )
             ui.notify_if_needed(time.monotonic() - t0)
-        return 0
+        return exit_code
     except RouterError as e:
         if json_output:
             print(json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False))
@@ -341,9 +376,12 @@ def run_interactive_tui(
     access_level: Optional[str] = None,
     continue_last: bool = False,
     resume_id: Optional[str] = None,
+    adversarial: Optional[bool] = None,
 ) -> None:
     """Интерактивная сессия vazir поверх автономного агентного цикла."""
     cfg = load_config(root, explicit_path=config_path)
+    if adversarial is not None:
+        cfg.project.adversarial_mode = adversarial
     if prompt_mode in PROMPT_MODES:
         cfg.prompts.active_prompt = prompt_mode
     ui.configure(cfg.ui)
@@ -586,7 +624,20 @@ def run_interactive_tui(
             t0 = time.monotonic()
             ui.set_terminal_title("thinking...", project_name=root.name, model_name=active_model)
             try:
+                prev_mod_count = len(state.modified_files)
                 answer, state = loop.run(line, state=state)
+                if cfg.project.adversarial_mode and not loop.plan_mode and not state.plan_mode:
+                    new_mods = list(state.modified_files[prev_mod_count:])
+                    if new_mods:
+                        adv_res = run_adversarial_duel(
+                            loop,
+                            line,
+                            state,
+                            new_mods,
+                            max_rounds=cfg.project.adversarial_max_rounds,
+                        )
+                        if adv_res.summary:
+                            (ui.show_info if adv_res.ok else ui.show_error)(f"\n{adv_res.summary}")
                 _persist_repl_session()
                 ui.show_answer(answer, already_streamed=True)
                 if not answer.strip():
@@ -657,6 +708,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--from-github", action="store_true", help="Импортировать открытые GitHub Issues в backlog")
     p.add_argument("--label", type=str, default="", help="Фильтр label для --from-github")
     p.add_argument("--pr", action="store_true", help="Открывать Draft PR на GitHub после решения тикета backlog")
+    p.add_argument("--adversarial", "-A", action="store_true", help="Состязательная верификация Red Team / Blue Team")
     p.add_argument("--skill", action="append", default=[], help="Имя скилла для vazir skills add (можно повторять)")
     p.add_argument("--project", "-p", action="store_true", help="Установить/удалить скилл в .vazir/skills проекта")
     p.add_argument("--list", action="store_true", dest="list_only", help="Показать список скиллов без установки")
@@ -804,9 +856,10 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                 ui.show_info(f"  {sk_name} [{sk.source}] — {sk.description}")
         sys.exit(0)
 
-    if task_text.lower() == "backlog":
+    if args.task and args.task[0].lower() == "backlog":
         from vazir.backlog import run_backlog
 
+        target_ticket = " ".join(args.task[1:]).strip() or None
         cfg = load_config(root, explicit_path=explicit)
         if args.prompt_mode in PROMPT_MODES:
             cfg.prompts.active_prompt = args.prompt_mode
@@ -828,14 +881,17 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             close_lsp_on_finish=False,
         )
         sys.exit(run_backlog(
-    root, cfg, router, lsp, loop, ui,
-    tickets_dir=args.tickets_dir,
-    use_worktree=bool(args.worktree),
-    parallel=int(args.parallel or 1),
-    from_github=bool(args.from_github),
-    gh_label=str(args.label or ""),
-    create_pr=bool(args.pr),
-))
+            root, cfg, router, lsp, loop, ui,
+            tickets_dir=args.tickets_dir,
+            use_worktree=bool(args.worktree),
+            parallel=int(args.parallel or 1),
+            from_github=bool(args.from_github),
+            gh_label=str(args.label or ""),
+            create_pr=bool(args.pr),
+            adversarial=bool(args.adversarial),
+            target_ticket=target_ticket,
+        ))
+
 
     piped_stdin = ""
     if not sys.stdin.isatty():
@@ -861,6 +917,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             allow_fallback=allow_fallback,
             access_level=access_level,
             json_output=args.json_output,
+            adversarial=True if args.adversarial else None,
         )
         sys.exit(code)
 
@@ -878,6 +935,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         access_level=access_level,
         continue_last=args.continue_last,
         resume_id=args.resume,
+        adversarial=True if args.adversarial else None,
     )
 
 

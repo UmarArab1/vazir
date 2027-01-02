@@ -145,6 +145,11 @@
       if (!isForActiveSession(data)) return;
       A.renderPlan(data.items || []);
     });
+    es.addEventListener("adversarial", (ev) => {
+      const data = JSON.parse(ev.data || "{}");
+      if (!isForActiveSession(data)) return;
+      if (A.handleAdversarialEvent) A.handleAdversarialEvent(data);
+    });
     es.addEventListener("confirm_request", (ev) => {
       const payload = JSON.parse(ev.data || "{}");
       if (!isForActiveSession(payload) && A.renderBgNotify) {
@@ -212,6 +217,7 @@
       state.turnUserEl = null;
       state.lastAssistantEl = null;
       state.toolGroupEl = null;
+      state.advCardEl = null;
       if (data.status) A.renderStatus(data.status);
       A.updatePromptOutline();
       A.loadSessions();

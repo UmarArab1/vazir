@@ -20,6 +20,7 @@ from vazir.cli_ui import (
     show_models_status,
     show_session_history,
 )
+from vazir.agent.adversarial import run_adversarial_duel
 from vazir.agent.subagents import run_subagent_task
 from vazir.context.extensions import install_extension, install_skill, remove_extension, remove_skill
 from vazir.context.mapper import (
@@ -1113,6 +1114,13 @@ def handle_slash_command(
             sess_mgr_web.save(rec_cur)
             open_sid = rec_cur.id
 
+        prev_callbacks = (
+            loop.on_event,
+            loop.on_token,
+            loop.on_thinking,
+            loop.confirm_fn,
+            loop.edit_confirm_fn,
+        )
         try:
             server, url, _ = start_web_server(
                 root,
@@ -1142,6 +1150,13 @@ def handle_slash_command(
                 if choice != "b":
                     server.shutdown()
                     server.server_close()
+                    (
+                        loop.on_event,
+                        loop.on_token,
+                        loop.on_thinking,
+                        loop.confirm_fn,
+                        loop.edit_confirm_fn,
+                    ) = prev_callbacks
                     if session_ref is not None and session_ref.get("record") is not None and state is not None:
                         reloaded = sess_mgr_web.load(session_ref["record"].id)
                         if reloaded is not None:
@@ -1226,6 +1241,90 @@ def handle_slash_command(
             state.last_cost_usd = 0.0
             state.last_model = ""
         ui.show_info("История диалога очищена (стек чекпоинтов /undo сохранён).")
+    elif cmd in ("/adversarial", "/duel"):
+        adv_state = state if state is not None else AgentState(
+            messages=[LLMMessage(role="system", content=loop._build_system_prompt())]
+        )
+        target_files: List[str] = []
+        if arg:
+            cand_f = resolve_inside(root, arg)
+            if cand_f is None or not cand_f.is_file():
+                ui.show_warning(f"Целевой файл не найден: {arg}")
+                return True
+            target_files = [loop._norm_rel(arg)]
+            task_desc = f"Состязательная проверка безопасности и надёжности модуля {target_files[0]}."
+        else:
+            changed = GitDetector.get_changed_files(root) if GitDetector.is_git_repo(root) else []
+            target_files = [
+                f for f in (changed or list(adv_state.modified_files))
+                if not f.replace("\\", "/").startswith("tests/adversarial/") and "test_redteam_" not in f
+            ]
+            if not target_files:
+                ui.show_warning("Нет незакоммиченных изменений. Укажите целевой файл: /adversarial <path>")
+                return True
+            last_user = next(
+                (
+                    extract_user_prompt_text(m.content)
+                    for m in reversed(adv_state.messages)
+                    if m.role == "user" and extract_user_prompt_text(m.content)
+                ),
+                "",
+            )
+            task_desc = last_user or (
+                f"Состязательная проверка текущих изменений ({', '.join(target_files[:5])})."
+            )
+        res_adv = run_adversarial_duel(
+            loop,
+            task_desc,
+            adv_state,
+            target_files,
+            max_rounds=cfg.project.adversarial_max_rounds,
+        )
+        if res_adv.ok:
+            ui.show_answer(res_adv.summary, already_streamed=False)
+        else:
+            ui.show_error(res_adv.summary)
+    elif cmd in ("/backlog", "/tickets"):
+        import shlex
+        from vazir.backlog import run_backlog
+
+        try:
+            toks = shlex.split(arg) if arg else []
+        except ValueError:
+            toks = arg.split()
+        use_wt = "--worktree" in toks
+        adv_flag = "--adversarial" in toks or "-A" in toks
+        parallel_n = 1
+        ticket_parts: List[str] = []
+        idx_t = 0
+        while idx_t < len(toks):
+            tok = toks[idx_t]
+            if tok in ("--worktree", "--adversarial", "-A"):
+                idx_t += 1
+                continue
+            if tok == "--parallel" and idx_t + 1 < len(toks):
+                try:
+                    parallel_n = max(1, int(toks[idx_t + 1]))
+                except ValueError:
+                    parallel_n = 1
+                idx_t += 2
+                continue
+            ticket_parts.append(tok)
+            idx_t += 1
+        target_tkt = " ".join(ticket_parts).strip() or None
+        run_backlog(
+            root,
+            cfg,
+            router,
+            lsp,
+            loop,
+            ui,
+            use_worktree=use_wt,
+            parallel=parallel_n,
+            adversarial=adv_flag,
+            target_ticket=target_tkt,
+            close_resources=False,
+        )
     elif cmd == "/review":
         staged_flag = arg.strip().lower() == "staged"
         ok_d, diff_out = GitDetector.get_diff(root, staged=staged_flag)

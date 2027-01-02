@@ -88,6 +88,10 @@ _REPL_COMMAND_ITEMS: Tuple[Tuple[str, str], ...] = (
     ("/checkpoints", "Список чекпоинтов (или детали чекпоинта по ID)"),
     ("/rewind", "Откат последнего или указанного чекпоинта"),
     ("/review", "Независимое ревью diff субагентом-критиком"),
+    ("/adversarial", "Запустить Red Team атаку (/duel) на изменения или файл"),
+    ("/duel", "Алиас команды /adversarial"),
+    ("/backlog", "Запустить автономное решение тикетов (.ai/tickets/)"),
+    ("/tickets", "Алиас команды /backlog"),
 ("/commit", "Сгенерировать сообщение по staged diff и сделать commit"),
 ("/release-notes", "Сгенерировать Markdown release notes по git log"),
     ("/exec", "Выполнить команду через ExecutionRunner (алиас: !cmd)"),
@@ -1175,6 +1179,35 @@ class VazirUI:
                     self.console.print(line)
                 else:
                     print(f"  [verify_retry] {display_msg}")
+                return
+
+            if kind == "adversarial":
+                import json as _adv_json
+                try:
+                    adv_d = _adv_json.loads(message)
+                except ValueError:
+                    adv_d = {"message": message}
+                st_val = str(adv_d.get("status", "") or "")
+                phase_val = str(adv_d.get("phase", "") or "")
+                msg_val = str(adv_d.get("message", "") or "")
+                if st_val == "hardened":
+                    tag, style = "✓ HARDENED", "green"
+                elif st_val == "breached":
+                    tag, style = "⚠ VULNERABILITY DETECTED", "red"
+                elif phase_val == "attack":
+                    tag, style = "RED TEAM: ATTACK", "red"
+                elif phase_val == "defense":
+                    tag, style = "BLUE TEAM: DEFENSE", "blue"
+                else:
+                    tag, style = "adversarial", "magenta"
+                if self.console is not None:
+                    line = Text("  ")
+                    line.append(f"[{tag}]", style=f"bold {style}")
+                    if msg_val:
+                        line.append(f"  {msg_val}", style="dim")
+                    self.console.print(line)
+                else:
+                    print(f"  [{tag}] {msg_val}")
                 return
 
             if self.console is not None:

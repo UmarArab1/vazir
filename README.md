@@ -10,10 +10,11 @@
 
 - **Интерактивный CLI и REPL:** оформление на `rich` с `Tab`-дополнением команд и `@file`-упоминаний (включая `@path:L1-L2` и `@path#Symbol`) через `prompt_toolkit`, стримингом ответа/мыслей модели и Markdown-рендером.
 - **Мультипровайдерный каскад LLM:** поддержка OpenAI, Anthropic, Gemini, OpenRouter и локальной Ollama (с HTTP keep-alive пулом соединений, мгновенным прерыванием зависшего стрима по `Esc`/`Ctrl+C`, автообнаружением локальных и облачных моделей), отображение официальных имён моделей поставщика (`gpt-4.1`, `claude-...`, `gemini-...`), режимы выбора (`auto`, `primary`, `fast`, `manual`).
-- **Агенты и субагенты (`run_subagent`):** делегирование подзадач изолированным субагентам (`explorer` на `fast`-модели с параллельным запуском, независимый `reviewer`, `tester`, `coder` и пользовательские профили `.vazir/agents/*.md`) с суб-бюджетами, контролем глубины и пробросом флага `[TAINT]`.
+- **Агенты и субагенты (`run_subagent`):** делегирование подзадач изолированным субагентам (`explorer` на `fast`-модели с параллельным запуском, независимый `reviewer`, `tester`, `coder`, Red Team `adversary` / `red_team` и пользовательские профили `.vazir/agents/*.md`) с суб-бюджетами, контролем глубины и пробросом флага `[TAINT]`.
+- **Состязательная верификация «Red Team / Blue Team» (`--adversarial` / `/adversarial`):** двухфазный протокол проверки критичной логики — изолированный субагент `adversary` анализирует `git diff` и генерирует атакующие тесты в `tests/adversarial/test_redteam_*.py` (Path Traversal, инъекции, ReDoS, границы, гонки), после чего `coder` устраняет уязвимости под защитой Anti-Cheat Guard (запрет изменения состязательных тестов).
 - **Экономия контекста (`enable_toolset`):** редкие категории инструментов (`net_ops`, `system`, `desktop`) подключаются по требованию, не раздувая каждый запрос; история сжимается с сохранением скелетов редактируемых файлов.
 - **GitHub-интеграция для модели:** чтение Issues/PR (включая diff, inline review-комментарии и статусы CI), логов упавших Actions (`gh_run`), поиск по GitHub, чтение удалённых файлов (`gh_blob`), алерты безопасности (`gh_alerts`) и создание Draft PR / комментариев / ревью с подтверждением (через `gh` CLI или REST API с `GITHUB_TOKEN`).
-- **Автономный бэклог (`vazir backlog`):** решение тикетов из `.ai/tickets/` в отдельных ветках или изолированных `git worktree` (включая параллельный режим `--parallel`), импорт из GitHub Issues (`--from-github`) и автосоздание Draft PR (`--pr`).
+- **Автономный бэклог (`vazir backlog` / `/backlog`):** решение тикетов из `.ai/tickets/` в отдельных ветках или изолированных `git worktree` (включая параллельный режим `--parallel` и состязательную приёмку `--adversarial`), импорт из GitHub Issues (`--from-github`) и автосоздание Draft PR (`--pr`).
 - **Управление сессиями (`SessionManager`):** автоматическое сохранение диалогов, токенов, шагов, стоимости и стека `/undo` по проектам в `~/.config/vazir/sessions`.
 - **Самодиагностика окружения (`vazir doctor` / `/doctor`):** проверка конфигов, переменных окружения API-ключей, доступности Ollama, git и LSP-серверов.
 - **Безопасные правки с чекпоинтами:** атомарная запись файлов (с сохранением CRLF/LF), откат всей задачи (`/undo`), пошаговый откат (`/rewind`), интерактивное подтверждение правок (`--confirm-edits`), защита путей/секретов и автоматическая редакция токенов (`redact_secrets`) в выводе инструментов.
@@ -57,15 +58,17 @@ vazir/
 │   └── __init__.py
 ├── backlog.py          # Решатель тикетов из .ai/tickets/ или GitHub Issues (ветки / worktree / PR)
 ├── web.py              # Состояние WebAppState, SSE-вещание, автоподбор порта и запуск Web UI
+├── web_console.py      # Интерактивная системная терминальная сессия (PTY / ConPTY / pipe) для Web UI
 ├── web_routes.py       # HTTP/SSE диспетчер Web UI (делегирует в web_handlers/*)
 ├── web_handlers/       # Доменные обработчики (sessions, settings, git, tickets, tasks)
 ├── web_static/         # Модульный фронтенд (index/settings/tickets.html, partials/, js/, icons, PWA)
 └── agent/
-    ├── loop.py         # Автономный ReAct-цикл (LLM -> Tool Call -> LSP check -> Verification)
+    ├── adversarial.py  # Оркестратор состязательного цикла Red Team / Blue Team (run_adversarial_duel)
+    ├── loop.py         # Автономный ReAct-цикл (LLM -> Tool Call -> LSP check -> Verification + Anti-Cheat Guard)
     ├── router.py       # Мультипровайдерный роутер моделей с каскадом, отменой и стримингом
     ├── providers/      # Адаптеры OpenAI, Anthropic, Gemini, Ollama, HTTP keep-alive пул и discovery
     ├── context_manager.py # Автоконтекст, @path:L1-L2/#Symbol, сжатие истории и Prompt Cache
-    ├── subagents.py    # Изолированные субагенты (explorer, reviewer, tester, coder, .vazir/agents/*.md)
+    ├── subagents.py    # Изолированные субагенты (explorer, reviewer, tester, coder, adversary, .vazir/agents/*.md)
     ├── tool_registry.py # Реестр и диспетчер инструментов с секрет-редакцией
     ├── tool_schemas.py # JSON-схемы инструментов и отложенные наборы DEFERRED_TOOLSETS
     ├── history.py      # Утилиты подсчёта токенов и целостности пар tool_calls
@@ -121,8 +124,9 @@ python main.py
 # Автогенерация .vazir.json и VAZIR.md под стек проекта
 vazir init
 
-# Одноразовый автономный запуск и пайпы (stdin -> --json)
+# Одноразовый автономный запуск, состязательная проверка и пайпы (stdin -> --json)
 vazir "добавь unit-тесты для модуля config"
+vazir --adversarial "реализуй обработчик платежей"
 git diff | vazir --plan "найди баги"
 vazir --json "найди TODO"
 
@@ -132,8 +136,9 @@ vazir skills add owner/repo --list
 vazir skills add ./local-skills --project
 vazir skills remove find-skills
 
-# Пакетное решение тикетов (включая GitHub Issues, git worktree и авто-PR)
+# Пакетное решение тикетов (включая GitHub Issues, git worktree, Red/Blue Team и авто-PR)
 vazir backlog --worktree --parallel 2
+vazir backlog --adversarial
 vazir backlog --from-github --label "vazir" --pr
 
 # Диагностика окружения (и проверка ответа моделей через --ping)
@@ -153,6 +158,7 @@ vazir doctor --ping
 | `--from-github` | Импортировать открытые GitHub Issues в `.ai/tickets/` перед запуском `backlog` |
 | `--label <label>` | Фильтр по label для `--from-github` |
 | `--pr` | Автоматически пушить ветки и создавать Draft PR после решения тикетов `backlog` |
+| `--adversarial`, `-A` | Включить состязательную верификацию Red Team / Blue Team |
 | `--classic` | Минималистичный inline CLI (режим по умолчанию) |
 | `--config <path>` | Путь к явному файлу конфигурации (`.json` или `.toml`) |
 | `--model <name>` | Имя конфигурации модели, ID модели или провайдер |
@@ -177,6 +183,8 @@ vazir doctor --ping
 | `/compact` | Ручное сжатие истории диалога через `fast`-модель |
 | `/skills [add\|remove]` | Список навыков (`SKILL.md`) или установка из GitHub/папки (`--skill`, `--project`, `--list`) |
 | `/review [staged]` | Запустить независимого субагента-ревьюера по текущему `git diff` |
+| `/adversarial [file]` | Запустить Red Team атаку (алиас `/duel`) на незакоммиченные изменения или модуль |
+| `/backlog [ticket]` | Запустить решение тикетов из `.ai/tickets/` прямо из CLI (алиас `/tickets`, флаги `--worktree`, `--parallel N`, `--adversarial`) |
 | `/mcp [import\|reload]` | Статус, импорт и перезагрузка MCP-серверов |
 | `/extensions [add\|remove\|reload]` | Управление расширениями и пользовательскими командами |
 | `/doctor [--ping]` | Запустить диагностику окружения, зависимостей и (опционально) пинг моделей |
@@ -245,6 +253,9 @@ vazir doctor --ping
     "notes_enabled": true,
     "max_checkpoints": 20,
     "command_timeout": 120,
+    "adversarial_mode": false,
+    "adversarial_test_dir": "tests/adversarial",
+    "adversarial_max_rounds": 2,
     "ignore_dirs": [".cache"],
     "safe_command_prefixes": ["poetry run pytest"]
   },
@@ -285,7 +296,7 @@ tier = "primary"
 
 - **Навыки (`SKILL.md`):** автоматически подхватываются из `.vazir/skills`, `.agents/skills`, `.claude/skills`, `.gemini/skills`, `.codex/skills`, `.cursor/skills`, `.opencode/skills` (проект перекрывает `~/.config/vazir/skills` и пользовательские каталоги). В системный промпт попадает только индекс; полный текст загружается инструментом `load_skill`. Новые навыки можно устанавливать напрямую из GitHub (как `npx skills add`):
   `vazir skills add https://github.com/vercel-labs/skills --skill find-skills` (поддерживаются `--skill`, `--list`, `--project`, `owner/repo` и `/tree/<branch>/<path>`).
-- **Профили субагентов (`.vazir/agents/*.md`, `.claude/agents/*.md`, `.codex/agents/*.md`):** Markdown-файлы с YAML frontmatter (`name`, `description`, `tier`, `tools`, `max_steps`, `read_only`), доступные через инструмент `run_subagent` наряду со встроенными ролями `explorer`, `reviewer`, `tester`, `coder`.
+- **Профили субагентов (`.vazir/agents/*.md`, `.claude/agents/*.md`, `.codex/agents/*.md`):** Markdown-файлы с YAML frontmatter (`name`, `description`, `tier`, `tools`, `max_steps`, `read_only`), доступные через инструмент `run_subagent` наряду со встроенными ролями `explorer`, `reviewer`, `tester`, `coder`, `adversary` (алиас `red_team`).
 - **Пользовательские команды (`.md` / `.toml`):** сканируются из `.vazir/commands`, `.claude/commands`, `.gemini/commands` (с подстановкой `$ARGUMENTS` и `{{args}}`).
 - **Правила репозитория:** читаются `VAZIR.md` / `AGENTS.md`, а при их отсутствии — `CLAUDE.md` / `GEMINI.md`.
 - **Расширения:** совместимы с манифестами `vazir-extension.json`, `gemini-extension.json`, `.claude-plugin/plugin.json` и `.cursor-plugin/plugin.json` (команда `/extensions add <path|git-url>`), включая вложенные `skills/`, `commands/`, `agents/`, `hooks/` и `.mcp.json`.
@@ -296,9 +307,9 @@ tier = "primary"
 
 Запустить браузерный интерфейс можно командой `vazir web` (или `/web [port]` прямо из REPL). По умолчанию используется `http://127.0.0.1:8765/`; если порт занят, сервер автоматически выбирает ближайший свободный и сообщает об этом в консоль. Доступ защищён одноразовым токеном (`X-Vazir-Token` / `HttpOnly` cookie) и проверкой `Host`/`Origin`.
 
-- **Чат (`index.html`):** стриминг ответов и мыслей, группировка инструментов и шагов субагентов с живым выводом `cmd_line`, очередь сообщений при занятом агенте, подсветка синтаксиса без внешних библиотек, дерево файлов, просмотрщик с нумерацией строк и выбором диапазона `@path:L1-L2`, отображение официальных имён моделей поставщика, разбивка расходов `cost_by_model`, просмотр живых логов `bg_tasks`, пофайловый Git-модал (`Unified` / `Split` + авто-коммит), сохранение превью скриншотов, очистка `?token=` из адресной строки и автопереподключение SSE (`reconnecting…`).
+- **Чат (`index.html`):** стриминг ответов и мыслей, группировка инструментов и шагов субагентов с живым выводом `cmd_line`, переключатель **«Red/Blue Team»** и сворачиваемая карточка состязания через SSE (`[RED TEAM: ATTACK]`, `[BLUE TEAM: DEFENSE]`, `✓ HARDENED` / `⚠ VULNERABILITY DETECTED`) с сохранением истории после перезагрузки страницы, очередь сообщений при занятом агенте, подсветка синтаксиса без внешних библиотек, дерево файлов, просмотрщик с нумерацией строк и выбором диапазона `@path:L1-L2`, отображение официальных имён моделей поставщика, разбивка расходов `cost_by_model`, просмотр живых логов `bg_tasks`, пофайловый Git-модал (`Unified` / `Split` + авто-коммит), встроенный системный терминал, сохранение превью скриншотов, очистка `?token=` из адресной строки и автопереподключение SSE (`reconnecting…`).
 - **Настройки (`settings.html`):** вкладки моделей/Ollama, бюджета и безопасности, системного промпта и `.ai/NOTES.md`, интерфейса, а также управление MCP (включая импорт), расширениями, хуками и запуском `Doctor --ping`.
-- **Тикеты (`tickets.html`):** создание, редактирование и удаление `.md`-тикетов в `.ai/tickets/`, импорт открытых GitHub Issues в бэклог, запуск `run_backlog` с живым SSE-журналом, просмотр `git log` / `git diff` веток `vazir/*` и создание Draft PR прямо из ветки.
+- **Тикеты (`tickets.html`):** создание, редактирование и удаление `.md`-тикетов в `.ai/tickets/`, импорт открытых GitHub Issues в бэклог, автономный запуск `run_backlog` (с опцией **«Red/Blue Team»**) в изолированном цикле со стримингом шагов и модалкой подтверждения прямо на вкладке тикетов, просмотр `git log` / `git diff` веток `vazir/*`, merge/удаление ветки и создание Draft PR.
 - **PWA:** подключён `manifest.webmanifest` — интерфейс можно установить из Chrome/Edge как отдельное окно приложения.
 
 | Горячая клавиша | Действие |
@@ -308,10 +319,11 @@ tier = "primary"
 | `Ctrl+V` | Вставить скриншот из буфера обмена |
 | `Esc` | Закрыть меню/модал или остановить выполняющуюся задачу |
 
-## Тесты
+## Тесты и проверка кода
 
 ```bash
 pytest -v
+ruff check --select E9,F63,F7,F82,F401 vazir tests
 ```
 
 ## Лицензия

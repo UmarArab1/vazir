@@ -266,6 +266,10 @@ if (btnLeft) btnLeft.addEventListener("click", () => el("app-shell").classList.t
       const r = await C.api("/api/settings", { method: "POST", body: { plan_mode: !state.status.plan_mode } });
       A.renderStatus(r.status);
     });
+    el("btn-adversarial-toggle")?.addEventListener("click", async () => {
+      const r = await C.api("/api/settings", { method: "POST", body: { adversarial_mode: !state.status.adversarial_mode } });
+      A.renderStatus(r.status);
+    });
     el("btn-confirm-edits").addEventListener("click", async () => {
       const r = await C.api("/api/settings", { method: "POST", body: { confirm_edits: !state.status.confirm_edits } });
       A.renderStatus(r.status);

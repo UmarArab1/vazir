@@ -353,13 +353,122 @@ function ensureThinkingBox() {
     return `${name}(${shortArgs})`;
   }
 
-  function renderMessages(messages) {
+  function createAdversarialCard() {
+    const feed = el("chat-feed");
+    const welcome = feed.querySelector(".welcome-empty");
+    if (welcome) welcome.remove();
+    const det = document.createElement("details");
+    det.className = "adversarial-card vazir-enter";
+    det.open = true;
+    det.innerHTML =
+      `<summary class="adv-card-head">` +
+      `<span class="tg-left">${C.icon("chevron-right", "chevron-icon", 13)}${C.icon("shield-alert", "", 14)}<span>Red Team / Blue Team</span></span>` +
+      `<span class="adv-status adv-status-running">Состязание...</span>` +
+      `</summary>` +
+      `<div class="adv-rounds"></div>`;
+    feed.appendChild(det);
+    return det;
+  }
+
+  function applyAdversarialEventToCard(card, data) {
+    if (!card || !data) return;
+    const roundsBox = card.querySelector(".adv-rounds");
+    const stEl = card.querySelector(".adv-status");
+    const phase = String(data.phase || "");
+    const role = String(data.role || "");
+    const status = String(data.status || "");
+    const roundNum = Number(data.round || 1);
+    const vectors = Array.isArray(data.vectors) ? data.vectors : [];
+
+    if (phase === "attack" || role === "adversary") {
+      const step = document.createElement("div");
+      step.className = "adv-step adv-step-attack";
+      const vecHtml = vectors.length
+        ? `<div class="adv-vectors">${vectors.map((v) => `<span class="adv-vector-chip">${R.escapeHtml(v)}</span>`).join("")}</div>`
+        : "";
+      step.innerHTML =
+        `<div class="adv-step-head"><span class="adv-badge adv-badge-red">[RED TEAM: ATTACK]</span><span class="session-meta">Раунд ${roundNum}</span></div>` +
+        `<div class="adv-step-msg">${R.escapeHtml(data.message || "")}</div>` +
+        vecHtml;
+      roundsBox.appendChild(step);
+      if (stEl && !status) {
+        stEl.className = "adv-status adv-status-running";
+        stEl.textContent = `Атака (раунд ${roundNum})`;
+      }
+    } else if (phase === "defense" || role === "coder") {
+      const step = document.createElement("div");
+      step.className = "adv-step adv-step-defense";
+      step.innerHTML =
+        `<div class="adv-step-head"><span class="adv-badge adv-badge-blue">[BLUE TEAM: DEFENSE]</span><span class="session-meta">Раунд ${roundNum}</span></div>` +
+        `<div class="adv-step-msg">${R.escapeHtml(data.message || "")}</div>`;
+      roundsBox.appendChild(step);
+      if (stEl && !status) {
+        stEl.className = "adv-status adv-status-running";
+        stEl.textContent = `Защита (раунд ${roundNum})`;
+      }
+    }
+
+    if (status === "hardened") {
+      if (stEl) {
+        stEl.className = "adv-status adv-status-hardened";
+        stEl.textContent = `✓ HARDENED${data.vulns_blocked ? ` (${data.vulns_blocked})` : ""}`;
+      }
+      if (data.message || data.adversarial_tests_path) {
+        const foot = document.createElement("div");
+        foot.className = "adv-step adv-step-summary";
+        foot.textContent = `${data.message || ""}${data.adversarial_tests_path ? ` · ${data.adversarial_tests_path}` : ""}`;
+        roundsBox.appendChild(foot);
+      }
+    } else if (status === "breached") {
+      if (stEl) {
+        stEl.className = "adv-status adv-status-breached";
+        stEl.textContent = "⚠ VULNERABILITY DETECTED";
+      }
+      if (data.message || data.adversarial_tests_path) {
+        const foot = document.createElement("div");
+        foot.className = "adv-step adv-step-summary";
+        foot.textContent = `${data.message || ""}${data.adversarial_tests_path ? ` · ${data.adversarial_tests_path}` : ""}`;
+        roundsBox.appendChild(foot);
+      }
+    }
+  }
+
+  function handleAdversarialEvent(data) {
+    if (!state.advCardEl || (data.run_id && state.advCardEl.dataset.runId && state.advCardEl.dataset.runId !== data.run_id)) {
+      state.advCardEl = createAdversarialCard();
+      if (data.run_id) state.advCardEl.dataset.runId = data.run_id;
+    }
+    applyAdversarialEventToCard(state.advCardEl, data);
+    if (data.live_step) state.liveStep = data.live_step;
+    A.scrollFeedBottom(false);
+    if (data.status === "hardened" || data.status === "breached") {
+      state.advCardEl = null;
+    }
+  }
+
+  function renderAdversarialHistory(events) {
+    if (!Array.isArray(events) || !events.length) return;
+    const groups = new Map();
+    for (const ev of events) {
+      const key = ev.run_id || "default";
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(ev);
+    }
+    for (const [, evList] of groups) {
+      const card = createAdversarialCard();
+      card.open = false;
+      for (const ev of evList) applyAdversarialEventToCard(card, ev);
+    }
+  }
+
+  function renderMessages(messages, adversarialEvents) {
     const feed = el("chat-feed");
     feed.innerHTML = "";
     state.streamEl = null;
     state.streamBuf = "";
     finishThinkingBox();
     state.toolGroupEl = null;
+    state.advCardEl = null;
     state.turnUserEl = null;
     state.lastAssistantEl = null;
 
@@ -405,6 +514,10 @@ function ensureThinkingBox() {
           rendered += 1;
         }
       }
+    }
+    if (Array.isArray(adversarialEvents) && adversarialEvents.length) {
+      renderAdversarialHistory(adversarialEvents);
+      rendered += 1;
     }
     if (!rendered) renderWelcome();
     else updatePromptOutline();
@@ -530,6 +643,7 @@ function ensureThinkingBox() {
     try {
       await C.api("/api/resume", { method: "POST", body: {} });
       state.toolGroupEl = null;
+      state.advCardEl = null;
       state.streamEl = null;
       state.lastAssistantEl = null;
       state.liveStep = "Продолжаю с места остановки...";
@@ -546,6 +660,7 @@ function ensureThinkingBox() {
       if (Array.isArray(r.messages)) renderMessages(r.messages);
       state.turnUserEl = appendMessage("user", r.prompt || "");
       state.toolGroupEl = null;
+      state.advCardEl = null;
       state.streamEl = null;
       state.lastAssistantEl = null;
       state.liveStep = "Повтор запроса...";
@@ -706,6 +821,7 @@ function ensureThinkingBox() {
 
   async function dispatchPrompt(text, images, thumbs) {
     state.toolGroupEl = null;
+    state.advCardEl = null;
     state.streamEl = null;
     state.lastAssistantEl = null;
     state.stickToBottom = true;
@@ -859,5 +975,6 @@ function ensureThinkingBox() {
     filterChatMessages,
     showConfirmModal,
     answerConfirm,
+    handleAdversarialEvent,
   });
 })();

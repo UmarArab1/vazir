@@ -10,9 +10,12 @@ from http import HTTPStatus
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Tuple
 
+import json
+from vazir.agent.loop import AgentLoop
 from vazir.backlog import _current_branch, _list_tickets, _slugify, import_github_tickets, run_backlog
 from vazir.core.config import _atomic_write_text
 from vazir.tools.github import gh_create_pr
+from vazir.tools.lsp import LSPManager
 
 if TYPE_CHECKING:
     from vazir.web import WebAppState
@@ -68,6 +71,16 @@ def list_tickets_payload(app: "WebAppState") -> Dict[str, Any]:
             "size": stat.st_size,
             "updated_at": time.strftime("%Y-%m-%d %H:%M", time.localtime(stat.st_mtime)),
         })
+    pending = None
+    if app._pending_confirm is not None:
+        pending = {
+            "id": app._pending_confirm["id"],
+            "kind": app._pending_confirm["kind"],
+            "title": app._pending_confirm["title"],
+            "detail": app._pending_confirm["detail"],
+            "session_id": app._pending_confirm.get("session_id", ""),
+            "tainted": bool(app.state.untrusted_external),
+        }
     return {
         "ok": True,
         "tickets_dir": ".ai/tickets",
@@ -76,6 +89,7 @@ def list_tickets_payload(app: "WebAppState") -> Dict[str, Any]:
         "running": app._backlog_running,
         "logs": list(app._backlog_logs[-200:]),
         "last_exit_code": app._backlog_exit_code,
+        "pending_confirm": pending,
     }
 
 
@@ -124,23 +138,97 @@ def delete_ticket(app: "WebAppState", filename: str) -> Tuple[int, Dict[str, Any
     return HTTPStatus.OK, list_tickets_payload(app)
 
 
-def run_tickets_backlog(app: "WebAppState") -> Tuple[int, Dict[str, Any]]:
+def run_tickets_backlog(app: "WebAppState", data: Dict[str, Any] | None = None) -> Tuple[int, Dict[str, Any]]:
     if app._busy or app._backlog_running:
         return HTTPStatus.CONFLICT, {"ok": False, "error": "Агент или backlog уже выполняется."}
+    opts = data or {}
+    adv_flag = bool(opts.get("adversarial", False))
+    use_wt = bool(opts.get("worktree", False))
+    target_ticket = str(opts.get("ticket", "") or "").strip() or None
+
     app._backlog_running = True
     app._backlog_logs.clear()
     app._backlog_exit_code = None
     app.broadcast("backlog", {"running": True, "logs": []})
 
+    def _backlog_event(kind: str, message: str) -> None:
+        if kind in ("tool_output", "thinking_end", "thinking_stream_end", "stream_end"):
+            return
+        if kind == "thinking_start":
+            app.append_backlog_log("info", "Модель размышляет...")
+            return
+        if kind == "adversarial":
+            try:
+                adv_obj = json.loads(message)
+                msg_txt = str(adv_obj.get("message") or adv_obj.get("status") or message)
+            except ValueError:
+                msg_txt = message
+            app.append_backlog_log("info", f"[adversarial] {msg_txt}")
+            return
+        if kind in ("budget", "limit", "cancelled"):
+            app.append_backlog_log("warn", message)
+            return
+        if kind == "diff":
+            return
+        if message:
+            lvl = "error" if (kind == "tool_result" and ": FAIL" in message) else "info"
+            app.append_backlog_log(lvl, f"[{kind}] {message}")
+
+    def _backlog_confirm(cmd: str) -> bool:
+        return app._request_confirm(
+            "command", cmd, session_id="__backlog__", session_title="Backlog"
+        ) in ("allow", "allow_all")
+
+    def _backlog_edit_confirm(summary: str, diff_text: str) -> str:
+        choice = app._request_confirm(
+            "edit", summary, diff_text, session_id="__backlog__", session_title="Backlog"
+        )
+        if choice in ("allow_all", "allow"):
+            return choice
+        return "skip"
+
     def _backlog_worker() -> None:
         ui_adapter: Any = _WebBacklogUI(app)
+        backlog_lsp = LSPManager(app.root)
+        backlog_loop = AgentLoop(
+            app.root,
+            app.cfg,
+            router=app.router,
+            lsp=backlog_lsp,
+            mcp=app.loop.mcp,
+            extensions=app.loop.extensions,
+            trust_project_extensions=app.loop.trust_project_extensions,
+            on_event=_backlog_event,
+            confirm_fn=_backlog_confirm,
+            edit_confirm_fn=_backlog_edit_confirm,
+            ask_fn=None,
+            auto_confirm=app.loop.auto_confirm,
+            confirm_edits=app.loop.confirm_edits,
+            plan_mode=False,
+            access_level=app.loop.access_level,
+            close_lsp_on_finish=False,
+            close_mcp_on_finish=False,
+        )
         try:
-            rc = run_backlog(app.root, app.cfg, app.router, app.lsp, app.loop, ui_adapter)
+            rc = run_backlog(
+                app.root,
+                app.cfg,
+                app.router,
+                backlog_lsp,
+                backlog_loop,
+                ui_adapter,
+                use_worktree=use_wt,
+                adversarial=adv_flag,
+                target_ticket=target_ticket,
+                close_resources=False,
+            )
             app._backlog_exit_code = rc
         except Exception as exc:
             app.append_backlog_log("error", f"Ошибка запуска backlog: {exc}")
             app._backlog_exit_code = 1
         finally:
+            backlog_lsp.close_all()
+            backlog_loop.bg_tasks.stop_all()
             app._backlog_running = False
             app.broadcast("backlog", {
                 "running": False,

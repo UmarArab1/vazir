@@ -88,6 +88,8 @@ _HELP_SECTIONS: List[Tuple[str, List[Tuple[str, str]]]] = [
             ("/history [all|N]", "показать историю сообщений текущей сессии"),
             ("/skills [add|remove]", "навыки SKILL.md и установка из GitHub"),
 ("/review [staged]", "независимое ревью diff субагентом-критиком"),
+            ("/adversarial [file]", "запустить Red Team атаку (/duel) на diff или модуль"),
+            ("/backlog [ticket]", "выполнить тикеты из .ai/tickets/ в отдельных ветках"),
             ("/mcp [import|reload]", "статус, импорт и перезагрузка MCP-серверов"),
             ("/extensions [add|remove|reload]", "расширения и пользовательские команды"),
             ("/confirm-edits [on|off]", "подтверждение каждой правки перед записью"),

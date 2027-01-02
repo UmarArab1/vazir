@@ -30,6 +30,7 @@ from vazir.core.config import (
     DEFAULT_CLI_SYSTEM_PROMPT,
     DEFAULT_LOOP_HINT,
     DEFAULT_VERIFY_FAIL_PREFIX,
+    SHELL_META,
     HookRule,
     VazirConfig,
 )
@@ -93,6 +94,8 @@ class AgentState:
     plan_items: List[Dict[str, str]] = field(default_factory=list)
     enabled_toolsets: Set[str] = field(default_factory=set)
     untrusted_external: bool = False
+    active_adversarial_lock: bool = False
+    adversarial_mode: Optional[bool] = None
     total_cost_usd: float = 0.0
     total_input_tokens: int = 0
     total_output_tokens: int = 0
@@ -140,6 +143,8 @@ class AgentLoop:
         allowed_tools: Optional[Set[str]] = None,
         agent_label: str = "",
         custom_system_prompt: Optional[str] = None,
+        write_scope_prefixes: Optional[Tuple[str, ...]] = None,
+        command_prefixes_override: Optional[Tuple[str, ...]] = None,
     ) -> None:
         self.root = root.resolve()
         self.config = config
@@ -176,6 +181,12 @@ class AgentLoop:
         self.allowed_tools = set(allowed_tools) if allowed_tools is not None else None
         self.agent_label = agent_label
         self.custom_system_prompt = custom_system_prompt
+        self.write_scope_prefixes = tuple(
+            p.replace("\\", "/").strip("/") + "/" for p in write_scope_prefixes if str(p).strip()
+        ) if write_scope_prefixes else None
+        self.command_prefixes_override = tuple(
+            str(p).strip() for p in command_prefixes_override if str(p).strip()
+        ) if command_prefixes_override else None
         self._active_cancel_event: Optional[threading.Event] = None
         self._state_lock = threading.RLock()
         self._lsp_lock = threading.Lock()
@@ -522,8 +533,56 @@ class AgentLoop:
         added = "\n".join(f"+{ln}" for ln in replacement.splitlines())
         return f"--- a/{norm}\n+++ b/{norm} (replace_symbol: {symbol})\n{added}\n"
 
-    def _preview_edit(self, tc: ToolCall) -> Tuple[bool, str, str]:
+    def _is_adversarial_test_path(self, rel: str) -> bool:
+        norm = self._norm_rel(rel).replace("\\", "/").lstrip("./")
+        raw_norm = str(rel or "").replace("\\", "/").lstrip("./")
+        adv_dir = (self.config.project.adversarial_test_dir or "tests/adversarial").replace("\\", "/").strip("/")
+        adv_prefix = f"{adv_dir}/"
+        for cand in (norm, raw_norm):
+            low = cand.lower()
+            if low.startswith(adv_prefix.lower()) or f"/{adv_prefix.lower()}" in low:
+                return True
+            if "tests/adversarial/" in low or "test_redteam_" in low:
+                return True
+        return False
+
+    def _check_adversarial_guard(self, call: ToolCall, state: Optional[AgentState]) -> Optional[str]:
+        name = call.name
+        args = call.arguments if isinstance(call.arguments, dict) else {}
+        write_names = ("apply_patch", "write_file", "replace_symbol", "delete_file", "move_file")
+        if state is not None and state.active_adversarial_lock and name in write_names:
+            paths_to_check = [str(args.get("path", "") or "")]
+            if name == "move_file" and args.get("to"):
+                paths_to_check.append(str(args.get("to", "") or ""))
+            for p in paths_to_check:
+                if p and self._is_adversarial_test_path(p):
+                    return "Modifying adversarial test files is forbidden. Fix the production code to satisfy the test requirements."
+
+        if self.write_scope_prefixes is not None and name in write_names:
+            paths_to_check = [str(args.get("path", "") or "")]
+            if name == "move_file" and args.get("to"):
+                paths_to_check.append(str(args.get("to", "") or ""))
+            for p in paths_to_check:
+                norm = self._norm_rel(p).replace("\\", "/").lstrip("./")
+                if not any(norm.lower().startswith(pref.lower()) for pref in self.write_scope_prefixes):
+                    allowed_str = ", ".join(self.write_scope_prefixes)
+                    return f"Операция {name} для роли {self.agent_label or 'subagent'} разрешена строго внутри: {allowed_str}"
+
+        if self.command_prefixes_override is not None and name == "run_command":
+            cmd = str(args.get("command", "") or "").strip()
+            if not cmd or SHELL_META.search(cmd) or not any(
+                cmd == pref or cmd.startswith(pref + " ") for pref in self.command_prefixes_override
+            ):
+                return (
+                    f"Роль {self.agent_label or 'subagent'} может запускать только тест-раннеры "
+                    f"({', '.join(self.command_prefixes_override[:6])})."
+                )
+        return None
+
+    def _preview_edit(self, tc: ToolCall, state: Optional[AgentState] = None) -> Tuple[bool, str, str]:
         """Возвращает (нужно_ли_подтверждение, заголовок, diff) перед изменением файла."""
+        if self._check_adversarial_guard(tc, state) is not None:
+            return False, "", ""
         args = tc.arguments if isinstance(tc.arguments, dict) else {}
         rel = str(args.get("path", ""))
         if resolve_inside(self.root, rel) is None:
@@ -692,6 +751,10 @@ class AgentLoop:
                 ok=False,
                 output="Режим /plan (read-only): изменение файлов отключено. Выключите /plan off для правок.",
             )
+
+        guard_err = self._check_adversarial_guard(call, state)
+        if guard_err is not None:
+            return ToolResult(name=name, ok=False, output=guard_err)
 
         hooks = self._all_hooks()
         pre_hook_notes = ""
@@ -1168,7 +1231,7 @@ class AgentLoop:
                             and tc.name in _WRITE_TOOLS
                             and self.edit_confirm_fn is not None
                         ):
-                            need_ask, summary, diff_preview = self._preview_edit(tc)
+                            need_ask, summary, diff_preview = self._preview_edit(tc, st)
                             if need_ask:
                                 choice = self.edit_confirm_fn(summary, diff_preview)
                                 if choice == "allow_all":

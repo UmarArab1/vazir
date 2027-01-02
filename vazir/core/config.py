@@ -266,6 +266,9 @@ class ProjectConfig:
     confirm_edits: bool = bool(_CLI_PROJECT_DEFAULTS.get("confirm_edits", False))
     max_checkpoints: int = int(_CLI_PROJECT_DEFAULTS.get("max_checkpoints", MAX_CHECKPOINTS))
     command_timeout: int = int(_CLI_PROJECT_DEFAULTS.get("command_timeout", COMMAND_TIMEOUT))
+    adversarial_mode: bool = bool(_CLI_PROJECT_DEFAULTS.get("adversarial_mode", False))
+    adversarial_test_dir: str = str(_CLI_PROJECT_DEFAULTS.get("adversarial_test_dir", "tests/adversarial"))
+    adversarial_max_rounds: int = int(_CLI_PROJECT_DEFAULTS.get("adversarial_max_rounds", 2))
 
 
 @dataclass
@@ -638,6 +641,9 @@ def save_cli_config(cfg: VazirConfig, target_dir: Optional[Path] = None) -> Path
             "notes_enabled": cfg.project.notes_enabled,
             "max_checkpoints": cfg.project.max_checkpoints,
             "command_timeout": cfg.project.command_timeout,
+            "adversarial_mode": cfg.project.adversarial_mode,
+            "adversarial_test_dir": cfg.project.adversarial_test_dir,
+            "adversarial_max_rounds": cfg.project.adversarial_max_rounds,
             "verification_commands": list(cfg.project.verification_commands),
             "ignore_dirs": sorted(cfg.project.ignore_dirs - DEFAULT_IGNORE_DIRS),
             "ignore_files": sorted(cfg.project.ignore_files - DEFAULT_IGNORE_FILES),
@@ -887,6 +893,16 @@ def _apply_cli_dict(cfg: VazirConfig, raw: Dict[str, Any], *, trusted: bool = Tr
         if "command_timeout" in p:
             cfg.project.command_timeout = _safe_int(
                 p.get("command_timeout"), cfg.project.command_timeout, min_val=1
+            )
+        if "adversarial_mode" in p and p["adversarial_mode"] is not None:
+            cfg.project.adversarial_mode = bool(p["adversarial_mode"])
+        if p.get("adversarial_test_dir") is not None:
+            adv_dir = str(p["adversarial_test_dir"]).strip().replace("\\", "/").strip("/")
+            if adv_dir and ".." not in adv_dir.split("/"):
+                cfg.project.adversarial_test_dir = adv_dir
+        if "adversarial_max_rounds" in p:
+            cfg.project.adversarial_max_rounds = _safe_int(
+                p.get("adversarial_max_rounds"), cfg.project.adversarial_max_rounds, min_val=1
             )
         if p.get("access_level") is not None:
             al = str(p["access_level"]).strip().lower()

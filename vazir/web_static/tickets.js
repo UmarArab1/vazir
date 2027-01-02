@@ -9,6 +9,38 @@
   let currentTheme = C.applyTheme(C.getTheme());
   let source = null;
   let activeBranchName = "";
+  let pendingConfirmId = null;
+
+  function showConfirmModal(payload) {
+    if (!payload || !payload.id) return;
+    const modal = el("confirm-modal");
+    if (!modal) return;
+    pendingConfirmId = payload.id;
+    el("confirm-title").textContent =
+      payload.kind === "edit" ? `Подтвердить правку: ${payload.title}` : "Подтвердить команду (Backlog)";
+    const detailEl = el("confirm-detail");
+    if (payload.kind === "edit" && payload.detail) detailEl.innerHTML = R.renderDiffLines(payload.detail);
+    else detailEl.textContent = payload.detail || payload.title || "";
+    el("confirm-taint-warn").classList.toggle("hidden", !payload.tainted);
+    el("btn-confirm-allow-all").disabled = Boolean(payload.tainted);
+    modal.classList.remove("hidden");
+  }
+
+  function hideConfirmModal() {
+    pendingConfirmId = null;
+    el("confirm-modal")?.classList.add("hidden");
+  }
+
+  async function answerConfirm(choice) {
+    const cid = pendingConfirmId;
+    hideConfirmModal();
+    if (!cid) return;
+    try {
+      await C.api("/api/confirm", { method: "POST", body: { id: cid, choice } });
+    } catch (err) {
+      C.toast(err.message, "err");
+    }
+  }
 
   function renderLogs(logs) {
     const box = el("backlog-logs");
@@ -105,6 +137,9 @@ if (!window.confirm(`Удалить тикет ${name}?`)) return;
               });
     }
     renderLogs(data.logs || []);
+if (data.running && data.pending_confirm) {
+  showConfirmModal(data.pending_confirm);
+}
   }
 
   async function loadTickets() {
@@ -164,6 +199,7 @@ if (!window.confirm(`Удалить тикет ${name}?`)) return;
         box.scrollTop = box.scrollHeight;
       }
       if (data.running === false) {
+        hideConfirmModal();
         loadTickets().catch(() => {});
         loadBranches().catch(() => {});
       } else if (data.running === true) {
@@ -263,9 +299,13 @@ if (prBtn) {
         C.toast(err.message, "err");
       }
     });
+    el("btn-confirm-deny")?.addEventListener("click", () => answerConfirm("deny"));
+    el("btn-confirm-allow")?.addEventListener("click", () => answerConfirm("allow"));
+    el("btn-confirm-allow-all")?.addEventListener("click", () => answerConfirm("allow_all"));
     el("btn-run-backlog").addEventListener("click", async () => {
       try {
-        await C.api("/api/tickets/run", { method: "POST", body: {} });
+        const adv = Boolean(el("chk-backlog-adversarial")?.checked);
+        await C.api("/api/tickets/run", { method: "POST", body: { adversarial: adv } });
         C.toast("Запущена обработка тикетов (backlog)", "ok");
         loadTickets();
       } catch (err) {

@@ -18,6 +18,7 @@
     thinkingTimer: null,
     toolGroupEl: null,
     toolStats: { total: 0, ok: 0, fail: 0 },
+    advCardEl: null,
     streamEl: null,
     streamBuf: "",
     turnUserEl: null,

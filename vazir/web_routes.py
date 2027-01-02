@@ -248,6 +248,7 @@ def make_handler(app: "WebAppState") -> type[BaseHTTPRequestHandler]:
                         app.active_image_previews(),
                         ui_events=app.active_ui_events(),
                     ),
+                    "adversarial_events": app.active_adversarial_events(),
                     "status": app.snapshot_status(),
                 })
                 return
@@ -450,7 +451,7 @@ def make_handler(app: "WebAppState") -> type[BaseHTTPRequestHandler]:
                 self._send_json(code, payload)
                 return
             if path == "/api/tickets/run":
-                code, payload = tkt_h.run_tickets_backlog(app)
+                code, payload = tkt_h.run_tickets_backlog(app, data)
                 self._send_json(code, payload)
                 return
             if path == "/api/tickets/import-github":

@@ -46,6 +46,11 @@ def get_settings_short(app: "WebAppState") -> Dict[str, Any]:
             "access_levels": list(ACCESS_LEVELS),
             "plan_mode": bool(app.loop.plan_mode or app.state.plan_mode),
             "confirm_edits": bool(app.loop.confirm_edits),
+            "adversarial_mode": bool(
+                app.state.adversarial_mode
+                if app.state.adversarial_mode is not None
+                else app.cfg.project.adversarial_mode
+            ),
             "thinking_level": app.router.thinking_level,
             "thinking_levels": list(THINKING_LEVELS),
             "selection_mode": app.router.selection_mode,
@@ -88,12 +93,18 @@ def post_settings_short(app: "WebAppState", data: Dict[str, Any]) -> Tuple[int, 
         if not any_running:
             app.loop.confirm_edits = ce
         applied.append(f"confirm_edits={ce}")
+    if "adversarial_mode" in data:
+        am = bool(data["adversarial_mode"])
+        app.state.adversarial_mode = am
+        if not any_running:
+            app.cfg.project.adversarial_mode = am
+        applied.append(f"adversarial_mode={am}")
     if data.get("untaint"):
         app.state.untrusted_external = False
         applied.append("untaint=true")
 
     for k, v in data.items():
-        if k in ("access_level", "plan_mode", "confirm_edits", "untaint", "persist"):
+        if k in ("access_level", "plan_mode", "confirm_edits", "adversarial_mode", "untaint", "persist"):
             continue
         if any_running and k in ("selection_mode", "thinking_level"):
             if k == "selection_mode" and str(v).strip().lower() in MODEL_SELECTION_MODES:

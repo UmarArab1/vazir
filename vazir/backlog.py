@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Optional, Tuple
 
+from vazir.agent.adversarial import run_adversarial_duel
 from vazir.agent.loop import AgentLoop, AgentState
 from vazir.agent.router import LLMMessage, ModelRouter, RouterError
 import json
@@ -252,6 +253,7 @@ def _solve_single_ticket(
     use_worktree: bool = False,
     create_pr: bool = False,
     draft_pr: bool = True,
+    adversarial: bool = False,
 ) -> TicketResult:
     rel_ticket = ticket_path.relative_to(root).as_posix() if ticket_path.is_relative_to(root) else str(ticket_path)
     try:
@@ -348,6 +350,28 @@ def _solve_single_ticket(
             ui.show_error(f"Верификация не прошла для {ticket_path.name}. Тикет сохранён в ветке {branch}.")
             return TicketResult(ticket_path.name, branch, False, "verification failed", state.last_steps, state.last_cost_usd)
 
+        if adversarial or cfg.project.adversarial_mode:
+            adv_res = run_adversarial_duel(
+                worker_loop,
+                ticket_text,
+                state,
+                list(state.modified_files),
+                max_rounds=cfg.project.adversarial_max_rounds,
+            )
+            if not adv_res.ok and adv_res.status == "breached":
+                ui.show_error(
+                    f"Состязательная проверка Red Team не пройдена для {ticket_path.name} "
+                    f"(ветка {branch}, изменения не закоммичены):\n{adv_res.summary}"
+                )
+                return TicketResult(
+                    ticket_path.name,
+                    branch,
+                    False,
+                    "adversarial breached",
+                    state.last_steps,
+                    state.total_cost_usd,
+                )
+
         ok_upd, upd_out = _git(work_root, "add", "-u")
         if not ok_upd:
             ui.show_error(f"git add -u не удался: {upd_out}")
@@ -442,6 +466,9 @@ def run_backlog(
     gh_label: str = "",
     create_pr: bool = False,
     draft_pr: bool = True,
+    adversarial: bool = False,
+    target_ticket: Optional[str] = None,
+    close_resources: bool = True,
 ) -> int:
     """Решает тикеты из папки (последовательно или параллельно в изолированных git worktree)."""
     if from_github:
@@ -455,6 +482,17 @@ def run_backlog(
 
     ticket_root = (root / tickets_dir).resolve()
     tickets = _list_tickets(ticket_root)
+    if target_ticket:
+        q = Path(target_ticket).name.lower()
+        q_stem = Path(target_ticket).stem.lower()
+        matched = [
+            p for p in tickets
+            if p.name.lower() == q or p.stem.lower() == q_stem or q in p.name.lower()
+        ]
+        if not matched:
+            ui.show_error(f"Тикет '{target_ticket}' не найден в {tickets_dir}.")
+            return 1
+        tickets = matched
     if not tickets:
         ui.show_info(f"Тикеты не найдены в {tickets_dir}.")
         return 0
@@ -482,6 +520,7 @@ def run_backlog(
                         use_worktree=True,
                         create_pr=create_pr,
                         draft_pr=draft_pr,
+                        adversarial=adversarial,
                     )
                     for tp in tickets
                 ]
@@ -495,6 +534,7 @@ def run_backlog(
                         use_worktree=eff_worktree,
                         create_pr=create_pr,
                         draft_pr=draft_pr,
+                        adversarial=adversarial,
                     )
                 except KeyboardInterrupt:
                     ui.show_warning(f"Обработка {ticket_path.name} прервана (Ctrl+C). Тикет сохранён.")

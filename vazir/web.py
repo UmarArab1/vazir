@@ -17,9 +17,10 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 
+from vazir.agent.adversarial import run_adversarial_duel
 from vazir.agent.loop import AgentLoop, AgentState
 from vazir.agent.router import LLMMessage, ModelRouter, RouterError, TaskCancelled, ToolCall
-from vazir.context.mapper import estimate_tokens
+from vazir.context.mapper import GitDetector, estimate_tokens
 from vazir.core.config import VazirConfig, _atomic_write_text, access_level_label, load_config, user_config_dir
 from vazir.core.sessions import (
     SessionManager,
@@ -32,7 +33,7 @@ from vazir.web_console import SystemTerminalSession
 from vazir.web_routes import _CLIENT_DISCONNECT_ERRORS, make_handler as _make_handler
 
 _HTML_INCLUDE_RE = re.compile(r"<!--\s*include:([a-zA-Z0-9_./-]+)\s*-->")
-_CRITICAL_SSE_EVENTS = frozenset({"done", "confirm_request", "error", "taint", "backlog"})
+_CRITICAL_SSE_EVENTS = frozenset({"done", "confirm_request", "error", "taint", "backlog", "adversarial"})
 _MAX_PREVIEW_DATA_CHARS = 350_000
 
 
@@ -249,6 +250,43 @@ class WebAppState:
         clean = "".join(ch for ch in session_id if ch.isalnum() or ch in ("-", "_"))
         return self.session_mgr.dir / f"{clean or 'session'}.events.jsonl"
 
+    def _adversarial_path(self, session_id: str) -> Path:
+        clean = "".join(ch for ch in session_id if ch.isalnum() or ch in ("-", "_"))
+        return self.session_mgr.dir / f"{clean or 'session'}.adversarial.jsonl"
+
+    def save_adversarial_event(self, session_id: str, payload: Dict[str, Any]) -> None:
+        if not session_id:
+            return
+        ap = self._adversarial_path(session_id)
+        try:
+            ap.parent.mkdir(parents=True, exist_ok=True)
+            with open(ap, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(payload, ensure_ascii=False) + "\n")
+        except OSError:
+            pass
+
+    def load_adversarial_events(self, session_id: str) -> List[Dict[str, Any]]:
+        if not session_id:
+            return []
+        ap = self._adversarial_path(session_id)
+        if not ap.is_file():
+            return []
+        items: List[Dict[str, Any]] = []
+        try:
+            for ln in ap.read_text(encoding="utf-8").splitlines():
+                if not ln.strip():
+                    continue
+                row = json.loads(ln)
+                if isinstance(row, dict):
+                    items.append(row)
+        except (OSError, ValueError):
+            pass
+        return items
+
+    def active_adversarial_events(self) -> List[Dict[str, Any]]:
+        rec = self.session_ref.get("record")
+        return self.load_adversarial_events(rec.id) if rec is not None else []
+
     def _pending_call_key(self, run_state: Optional[AgentState] = None) -> str:
         st = run_state or self.state
         with self.loop._state_lock:
@@ -403,7 +441,12 @@ class WebAppState:
             return
 
     def delete_image_previews(self, session_id: str) -> None:
-        for p in (self._preview_path(session_id), self._diffs_path(session_id), self._events_path(session_id)):
+        for p in (
+            self._preview_path(session_id),
+            self._diffs_path(session_id),
+            self._events_path(session_id),
+            self._adversarial_path(session_id),
+        ):
             if p.is_file():
                 try:
                     p.unlink()
@@ -587,6 +630,20 @@ class WebAppState:
                 self.broadcast("taint", {"untrusted_external": True, "session_id": sid})
         elif kind in ("budget", "limit", "cancelled"):
             self.broadcast("error", {"message": message, "kind": kind, "session_id": sid})
+        elif kind == "adversarial":
+            try:
+                adv_data = json.loads(message)
+                if not isinstance(adv_data, dict):
+                    adv_data = {"kind": "adversarial", "message": str(message)}
+            except ValueError:
+                adv_data = {"kind": "adversarial", "message": str(message)}
+            adv_data.setdefault("kind", "adversarial")
+            adv_data["session_id"] = sid
+            if run_ctx is not None and "adv_run_id" in run_ctx:
+                adv_data.setdefault("run_id", run_ctx["adv_run_id"])
+            if sid:
+                self.save_adversarial_event(sid, adv_data)
+            self.broadcast("adversarial", adv_data)
         elif kind == "steering":
             self.broadcast("steering", {"message": message, "session_id": sid})
         elif kind == "cmd_line":
@@ -607,11 +664,19 @@ class WebAppState:
         else:
             self.broadcast("tool_result", {"message": f"[{kind}] {message}", "ok": True, "session_id": sid})
 
-    def _request_confirm(self, kind: str, title: str, detail: str = "") -> str:
+    def _request_confirm(
+        self,
+        kind: str,
+        title: str,
+        detail: str = "",
+        *,
+        session_id: Optional[str] = None,
+        session_title: Optional[str] = None,
+    ) -> str:
         evt = threading.Event()
-        sid = self._current_event_sid()
-        sess_title = ""
-        if sid:
+        sid = self._current_event_sid() if session_id is None else session_id
+        sess_title = session_title or ""
+        if sid and not sess_title and sid != "__backlog__":
             rec_s = self.session_mgr.load(sid)
             if rec_s is not None:
                 sess_title = rec_s.title
@@ -742,6 +807,11 @@ class WebAppState:
             "access_label": access_level_label(self.loop.access_level),
             "plan_mode": bool(self.loop.plan_mode or plan_mode_st),
             "confirm_edits": eff_confirm,
+            "adversarial_mode": bool(
+                self.state.adversarial_mode
+                if self.state.adversarial_mode is not None
+                else self.cfg.project.adversarial_mode
+            ),
             "untrusted_external": untrusted,
             "thinking_level": eff_think,
             "selection_mode": eff_sel,
@@ -947,6 +1017,26 @@ class WebAppState:
                     state=run_state,
                     cancel_event=cancel_ev,
                 )
+                eff_adv = (
+                    run_state.adversarial_mode
+                    if run_state.adversarial_mode is not None
+                    else self.cfg.project.adversarial_mode
+                )
+                if eff_adv and not cancel_ev.is_set():
+                    target_files = list(run_state.modified_files)
+                    if not target_files and GitDetector.is_git_repo(self.root):
+                        target_files = list(GitDetector.get_changed_files(self.root) or [])
+                    if target_files:
+                        run_ctx["adv_run_id"] = f"adv_{int(time.time() * 1000)}"
+                        adv_res = run_adversarial_duel(
+                            self.loop,
+                            message,
+                            run_state,
+                            target_files,
+                            max_rounds=self.cfg.project.adversarial_max_rounds,
+                        )
+                        if adv_res.summary:
+                            answer = f"{answer}\n\n---\n{adv_res.summary}".strip()
                 self._last_turn_interrupted = False
                 rec_done = _save_run_session()
                 self.broadcast("done", {
@@ -959,6 +1049,7 @@ class WebAppState:
                         self.load_image_previews(rec_done.id),
                         ui_events=self.load_ui_events(rec_done.id),
                     ),
+                    "adversarial_events": self.load_adversarial_events(rec_done.id),
                 })
             except TaskCancelled:
                 rec_c = _save_run_session() if len(run_state.messages) > 1 else None

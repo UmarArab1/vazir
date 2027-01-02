@@ -141,6 +141,7 @@ def load_session(app: "WebAppState", sid: str, *, switch_ws: bool = True) -> Tup
             app.load_image_previews(rec.id),
             ui_events=app.load_ui_events(rec.id),
         ),
+        "adversarial_events": app.load_adversarial_events(rec.id),
         "status": app.snapshot_status(),
     }
 

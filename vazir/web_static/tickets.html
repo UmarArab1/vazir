@@ -29,6 +29,10 @@
           <svg class="ui-svg" width="14" height="14" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-settings"/></svg>
           <span>Настройки</span>
         </a>
+        <label class="persist-toggle" title="Включить состязательную приёмку Red Team / Blue Team">
+          <input type="checkbox" id="chk-backlog-adversarial" />
+          <span>Red/Blue Team</span>
+        </label>
         <button class="btn btn-primary btn-sm" id="btn-run-backlog">
           <svg class="ui-svg" width="14" height="14" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-play"/></svg>
           <span>Запустить Backlog</span>
@@ -110,6 +114,25 @@
         </div>
       </section>
     </main>
+  </div>
+
+  <div class="modal-backdrop hidden" id="confirm-modal">
+    <div class="modal modal-card">
+      <div class="modal-title modal-title-icon">
+        <img class="confirm-pulse-icon" src="vazir_logo/animations/confirm-pulse.svg" alt="" width="20" height="20" />
+        <span id="confirm-title">Подтверждение действия (Backlog)</span>
+      </div>
+      <div class="modal-warn hidden" id="confirm-taint-warn">
+        <svg class="ui-svg" width="15" height="15" aria-hidden="true"><use href="vazir_logo/icons.svg#icon-warning-triangle"/></svg>
+        <span>Сессионное доверие отключено: обнаружен внешний непроверенный веб-контент.</span>
+      </div>
+      <pre class="modal-code" id="confirm-detail"></pre>
+      <div class="modal-actions">
+        <button class="btn btn-ghost" id="btn-confirm-deny">Отклонить</button>
+        <button class="btn btn-primary" id="btn-confirm-allow">Разрешить</button>
+        <button class="btn btn-accent" id="btn-confirm-allow-all">Всегда</button>
+      </div>
+    </div>
   </div>
 
   <div class="toast-container" id="toast-container"></div>
